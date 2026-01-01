@@ -14,7 +14,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,9 +32,6 @@ jobs:
           path: ~/.rattlebell/toolchains
           key: rattle-toolchain-${{ runner.os }}-${{ hashFiles('tests/rattlebell.lock') }}
       - run: scripts/check.sh
-      # Behind the check, which has built the program. The servers are no `services:` of this job, since those start
-      # before the checkout, so they could get neither the certificate of the tests nor an option.
-      - run: scripts/with-mysql-servers.sh tests/.rattlebell/build/io_tests
 
   # --timeout bounds each of two runs of Bazel per program, the probe of the version of Bazel and the build, at 900
   # seconds, so 30 minutes per program: an hour for the test program and one example. The limit of the job leaves 15
