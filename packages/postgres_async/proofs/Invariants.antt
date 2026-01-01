@@ -1,9 +1,0 @@
-from RattleGenerated.Prelude use ThisTarget
-mod invariants ⦃this_target : ThisTarget⦄ where
-
-pub mod Channel
-pub from Channel use *
-pub mod Connecting
-pub from Connecting use *
-pub mod Url
-pub from Url use *
