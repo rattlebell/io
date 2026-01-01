@@ -1,6 +1,0 @@
-#![dialect(Rust)]
-
-//! The program over `io_callers`, the library beside it. The verified build proves a library with a program that
-//! depends on it, and the proof of the library is the whole test, so there is nothing to run.
-
-fn main() {}
