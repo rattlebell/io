@@ -11,7 +11,7 @@ runs:
         package-manager-cache: false
     - run: pnpm install --frozen-lockfile
       shell: bash
-    # The toolchain the pin of tests/rattlebell.json names, which every program shares; on a miss, bell toolchain
+    # The toolchain the pin of tests/rattlebell.json names, which every example shares; on a miss, bell toolchain
     # install in the script of the job fetches it.
     - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
