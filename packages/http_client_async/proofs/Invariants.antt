@@ -1,9 +1,0 @@
-from RattleGenerated.Prelude use ThisTarget
-mod invariants ⦃this_target : ThisTarget⦄ where
-
-pub mod Jar
-pub from Jar use *
-pub mod Reading
-pub from Reading use *
-pub mod Shelf
-pub from Shelf use *

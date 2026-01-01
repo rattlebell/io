@@ -1,8 +1,0 @@
-pub from Rattle.rattlebell__http_client_async.specs.Lemmas.Address use
-    link_local_not_public, loopback_not_public, loopback_v6_not_public, mapped_as_carried, private_use_not_public,
-    translated_as_carried
-pub from Rattle.rattlebell__http_client_async.specs.Lemmas.Retry use only_while_retries_left, pauses_in_order
-pub from Rattle.rattlebell__http_client_async.specs.Lemmas.Jar use
-    host_only_to_its_host, secure_over_https_alone, secure_stays_over_http, sent_where_it_goes
-pub from Rattle.rattlebell__http_client_async.specs.Lemmas.Reading use
-    host_prefix_kept, secure_prefix_kept, unnamed_life_lasts
