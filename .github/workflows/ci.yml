@@ -48,8 +48,7 @@ jobs:
         options: *postgres-health
       postgres-newest-tls: *postgres-newest
     steps:
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
@@ -68,7 +67,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - *checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup
       - run: scripts/check-autobahn.sh
 
@@ -80,8 +81,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 255
     steps:
-      - *checkout
-      - uses: ./.github/actions/setup-bell
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # The proof of io_tests is one step, which takes more than the 16 GB of the runner at its end. Without swap the
       # kernel kills it, and bell calls the program undecided. The disk behind /mnt has the room.
       - run: |
@@ -94,6 +96,4 @@ jobs:
       - run: |
           mkdir -p "$RUNNER_TEMP/empty/scripts"
           cp scripts/check-verified-build.sh scripts/common.sh "$RUNNER_TEMP/empty/scripts/"
-          cp package.json "$RUNNER_TEMP/empty/"
-          ln -s "$PWD/node_modules" "$RUNNER_TEMP/empty/node_modules"
           ! "$RUNNER_TEMP/empty/scripts/check-verified-build.sh"
