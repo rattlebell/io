@@ -1,5 +1,0 @@
-from RattleGenerated.Prelude use ThisTarget
-mod invariants ⦃this_target : ThisTarget⦄ where
-
-pub mod Shelf
-pub from Shelf use *
