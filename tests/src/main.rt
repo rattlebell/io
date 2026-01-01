@@ -1,9 +1,0 @@
-#![dialect(Rust)]
-
-//! The test program of the repository: one module per package, each with a `run` that panics at
-//! its first failed check. Exit 0 means every package passed.
-
-mod lawful;
-
-fn main() {
-}

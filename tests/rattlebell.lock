@@ -1,9 +1,0 @@
-{
-  "formatVersion": 1,
-  "packages": {},
-  "toolchain": {
-    "rattle": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
-    "target": "x86_64-linux",
-    "integrity": "sha256-9S3dTIS9zMB+1hBepQjG5SikPk34H1w4z7Q9X0aIsJc="
-  }
-}
