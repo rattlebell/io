@@ -1,8 +1,0 @@
-from RattleGenerated.Prelude use ThisTarget
-mod Appends ⦃this_target : ThisTarget⦄ where
-
-from Rattle.core.specs.Lemmas.Auto use auto
-from std.List use append-nil, append_assoc
-
--- Most loops add to the end of a list: `append_assoc` is the step of one, and `append-nil` its end.
-pub ruleset on_appends = (auto, append_assoc, append-nil)
