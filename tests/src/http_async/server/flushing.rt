@@ -3,14 +3,17 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use beasync::time::sleep;
 use beasync::Handle;
-use rattlebell__http_async::{Answer, Body, Deadlines, Headers, Incoming, Request, Response, Socket, Status};
+use rattlebell__http_async::{Answer, Body, Deadlines, Incoming, Request, Response, Socket, Status};
 
-use super::harness::{answer_in_two_parts, far_deadlines, serve_one, with_deadlines, with_state, Client, Work, GET};
+use super::harness::{
+    answer_in_one_chunk, answer_in_two_parts, far_deadlines, serve_one, with_deadlines, with_state, Client, Work, GET,
+    LAST_GET,
+};
 use crate::memory::{pair, MemorySocket};
 use crate::runtime::{run_on_runtime, within_patience};
 
@@ -21,6 +24,8 @@ pub fn run() {
     run_on_runtime(peer_that_never_takes);
     run_on_runtime(steadily_taken_bytes);
     run_on_runtime(steadily_taken_chunk_of_a_half_closed_client);
+    run_on_runtime(stall_and_catch_up);
+    run_on_runtime(whole_body_in_one_write);
 }
 
 async fn answers_on_a_connection_that_stays(handle: Handle) {
@@ -79,29 +84,46 @@ async fn steadily_taken_bytes(handle: Handle) {
     let write = Duration::from_millis(800);
     let handler = |_| async { Response::new(Status::OK, Body::from(vec![b'x'; LENGTH])) };
     let mut client = connect(&handle, HELD_BETWEEN, Deadlines { write, slowest: 1000, ..far_deadlines() }, handler);
-    client.send(GET).await;
-    expect_whole_if_taken_steadily(&mut client).await;
+    client.send(LAST_GET).await;
+    client.expect_steadily(LENGTH, LENGTH, TAKEN_PER_MILLISECOND).await;
+}
+
+/// The client is never `write` behind. The portion that its stall holds up ends beyond `write` all the same, since the
+/// client takes the bytes of it only once it goes on.
+async fn stall_and_catch_up(handle: Handle) {
+    let write = Duration::from_millis(800);
+    let handler = |_| async { Response::new(Status::OK, Body::from(vec![b'x'; LENGTH])) };
+    let mut client = connect(&handle, 16, Deadlines { write, slowest: 1000, ..far_deadlines() }, handler);
+    client.send(LAST_GET).await;
+    sleep(&handle, Duration::from_millis(700)).await;
+    // Twice the slowest rate, at which a portion of 400 bytes needs 200 milliseconds.
+    client.expect_steadily(LENGTH, LENGTH, 2).await;
+}
+
+/// An `idle` of 0 lets no connection wait for a next request, and has no part in how a response goes out.
+async fn whole_body_in_one_write(handle: Handle) {
+    let (client, below) = pair(8192);
+    let lengths = Arc::new(Mutex::new(Vec::new()));
+    let socket = RecordingSocket { below, lengths: lengths.clone() };
+    let handler = |_| async { Response::new(Status::OK, Body::from(vec![b'x'; 4000])) };
+    let deadlines = Deadlines { idle: Duration::ZERO, ..far_deadlines() };
+    let _serving = serve_one(&handle, with_deadlines(deadlines), socket, handler);
+    let mut client = Client::over(&handle, client);
+    client.send(LAST_GET).await;
+    let answer = client.read_to_end().await;
+    assert!(answer.ends_with(&[b'x'; 4000]));
+    // The head goes out with it.
+    assert_eq!(*lengths.lock().unwrap(), [answer.len()]);
 }
 
 /// Every byte the client takes counts for `idle`, though the server wrote the chunk at once.
 async fn steadily_taken_chunk_of_a_half_closed_client(handle: Handle) {
     let idle = Duration::from_millis(800);
-    let handler = |_| async {
-        Response::new(Status::OK, Body::stream(|mut writer| async move {
-            writer.write(vec![b'x'; LENGTH]).await?;
-            Ok(Headers::new())
-        }))
-    };
-    let mut client = connect(&handle, HELD_BETWEEN, Deadlines { idle, slowest: 1000, ..far_deadlines() }, handler);
+    let deadlines = Deadlines { idle, slowest: 1000, ..far_deadlines() };
+    let mut client = connect(&handle, HELD_BETWEEN, deadlines, with_state(LENGTH, answer_in_one_chunk));
     client.send(GET).await;
     client.stream.shutdown().await.unwrap();
-    expect_whole_if_taken_steadily(&mut client).await;
-}
-
-async fn expect_whole_if_taken_steadily(client: &mut Client<MemorySocket>) {
-    client.take_steadily(LENGTH, TAKEN_PER_MILLISECOND).await;
-    let reply = client.read_reply(false).await;
-    assert_eq!((reply.code, reply.body), (200, vec![b'x'; LENGTH]));
+    client.expect_steadily(LENGTH, LENGTH, TAKEN_PER_MILLISECOND).await;
 }
 
 /// A client of a server over a `HoldingSocket`, between which each direction holds `capacity` bytes.
@@ -115,6 +137,27 @@ where
     let socket = HoldingSocket { below, held: Mutex::new(Vec::new()) };
     let _serving = serve_one(handle, with_deadlines(deadlines), socket, handler);
     Client::over(handle, client)
+}
+
+/// Hands on to `below` at once, and records the length of each write.
+struct RecordingSocket {
+    below: MemorySocket,
+    lengths: Arc<Mutex<Vec<usize>>>,
+}
+
+impl Socket for RecordingSocket {
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.below.read(buffer).await
+    }
+
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.lengths.lock().unwrap().push(bytes.len());
+        self.below.write(bytes).await
+    }
+
+    async fn shutdown(&self) -> io::Result<()> {
+        self.below.shutdown().await
+    }
 }
 
 /// Hands on to `below` at a flush alone.

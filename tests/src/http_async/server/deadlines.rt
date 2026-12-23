@@ -9,10 +9,10 @@ use beasync::{join, join_all, race, Either, Handle};
 use rattlebell__http_async::{Body, Deadlines, Headers, Incoming, Request, Response, Settings, Status};
 
 use super::harness::{
-    answer_in_two_parts, far_deadlines, post_chunked, serve_one, with_deadlines, with_state, Client, DropWitness,
-    GreedySocket, Reply, Running, Work, GET,
+    answer_in_one_chunk, answer_in_two_parts, answer_without_end, far_deadlines, post_chunked, serve_one,
+    with_deadlines, with_state, Client, DropWitness, GreedySocket, Reply, Running, Work, GET, LAST_GET, MORE_THAN_HELD,
 };
-use crate::runtime::{run_on_runtime, within_patience};
+use crate::runtime::{read_more, run_on_runtime, within_patience};
 
 pub fn run() {
     run_on_runtime(slow_and_silent_clients);
@@ -186,15 +186,7 @@ async fn untaken_stream(handle: Handle) {
     let write = Duration::from_millis(150);
     let work = Work::new();
     let settings = with_deadlines(Deadlines { write, ..far_deadlines() });
-    let running = Running::start(&handle, settings, with_state(work.clone(), |work, _| async move {
-        let endless = Body::stream(move |mut writer| async move {
-            let _witness = DropWitness(work);
-            loop {
-                writer.write(vec![b'x'; 64 * 1024]).await?;
-            }
-        });
-        Response::new(Status::OK, endless)
-    }));
+    let running = Running::start(&handle, settings, with_state(work.clone(), answer_without_end));
     let start = Instant::now();
     let mut client = running.connect().await;
     client.send(GET).await;
@@ -206,14 +198,11 @@ async fn untaken_stream(handle: Handle) {
 }
 
 async fn untaken_bytes(handle: Handle) {
-    // More than the kernel holds for a client that does not read.
-    const LENGTH: usize = 64 * 1024 * 1024;
-
     let write = Duration::from_millis(150);
     let settings = Settings { connections: 1, ..with_deadlines(Deadlines { write, ..far_deadlines() }) };
     let running = Running::start(&handle, settings, |request: Request<Incoming>| async move {
         let is_large = request.headers.get("large").is_some();
-        Response::new(Status::OK, Body::from(vec![b'x'; if is_large { LENGTH } else { 1 }]))
+        Response::new(Status::OK, Body::from(vec![b'x'; if is_large { MORE_THAN_HELD } else { 1 }]))
     });
     let start = Instant::now();
     let mut client = running.connect().await;
@@ -225,7 +214,7 @@ async fn untaken_bytes(handle: Handle) {
     assert!(start.elapsed() >= write);
     let taken = client.read_to_end().await;
     assert!(taken.starts_with(b"HTTP/1.1 200 "));
-    assert!(taken.len() < LENGTH);
+    assert!(taken.len() < MORE_THAN_HELD);
 }
 
 /// The kernel tells of room to write only once about a third of its buffer is free, up to 4 MiB on the loopback
@@ -237,37 +226,24 @@ async fn steadily_taken_bytes(handle: Handle) {
         Response::new(Status::OK, Body::from(vec![b'x'; MORE_THAN_HELD]))
     });
     let mut client = running.connect().await;
-    client.send(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").await;
-    expect_whole_if_taken_steadily(&mut client, 1000).await;
+    client.send(LAST_GET).await;
+    client.expect_steadily(MORE_THAN_HELD, TAKEN_STEADILY, 1000).await;
 }
 
 /// The same for a client that has ended its side, whose `idle` is shorter than the kernel takes to tell of room.
 async fn steadily_taken_stream_of_a_half_closed_client(handle: Handle) {
     let idle = Duration::from_millis(400);
     let settings = with_deadlines(Deadlines { idle, ..far_deadlines() });
-    let running = Running::start(&handle, settings, |_| async {
-        Response::new(Status::OK, Body::stream(|mut writer| async move {
-            writer.write(vec![b'x'; MORE_THAN_HELD]).await?;
-            Ok(Headers::new())
-        }))
-    });
+    let running = Running::start(&handle, settings, with_state(MORE_THAN_HELD, answer_in_one_chunk));
     let mut client = running.connect().await;
     client.send(GET).await;
     client.end_sending();
     // The kernel tells the server in large steps what a client took. At this rate they come well within `idle`.
-    expect_whole_if_taken_steadily(&mut client, 2000).await;
+    client.expect_steadily(MORE_THAN_HELD, TAKEN_STEADILY, 2000).await;
 }
 
-/// More than the kernel holds for one connection.
-const MORE_THAN_HELD: usize = 32 * 1024 * 1024;
-
-/// Takes two megabytes of a body of `MORE_THAN_HELD` bytes at `per_millisecond`, and the rest at once.
-async fn expect_whole_if_taken_steadily(client: &mut Client, per_millisecond: usize) {
-    client.take_steadily(2_000_000, per_millisecond).await;
-    let reply = client.read_reply(false).await;
-    assert_eq!((reply.code, reply.body.len()), (200, MORE_THAN_HELD));
-    assert_eq!(client.read_to_end().await, b"");
-}
+/// The bytes at the start of a large answer that a client takes at its rate. The rest would only cost time.
+const TAKEN_STEADILY: usize = 2_000_000;
 
 /// The end of the side of a client may be that of one which still wants its answer.
 async fn half_closed_client(handle: Handle) {
@@ -384,12 +360,7 @@ async fn others_beside_slow_clients(handle: Handle) {
     let running = Running::start(&handle, settings, with_state(work.clone(), |work, request| async move {
         if request.headers.get("endless").is_some() {
             work.arrived.send(()).await.unwrap();
-            let endless = Body::stream(|mut writer| async move {
-                loop {
-                    writer.write(vec![b'x'; 64 * 1024]).await?;
-                }
-            });
-            return Response::new(Status::OK, endless);
+            return answer_without_end(work, request).await;
         }
         read_body(request).await
     }));
@@ -449,13 +420,9 @@ async fn trickle_to_end(handle: &Handle, client: &Client) -> Vec<u8> {
     };
     let reading = async {
         let mut answer = Vec::new();
-        let mut buffer = [0; 4096];
-        loop {
-            match client.stream.0.read(&mut buffer).await {
-                Ok(0) | Err(_) => return answer,
-                Ok(count) => answer.extend_from_slice(&buffer[..count]),
-            }
-        }
+        // A reset counts as the end.
+        while read_more(handle, &client.stream, &mut answer).await.unwrap_or(0) > 0 {}
+        answer
     };
     match within_patience(handle, "the end of the connection", race(reading, sending)).await {
         Either::First(answer) => answer,

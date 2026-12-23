@@ -10,7 +10,7 @@ use beasync::time::{sleep, timeout};
 use beasync::{yield_now, Handle};
 use rattlebell__net_async::Socket;
 
-use crate::pace::{decide_write_portion, Pace};
+use crate::pace::{decide_write_portion, decide_write_slice, Pace};
 use crate::settings::Deadlines;
 
 /// The calls of a socket after which a connection lets the others have a turn. beasync has no budget of its own, and a
@@ -33,13 +33,6 @@ pub(super) struct Link<S> {
     is_writing: AtomicBool,
 }
 
-/// The most of `Link::slice`. Linux tells of room only once a third of its buffer is free, which a slow but honest peer
-/// may put off beyond a deadline where the buffer is large. A new call takes the room there is.
-const SLICE_MAX_MILLIS: u64 = 500;
-
-/// The least of `Link::slice`, since calls without a wait would hold the worker.
-const SLICE_MIN_MILLIS: u64 = 1;
-
 /// Why a read gave no byte.
 pub(super) enum Silence {
     TooSlow,
@@ -57,15 +50,13 @@ impl<S: Socket> Link<S> {
     #[unconfined]
     pub(super) fn new(handle: &Handle, deadlines: Deadlines, socket: S) -> Link<S> {
         let Deadlines { write, idle, slowest, .. } = deadlines;
-        // Half of `idle` leaves a peer that reads on the time to show it before `idle` is over.
-        let slice = (idle / 2).clamp(Duration::from_millis(SLICE_MIN_MILLIS), Duration::from_millis(SLICE_MAX_MILLIS));
         Link {
             handle: handle.clone(),
             deadlines,
             socket,
             calls: AtomicUsize::new(0),
             portion: decide_write_portion(write, idle, slowest),
-            slice,
+            slice: decide_write_slice(idle),
             taken_at: Mutex::new(Instant::now()),
             is_writing: AtomicBool::new(false),
         }
@@ -100,14 +91,20 @@ impl<S: Socket> Link<S> {
         let mut left = bytes;
         while !left.is_empty() {
             let portion = &left[..left.len().min(self.portion)];
-            let count = match self.wait_for_peer(pace, self.socket.write(portion)).await? {
+            let mut budget = pace.left();
+            let written = self.wait_for_peer(&mut budget, self.socket.write(portion)).await?;
+            pace.count(pace.left() - budget, 0);
+            let count = match written {
                 Some(0) => return Err(Cut),
                 Some(count) => count,
                 None => continue,
             };
-            while self.wait_for_peer(pace, self.socket.flush()).await?.is_none() {}
-            // Only now, since a socket may keep back what `write` took.
-            pace.count(Duration::ZERO, count);
+            // The bytes count only behind the flush, since a socket may keep back what `write` took. Its slices share
+            // one budget.
+            let most = pace.left_in_flight(count);
+            let mut budget = most;
+            while self.wait_for_peer(&mut budget, self.socket.flush()).await?.is_none() {}
+            pace.count_flight(most - budget, count);
             *self.taken_at.lock().unwrap() = Instant::now();
             left = &left[count..];
         }
@@ -116,24 +113,22 @@ impl<S: Socket> Link<S> {
     }
 
     /// Awaits a call of the socket that may have to wait for the peer to take bytes, and gives its output, or `None`
-    /// once its slice is over and a new call has to go on. The wait counts on `pace`; what the peer took by it is for
-    /// the caller to count.
+    /// once its slice is over and a new call has to go on. The wait comes off `budget`, the time still granted.
     #[unconfined]
-    async fn wait_for_peer<T, F>(&self, pace: &mut Pace, call: F) -> Result<Option<T>, Cut>
+    async fn wait_for_peer<T, F>(&self, budget: &mut Duration, call: F) -> Result<Option<T>, Cut>
     where
         F: Future<Output = io::Result<T>>,
     {
         self.take_turn().await;
-        let left = pace.left();
         let begun = Instant::now();
-        let output = match timeout(&self.handle, left.min(self.slice), call).await {
+        let output = match timeout(&self.handle, self.slice.min(*budget), call).await {
             Ok(Ok(output)) => Some(output),
             Ok(Err(_)) => return Err(Cut),
             // The last call comes with no time left, so it still takes the room that came during the wait before it.
-            Err(_) if left.is_zero() => return Err(Cut),
+            Err(_) if budget.is_zero() => return Err(Cut),
             Err(_) => None,
         };
-        pace.count(begun.elapsed(), 0);
+        *budget = budget.saturating_sub(begun.elapsed());
         Ok(output)
     }
 

@@ -22,6 +22,11 @@ use crate::runtime::{bind, patience, read_more, within_patience};
 rattlebell__http_async::beasync_sockets!(Listening, Stream);
 
 pub const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+/// The same, behind which the server ends the connection.
+pub const LAST_GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+
+/// More than the buffers of the kernel hold for one connection.
+pub const MORE_THAN_HELD: usize = 64 << 20;
 
 pub fn get(path: &str) -> Vec<u8> {
     format!("GET {} HTTP/1.1\r\nHost: a\r\n\r\n", path).into_bytes()
@@ -116,6 +121,24 @@ pub async fn answer_in_two_parts(work: Work, _request: Request<Incoming>) -> Res
     }))
 }
 
+/// Streams `x` for `length` times, which the server gets in one chunk.
+pub async fn answer_in_one_chunk(length: usize, _request: Request<Incoming>) -> Response<Body> {
+    Response::new(Status::OK, Body::stream(move |mut writer| async move {
+        writer.write(vec![b'x'; length]).await?;
+        Ok(Headers::new())
+    }))
+}
+
+/// Streams for ever, and tells `work` once the function that writes the body is dropped.
+pub async fn answer_without_end(work: Work, _request: Request<Incoming>) -> Response<Body> {
+    Response::new(Status::OK, Body::stream(move |mut writer| async move {
+        let _witness = DropWitness(work);
+        loop {
+            writer.write(vec![b'x'; 64 * 1024]).await?;
+        }
+    }))
+}
+
 /// Logs and tells that the future which holds it is dropped.
 pub struct DropWitness(pub Work);
 
@@ -134,24 +157,31 @@ where
     F: Future + Send + 'static,
     F::Output: Into<Answer<S>>,
 {
-    let listener = SingleListener(Mutex::new(Some(socket)));
+    let (arrivals, arriving) = channel::channel(1);
+    arrivals.try_send(Ok(socket)).ok().unwrap();
     let of_server = handle.clone();
-    handle.spawn(async move { serve(&of_server, settings, listener, handler, pending::<()>()).await })
+    handle.spawn(async move { serve(&of_server, settings, ScriptedListener(arriving), handler, pending::<()>()).await })
 }
 
-/// Gives its one connection, and then none.
-struct SingleListener<S>(Mutex<Option<S>>);
+/// Gives each connection and each error that the test sends it, and once the sender is gone, nothing more.
+pub struct ScriptedListener<S>(pub channel::Receiver<io::Result<S>>);
 
-impl<S: Socket> Listener for SingleListener<S> {
+impl<S: Socket> Listener for ScriptedListener<S> {
     type Socket = S;
 
     async fn accept(&self) -> io::Result<S> {
-        let socket = self.0.lock().unwrap().take();
-        match socket {
-            Some(socket) => Ok(socket),
+        match self.0.recv().await {
+            Some(arrival) => arrival,
             None => pending().await,
         }
     }
+}
+
+/// Waits until the server has dropped the `ScriptedListener` that `arrivals` sends to. Until then it takes the error,
+/// ECONNABORTED, as one of a single peer and accepts again.
+pub async fn wait_until_closed<S: Socket>(handle: &Handle, arrivals: &channel::Sender<io::Result<S>>) {
+    let closing = async { while arrivals.send(Err(io::Error::from_raw_os_error(103))).await.is_ok() {} };
+    within_patience(handle, "the end of the listener", closing).await;
 }
 
 /// Never waits: it reads `opening` and then `repeated` without an end, and takes whatever is written.
@@ -314,17 +344,22 @@ impl<S: Socket> Client<S> {
         }
     }
 
-    /// Takes the next `count` bytes no faster than `per_millisecond`, and keeps them for the other methods. After a
-    /// pause it catches up.
-    pub async fn take_steadily(&mut self, count: usize, per_millisecond: usize) {
+    /// Expects a 200 whose body is `x` for `length` times, and then the end of the connection. It takes the first
+    /// `steadily` bytes of the answer no faster than `per_millisecond`, and the rest at once. After a pause it catches
+    /// up.
+    pub async fn expect_steadily(&mut self, length: usize, steadily: usize, per_millisecond: usize) {
         let start = Instant::now();
-        while self.unread.len() < count {
+        while self.unread.len() < steadily {
             let due = start.elapsed().as_millis() as usize * per_millisecond;
-            while self.unread.len() < due.min(count) {
+            while self.unread.len() < due.min(steadily) {
                 self.expect_more().await;
             }
             sleep(&self.handle, Duration::from_millis(5)).await;
         }
+        let reply = self.read_reply(false).await;
+        assert_eq!((reply.code, reply.body.len()), (200, length));
+        assert!(reply.body.iter().all(|byte| *byte == b'x'));
+        assert_eq!(self.read_to_end().await, b"");
     }
 
     /// The next response with its body. `to_head` tells that the request was a `HEAD`, whose response has none.
