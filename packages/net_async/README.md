@@ -1,9 +1,9 @@
 # @rattlebell/net_async
 
 The sockets of async libraries on the runtime [`beasync`][beasync]. A library reads, writes, and connects through the
-traits `Socket`, `Listener`, and `Connector`; a program fills them in over TCP with one macro. Beside them stand what
-every client needs: a connect to a host by its name, over all its addresses and under one deadline, a write of a whole
-buffer, and a look at whether an idle connection is still fit for use.
+traits `Socket`, `Listener`, and `Connector`; a program fills them in over TCP with two macros. Beside them stand
+what every client needs: a connect to a host by its name, over all its addresses and under one deadline, a write of a
+whole buffer, and a look at whether an idle connection is still fit for use.
 
 You need this package to write a library that talks over a network, or to call one that does.
 
@@ -37,12 +37,8 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-The program names `beasync` as a dependency of its own. While version 0.1.0 of it is younger than 72 hours, bell takes
-it only for a project whose root manifest lists it:
-
-```json
-"minimumReleaseAgeExclude": ["rattlebell__*", "beasync"]
-```
+The program names `beasync` as a dependency of its own; the README of the [repository][repository] says under "Using a
+version early" how a project takes a version younger than 72 hours.
 
 ## Why the program declares the sockets
 
@@ -118,3 +114,4 @@ The error, with `Debug` and `Display`:
 Apache License 2.0, see [LICENSE](LICENSE).
 
 [beasync]: https://rattlebell.com/packages/beasync
+[repository]: https://github.com/rattlebell/io
