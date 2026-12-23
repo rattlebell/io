@@ -197,10 +197,12 @@ impl Task {
             match self.dialer.open().await {
                 Ok(link) => {
                     let Err(cause) = self.serve(&link).await else { return };
-                    if let Standing::Sound = self.standing {
+                    // Who listens to nothing loses nothing.
+                    if matches!(self.standing, Standing::Sound) && !self.topics.is_empty() {
                         self.inbox.push(SubscriberEvent::Interrupted(cause));
                         self.standing = Standing::Interrupted;
                     }
+                    drop(link);
                     sleep(&self.handle, Duration::from_millis(AFTER_BREAK_MILLISECONDS)).await;
                 }
                 Err(why) => {

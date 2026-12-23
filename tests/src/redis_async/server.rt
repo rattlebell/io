@@ -194,6 +194,12 @@ impl Peer {
         &self.read
     }
 
+    /// Ends the connection, and returns once the client has noticed and let go of it.
+    pub async fn ends(mut self) {
+        self.socket.shutdown().await.unwrap();
+        self.is_left().await;
+    }
+
     /// Waits until the client ends the connection, which it has to do without another command.
     #[track_caller]
     pub async fn is_left(&mut self) {
