@@ -1,9 +1,6 @@
 //! A server over a socket that keeps what is written until its `flush`, as a TLS stream may.
 
 use std::future::Future;
-use std::io;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use beasync::time::sleep;
@@ -14,7 +11,7 @@ use super::harness::{
     answer_in_one_chunk, answer_in_two_parts, far_deadlines, serve_one, with_deadlines, with_state, Client, Work, GET,
     LAST_GET,
 };
-use crate::memory::{pair, MemorySocket};
+use crate::memory::{pair, HoldingSocket, MemorySocket};
 use crate::runtime::{run_on_runtime, within_patience};
 
 pub fn run() {
@@ -103,8 +100,8 @@ async fn stall_and_catch_up(handle: Handle) {
 /// An `idle` of 0 lets no connection wait for a next request, and has no part in how a response goes out.
 async fn whole_body_in_one_write(handle: Handle) {
     let (client, below) = pair(8192);
-    let lengths = Arc::new(Mutex::new(Vec::new()));
-    let socket = HoldingSocket { below, held: Mutex::new(Vec::new()), lengths: lengths.clone() };
+    let socket = HoldingSocket::new(below);
+    let lengths = socket.lengths.clone();
     let handler = |_| async { Response::new(Status::OK, Body::from(vec![b'x'; 4000])) };
     let deadlines = Deadlines { idle: Duration::ZERO, ..far_deadlines() };
     let _serving = serve_one(&handle, with_deadlines(deadlines), socket, handler);
@@ -134,44 +131,6 @@ where
     F::Output: Into<Answer<HoldingSocket>>,
 {
     let (client, below) = pair(capacity);
-    let socket = HoldingSocket { below, held: Mutex::new(Vec::new()), lengths: Arc::default() };
-    let _serving = serve_one(handle, with_deadlines(deadlines), socket, handler);
+    let _serving = serve_one(handle, with_deadlines(deadlines), HoldingSocket::new(below), handler);
     Client::over(handle, client)
-}
-
-/// Hands on to `below` at a flush alone, and records the length of each write.
-struct HoldingSocket {
-    below: MemorySocket,
-    held: Mutex<Vec<u8>>,
-    lengths: Arc<Mutex<Vec<usize>>>,
-}
-
-impl Socket for HoldingSocket {
-    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.below.read(buffer).await
-    }
-
-    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        self.lengths.lock().unwrap().push(bytes.len());
-        self.held.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    async fn shutdown(&self) -> io::Result<()> {
-        self.flush().await?;
-        self.below.shutdown().await
-    }
-
-    fn flush(&self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
-        Box::pin(async move {
-            loop {
-                let held = self.held.lock().unwrap().clone();
-                if held.is_empty() {
-                    return Ok(());
-                }
-                let count = self.below.write(&held).await?;
-                self.held.lock().unwrap().drain(..count);
-            }
-        })
-    }
 }

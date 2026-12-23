@@ -10,6 +10,7 @@ pub fn run() {
     blocks_of_other_kinds();
     certificates_that_are_left_out();
     blocks_without_an_end();
+    blocks_without_a_beginning();
     any_cut_and_any_byte();
     lawful_traits();
 }
@@ -32,6 +33,9 @@ fn whole_texts() {
         between.replace('\n', " \t\n"),
         between.replace('\n', "\n    "),
         format!("\u{feff}{ROOT}{STRANGER}"),
+        // Two files that each start with a byte order mark, one behind the other.
+        format!("\u{feff}{ROOT}\u{feff}{STRANGER}"),
+        format!("{ROOT}\u{feff}{STRANGER}"),
         [ROOT, STRANGER].concat().trim_end().to_string(),
         [ROOT, STRANGER].concat().replace(" CERTIFICATE-----", " X509 CERTIFICATE-----"),
     ];
@@ -83,8 +87,17 @@ fn blocks_without_an_end() {
     assert_eq!(counts(&[&open, STRANGER].concat()), (1, 1));
     assert_eq!(counts("-----BEGIN CERTIFICATE-----"), (0, 1));
     assert_eq!(counts("-----BEGIN PRIVATE KEY-----\nAAAA\n"), (0, 0));
-    // An end without a beginning.
-    assert_eq!(counts(&["-----END CERTIFICATE-----\n", ROOT].concat()), (1, 0));
+}
+
+fn blocks_without_a_beginning() {
+    assert_eq!(counts(&["-----END CERTIFICATE-----\n", ROOT].concat()), (1, 1));
+    assert_eq!(counts("-----END TRUSTED CERTIFICATE-----"), (0, 1));
+    assert_eq!(counts("-----END PRIVATE KEY-----"), (0, 0));
+    // Files joined where the first has no line break at its end, so that a line of the next stands behind its last.
+    let root = ROOT.trim_end();
+    assert_eq!(counts(&[root, STRANGER].concat()), (0, 2));
+    assert_eq!(counts(&format!("{root}\u{feff}{STRANGER}")), (0, 2));
+    assert_eq!(counts(&[&KEY[..60], ROOT, STRANGER].concat()), (1, 1));
 }
 
 /// A block is taken as it is or counted, wherever the text is cut or changed.
@@ -103,7 +116,7 @@ fn any_cut_and_any_byte() {
             let mut changed = bytes.to_vec();
             changed[place] = byte;
             let roots = parse_roots(&changed);
-            assert!(roots.anchors.len() + roots.left_out <= 1);
+            assert_eq!(roots.anchors.len() + roots.left_out, 1, "byte {} is {}", place, byte);
             // A line break more changes nothing, and any other change of a certificate leaves another one.
             if byte != b'\n' && bytes[place] != byte && place > start && place < bytes.len() - start {
                 assert_ne!(roots.anchors, whole.anchors, "byte {} is {}", place, byte);

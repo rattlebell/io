@@ -10,21 +10,21 @@ use rattlebell__net_async::{write_all, Socket};
 use rattlebell__tls_async::Limits;
 
 use super::certificates::ROOT;
-use super::harness::{connected, connected_over, run_test, sample, trusting, ROOMY};
+use super::harness::{connected, connected_over, sample, trusting, ROOMY};
 use super::server::{Server, Writer, ALERT, APPLICATION_DATA, HANDSHAKE, KEY_UPDATE};
-use super::sockets::{Buffered, Endless, Exclusive, Source};
-use crate::memory::pair;
-use crate::runtime::{poll_once, within_patience};
+use super::sockets::{Endless, Exclusive, Source};
+use crate::memory::{pair, HoldingSocket};
+use crate::runtime::{poll_once, read_to_end, run_on_runtime, within_patience};
 
 /// The bytes of a KeyUpdate in its record: the header, the message, the type, and the tag.
 const UPDATE_LEN: usize = 5 + 5 + 1 + 16;
 
 pub fn run() {
-    run_test(updates_of_the_server);
-    run_test(updates_of_the_client);
-    run_test(answers_stay_bounded);
-    run_test(calls_beside_a_read_that_flushes);
-    run_test(messages_past_the_limit);
+    run_on_runtime(updates_of_the_server);
+    run_on_runtime(updates_of_the_client);
+    run_on_runtime(answers_stay_bounded);
+    run_on_runtime(calls_beside_a_read_that_flushes);
+    run_on_runtime(messages_past_the_limit);
     records_without_an_end(Writer::seal_ticket);
     records_without_an_end(|writer| writer.seal_key_update(false));
     records_without_an_end(|writer| writer.seal(APPLICATION_DATA, b""));
@@ -126,7 +126,7 @@ async fn calls_beside_a_read_that_flushes(handle: Handle) {
     let config = trusting(ROOT).with_limits(Limits::default().with_max_messages_between_data(usize::MAX));
     let (client, peer) = pair(1000);
     // It takes every write at once, so a call that waits is a flush.
-    let socket = Exclusive::new(Buffered::new(client));
+    let socket = Exclusive::new(HoldingSocket::new(client));
     let is_flushing = socket.is_busy.clone();
     let (stream, mut server) = connected_over(&handle, &config, (socket, peer)).await;
     let mut buffer = [0; 10];
@@ -193,7 +193,8 @@ fn records_without_an_end(next: fn(&mut Writer) -> Vec<u8>) {
         let ends = (Endless { socket: client, source: source.clone() }, peer);
         let (stream, Server { writer, reader: _reader, .. }) = connected_over(&handle, &config, ends).await;
         source.start(writer);
-        let reading = handle.spawn(async move { read_to_end(&stream).await });
+        let of_reader = handle.clone();
+        let reading = handle.spawn(async move { read_to_end(&of_reader, &stream).await });
 
         // The other task sees the first one get on, which takes many turns of both.
         let seen = source.clone();
@@ -210,16 +211,4 @@ fn records_without_an_end(next: fn(&mut Writer) -> Vec<u8>) {
         writer.close_notify().await;
         assert_eq!(within_patience(&handle, "the data", reading).await.ok().unwrap(), b"enough");
     });
-}
-
-/// The bytes of `stream` up to its end, for a task of its own.
-async fn read_to_end<S: Socket>(stream: &S) -> Vec<u8> {
-    let mut read = Vec::new();
-    let mut buffer = [0; 10];
-    loop {
-        match stream.read(&mut buffer).await.unwrap() {
-            0 => return read,
-            count => read.extend_from_slice(&buffer[..count]),
-        }
-    }
 }

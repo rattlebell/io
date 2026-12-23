@@ -28,7 +28,7 @@ const STORES: [&str; 5] = [
 /// a thread that may block: `handle.spawn_blocking(|| read_roots("ca.pem")).await`.
 #[unconfined]
 pub fn read_roots<P: AsRef<Path>>(path: P) -> Result<Roots, RootsError> {
-    roots_of(File::open(path.as_ref()).map_err(RootsError::Read)?)
+    read_roots_from(File::open(path.as_ref()).map_err(RootsError::Read)?)
 }
 
 /// Reads the roots this machine trusts, from the first of these files that exists:
@@ -44,10 +44,10 @@ pub fn read_roots<P: AsRef<Path>>(path: P) -> Result<Roots, RootsError> {
 ///
 /// It blocks the thread as `read_roots` does.
 #[unconfined]
-pub fn system_roots() -> Result<Roots, RootsError> {
+pub fn read_system_roots() -> Result<Roots, RootsError> {
     for store in STORES {
         match File::open(store) {
-            Ok(file) => return roots_of(file),
+            Ok(file) => return read_roots_from(file),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(RootsError::Read(error)),
         }
@@ -56,7 +56,7 @@ pub fn system_roots() -> Result<Roots, RootsError> {
 }
 
 #[unconfined]
-fn roots_of(file: File) -> Result<Roots, RootsError> {
+fn read_roots_from(file: File) -> Result<Roots, RootsError> {
     let mut text = Vec::new();
     // One byte more tells a file that is too long from one that just fits.
     file.take(FILE_MAX as u64 + 1).read_to_end(&mut text).map_err(RootsError::Read)?;

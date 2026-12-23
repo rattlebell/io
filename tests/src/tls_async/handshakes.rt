@@ -1,32 +1,32 @@
 //! The handshake: what goes wrong in it, its deadline, its random bytes, and ALPN.
 
+use std::future::pending;
 use std::time::{Duration, Instant};
 
-use beasync::time::{sleep, timeout};
-use beasync::{join, race, Handle};
+use beasync::time::sleep;
+use beasync::{join, race, Either, Handle};
 use rattlebell__net_async::{write_all, Socket};
 use rattlebell__tls_async::{connect, ConfigError, HandshakeError, ServerName, TlsError};
 
 use super::certificates::ROOT;
-use super::harness::{connected, connected_over, run_test, sample, shake_hands, trusting, ROOMY};
+use super::harness::{connected, connected_over, sample, shake_hands, trusting, ROOMY};
 use super::server::{plain, randoms_of, Script, ALERT};
-use super::sockets::{Buffered, Meddler};
-use crate::memory::pair;
-use crate::runtime::{patience, read_to_end};
+use crate::memory::{pair, HoldingSocket};
+use crate::runtime::{patience, read_to_end, run_on_runtime, within_patience};
 
 pub fn run() {
-    run_test(any_capacity);
-    run_test(cut_at_every_byte);
-    run_test(changed_flight);
-    run_test(refused_by_an_alert);
-    run_test(no_tls_at_all);
-    run_test(broken_socket);
-    run_test(deadline);
-    run_test(new_random_bytes_each_time);
-    run_test(protocol_by_alpn);
-    run_test(protocols_too_long);
-    run_test(data_behind_the_flight);
-    run_test(socket_that_buffers);
+    run_on_runtime(any_capacity);
+    run_on_runtime(cut_at_every_byte);
+    run_on_runtime(changed_flight);
+    run_on_runtime(refused_by_an_alert);
+    run_on_runtime(no_tls_at_all);
+    run_on_runtime(broken_socket);
+    run_on_runtime(deadline);
+    run_on_runtime(new_random_bytes_each_time);
+    run_on_runtime(protocol_by_alpn);
+    run_on_runtime(protocols_too_long);
+    run_on_runtime(data_behind_the_flight);
+    run_on_runtime(socket_that_buffers);
 }
 
 async fn any_capacity(handle: Handle) {
@@ -42,8 +42,8 @@ async fn cut_at_every_byte(handle: Handle) {
     let config = trusting(ROOT);
     let (_, server) = connected(&handle, ROOMY).await;
     for end in 0..server.flight_len {
-        let (client, peer) = pair(ROOMY);
-        match shake_hands(&handle, &config, (Meddler::cutting(client, end), peer), Script::default()).await {
+        let script = Script { cut: Some(end), ..Script::default() };
+        match shake_hands(&handle, &config, pair(ROOMY), script).await {
             // The alert close_notify, which stands for a cut.
             (Err(HandshakeError::Tls(TlsError::Truncated)), Err(Some(0))) => {}
             (result, alert) => panic!("cut after {} bytes: {:?} and {:?}", end, result.err(), alert.err()),
@@ -55,8 +55,8 @@ async fn changed_flight(handle: Handle) {
     let config = trusting(ROOT);
     // Bytes of the protected record.
     for place in [200, 500] {
-        let (client, peer) = pair(ROOMY);
-        match shake_hands(&handle, &config, (Meddler::changing(client, place), peer), Script::default()).await {
+        let script = Script { changed: Some(place), ..Script::default() };
+        match shake_hands(&handle, &config, pair(ROOMY), script).await {
             (Err(HandshakeError::Tls(TlsError::RecordNotAuthentic)), Err(Some(20))) => {}
             (result, alert) => panic!("byte {} changed: {:?} and {:?}", place, result.err(), alert.err()),
         }
@@ -108,21 +108,17 @@ async fn deadline(handle: Handle) {
         let start = Instant::now();
         let connecting = connect(&handle, &config, ServerName::parse("server.example").unwrap(), client, most);
         let dripping = async {
+            if !drips {
+                pending::<()>().await;
+            }
             write_all(&server, &[22, 3, 3, 0x3f, 0xff]).await.unwrap();
             loop {
                 write_all(&server, &[2]).await.unwrap();
                 sleep(&handle, Duration::from_millis(10)).await;
             }
         };
-        let ended = if drips {
-            match timeout(&handle, patience(), race(connecting, dripping)).await {
-                Ok(beasync::Either::First(result)) => result,
-                _ => panic!("the deadline did not hold"),
-            }
-        } else {
-            timeout(&handle, patience(), connecting).await.ok().unwrap()
-        };
-        assert!(matches!(ended, Err(HandshakeError::TimedOut)));
+        let ended = within_patience(&handle, "the deadline", race(connecting, dripping)).await;
+        assert!(matches!(ended, Either::First(Err(HandshakeError::TimedOut))));
         assert!(start.elapsed() >= most);
     }
 }
@@ -188,7 +184,7 @@ async fn data_behind_the_flight(handle: Handle) {
 
 async fn socket_that_buffers(handle: Handle) {
     let (client, peer) = pair(ROOMY);
-    let (stream, mut server) = connected_over(&handle, &trusting(ROOT), (Buffered::new(client), peer)).await;
+    let (stream, mut server) = connected_over(&handle, &trusting(ROOT), (HoldingSocket::new(client), peer)).await;
     write_all(&stream, &sample(20_000)).await.unwrap();
     assert_eq!(server.reader.data(20_000).await, sample(20_000));
     stream.write(b"last").await.unwrap();

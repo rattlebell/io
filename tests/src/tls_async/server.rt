@@ -67,6 +67,10 @@ pub struct Script {
     pub alpn_protocol: Option<&'static [u8]>,
     /// The data it sends right behind its Finished, before the client is done.
     pub early_data: &'static [u8],
+    /// How many bytes it sends before it ends the stream, less than its whole flight.
+    pub cut: Option<usize>,
+    /// The place of a byte of its flight that someone on the way changed.
+    pub changed: Option<usize>,
 }
 
 /// One connection after the handshake, in two halves that work at the same time.
@@ -106,7 +110,14 @@ impl Server {
             return Err(None);
         };
         let mut flight = Flight::new(&client_hello, script);
-        let _ = write_all(&*socket, &flight.records).await;
+        if let Some(place) = script.changed {
+            flight.records[place] ^= 1;
+        }
+        let end = script.cut.unwrap_or(flight.records.len());
+        let _ = write_all(&*socket, &flight.records[..end]).await;
+        if script.cut.is_some() {
+            socket.shutdown().await.unwrap();
+        }
 
         reader.keys = Some(flight.receiving);
         loop {

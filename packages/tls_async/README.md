@@ -20,14 +20,14 @@ use std::fmt::Display;
 use std::time::Duration;
 
 use rattlebell__net_async::{write_all, Socket};
-use rattlebell__tls_async::{system_roots, ClientConfig, ServerName};
+use rattlebell__tls_async::{read_system_roots, ClientConfig, ServerName};
 
 rattlebell__net_async::beasync_sockets!(Stream);
 rattlebell__net_async::beasync_connector!(Connecting, Stream);
 
 fn main() -> Result<(), String> {
     // Both are made once and serve every connection.
-    let roots = system_roots().map_err(text)?;
+    let roots = read_system_roots().map_err(text)?;
     let config = ClientConfig::new(roots.anchors).map_err(text)?;
 
     let runtime = beasync::Runtime::new().map_err(text)?;
@@ -67,8 +67,11 @@ than 72 hours.
 The connection, whose functions are `#[unconfined]` but for `alpn_protocol`:
 
 - `connect(handle, config: &ClientConfig, name: ServerName, socket, most: Duration)
-  -> Result<TlsStream<S>, HandshakeError>`: shakes hands over a socket that has carried nothing yet. `most` holds the
-  whole handshake. A call that is dropped gives the connection up.
+  -> Result<TlsStream<S>, HandshakeError>`: shakes hands over the socket. `most` holds the whole handshake. A call that
+  is dropped gives the connection up. The next bytes of the socket have to be those of the handshake, in both
+  directions: a protocol that asks for TLS in plain text first, as those of PostgreSQL and MySQL do, does so before the
+  call. A client that has then already read bytes beyond the answer of the server gives the connection up, since anyone
+  on the way may have sent them.
 - `TlsStream<S>`: the connection, a `Socket` with `read`, `write`, `flush`, and `shutdown`.
   - `alpn_protocol(&self) -> Option<&[u8]>`: the protocol the server selected by ALPN. A server may select none although
     the config offered some, so check it.
@@ -76,10 +79,8 @@ The connection, whose functions are `#[unconfined]` but for `alpn_protocol`:
 
 The roots:
 
-- `system_roots() -> Result<Roots, RootsError>`: those of the first of these files that exists:
-  `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`,
-  `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem`, and `/etc/ssl/cert.pem`. It reads no environment
-  variable.
+- `read_system_roots() -> Result<Roots, RootsError>`: those the machine trusts, from the first store of a Linux
+  distribution it finds. Its doc comment lists the files. It reads no environment variable.
 - `read_roots(path) -> Result<Roots, RootsError>`: those of a PEM file of at most 16 MiB.
 - `pem::parse_roots(text: &[u8]) -> Roots`: those of a PEM text. It does no IO.
 - `pem::Roots { anchors, left_out }`: the certificates that could be read, and how many could not. It has the lawful
@@ -96,6 +97,14 @@ they have no `Eq`, `Ord`, or `Hash`:
   `Config(ConfigError)`; `Random(SourceError)`, when the kernel gave no random bytes; and `Clock(RangeError)`.
 - `RootsError`: `Read(io::Error)`; `TooLong`; `NoRoot { left_out }`, for a file without one certificate that could be
   read; and `NoStore`, for a machine without any of the known files, such as a small container image.
+
+The types inside them are given on too, so a client tells one fault from another without their texts and without another
+dependency. An expired certificate, for example, is `HandshakeError::Tls(TlsError::InvalidChain(error))` where
+`error.kind` is `ChainErrorKind::Expired`:
+
+- of `rattlebell__x509`: `ChainError`, `ChainErrorKind`, `CertificateError`, and `KnownExtension`;
+- of `rattlebell__tls`: `MessageKind`, `ExtensionFault`, and `AlertDescription`, which `TlsError::alert` gives;
+- `SourceError` of [`secure_random`][secure_random], and `RangeError` of [`rattlebell__datetime`][datetime].
 
 `TlsStream` and `MaybeTls` hold a socket and secrets, so they have none of these traits and no `Debug` either. No error
 holds a secret.
@@ -114,19 +123,22 @@ holds a secret.
   before a fault comes first, and each later `read` gives the fault again. The server learns of it by an alert, as far
   as the socket takes it at once.
 - **`shutdown` ends the own side:** all that was written goes out, then close_notify, and then the side of the socket
-  ends. After it `read` goes on and `write` is a `BrokenPipe`. It waits for a server that takes no bytes, so put a
-  deadline around it. A stream that is dropped without it closes the socket without a close_notify.
+  ends. After it `read` goes on and `write` is a `BrokenPipe`. An error of it is the one that kept the data back,
+  else the one of the end of the socket, and a server that has already closed its socket behind its own close_notify
+  makes none. It waits for a server that takes no bytes, so put a deadline around it. A stream that is dropped without
+  it closes the socket without a close_notify.
 - **A server cannot use up memory or hold the worker.** `rattlebell__tls` ends a connection after 32 messages or empty
   records without data between them. Where a caller raises that, other tasks still have their turns, and a server that
   asks for new keys and takes no answer is not read further once 64 KiB wait for it.
 - Each connection has new random bytes of the kernel by [`secure_random`][secure_random], and its time from the clock of
   the system.
-- **Reading the roots blocks the thread.** `system_roots` and `read_roots` are plain functions, because a program calls
-  them once, before its first connection and often before it has a runtime. In a task, give them a thread that may
-  block: `handle.spawn_blocking(system_roots).await`.
+- **Reading the roots blocks the thread.** `read_system_roots` and `read_roots` are plain functions, because a program
+  calls them once, before its first connection and often before it has a runtime. In a task, give them a thread that may
+  block: `handle.spawn_blocking(read_system_roots).await`.
 - **Certificates that cannot be read are counted, not hidden.** `Roots::left_out` counts one with broken base64, one
-  without its end, one that is no strict DER by `rattlebell__x509`, and one in the form `TRUSTED CERTIFICATE` of
-  OpenSSL. Other blocks, such as private keys, are skipped. Look at the count when every root of a file matters.
+  without its beginning or its end, one that is no strict DER by `rattlebell__x509`, and one in the form
+  `TRUSTED CERTIFICATE` of OpenSSL. Other blocks, such as private keys, are skipped. Look at the count when every root
+  of a file matters.
 
 ## Limits
 
@@ -145,6 +157,7 @@ holds a secret.
 Apache License 2.0, see [LICENSE](LICENSE).
 
 [beasync]: https://rattlebell.com/packages/beasync
+[datetime]: https://rattlebell.com/packages/rattlebell__datetime
 [net_async]: https://rattlebell.com/packages/rattlebell__net_async
 [repository]: https://github.com/rattlebell/io
 [secure_random]: https://rattlebell.com/packages/rattlebell__secure_random

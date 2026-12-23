@@ -1,20 +1,18 @@
 //! What holds with any server: the cases of the certificates, which run against the server in memory and against
 //! `openssl`, and data that goes both ways.
 
-use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Waker};
 
 use beasync::{join, Handle};
 use rattlebell__net_async::{is_quiet, write_all, Connector, Socket};
-use rattlebell__tls_async::{connect, HandshakeError, MaybeTls, ServerName};
+use rattlebell__tls_async::{connect, ChainError, ChainErrorKind, HandshakeError, MaybeTls, ServerName, TlsError};
 
 use super::certificates::{ROOT, STRANGER};
-use super::harness::{connected, run_test, sample, trusting, ROOMY};
+use super::harness::{connected, sample, trusting, ROOMY};
 use super::server::{Script, Server, ALERT};
 use crate::memory::pair;
-use crate::runtime::{local, patience, poll_once, read_to_end};
+use crate::runtime::{local, patience, poll_once, read_to_end, run_on_runtime};
 
 rattlebell__net_async::beasync_sockets!(Stream);
 rattlebell__net_async::beasync_connector!(Connecting, Stream);
@@ -23,16 +21,16 @@ rattlebell__net_async::beasync_connector!(Connecting, Stream);
 const PEER_PORT: &str = "TLS_PEER_PORT";
 
 pub fn run() {
-    run_test(cases_in_memory);
+    run_on_runtime(cases_in_memory);
     match std::env::var(PEER_PORT) {
-        Ok(port) => run_test(|handle| cases_against_openssl(handle, port.parse().unwrap())),
+        Ok(port) => run_on_runtime(|handle| cases_against_openssl(handle, port.parse().unwrap())),
         Err(_) => println!("tls_async: openssl is left out, since {} names no port of it", PEER_PORT),
     }
-    run_test(large_transfers_both_ways_at_once);
-    run_test(read_that_waits_beside_a_write);
-    run_test(data_waits_for_the_flush);
-    run_test(empty_calls);
-    run_test(either_kind_of_connection);
+    run_on_runtime(large_transfers_both_ways_at_once);
+    run_on_runtime(read_that_waits_beside_a_write);
+    run_on_runtime(data_waits_for_the_flush);
+    run_on_runtime(empty_calls);
+    run_on_runtime(either_kind_of_connection);
 }
 
 /// A server that each test server plays: it has a certificate for `server.example`, and an expired one for
@@ -45,30 +43,19 @@ struct Case {
 
 /// How the client refuses.
 struct Refusal {
-    text: &'static str,
+    /// What is wrong with the certificate of the server.
+    kind: ChainErrorKind,
     /// The alert the server gets.
     alert: u8,
 }
 
 fn cases() -> [Case; 4] {
-    let refusal = |text, alert| Some(Refusal { text, alert });
+    let refusal = |kind, alert| Some(Refusal { kind, alert });
     [
         Case { server_name: "server.example", root: ROOT, refusal: None },
-        Case {
-            server_name: "other.example",
-            root: ROOT,
-            refusal: refusal("certificate 0 of the path: it is not for the name of the server", 42),
-        },
-        Case {
-            server_name: "expired.example",
-            root: ROOT,
-            refusal: refusal("certificate 0 of the path: it has expired", 45),
-        },
-        Case {
-            server_name: "server.example",
-            root: STRANGER,
-            refusal: refusal("certificate 0 of the path: its issuer is unknown", 48),
-        },
+        Case { server_name: "other.example", root: ROOT, refusal: refusal(ChainErrorKind::NameMismatch, 42) },
+        Case { server_name: "expired.example", root: ROOT, refusal: refusal(ChainErrorKind::Expired, 45) },
+        Case { server_name: "server.example", root: STRANGER, refusal: refusal(ChainErrorKind::UnknownIssuer, 48) },
     ]
 }
 
@@ -83,9 +70,10 @@ async fn play<S: Socket>(handle: &Handle, case: &Case, socket: S) {
             stream.shutdown().await.unwrap();
         }
         (Err(HandshakeError::Tls(error)), Some(refusal)) => {
-            assert!(error.to_string().contains(refusal.text), "{}: {}", case.server_name, error);
+            let expected = TlsError::InvalidChain(ChainError { depth: 0, kind: refusal.kind });
+            assert_eq!(error, expected, "{}", case.server_name);
         }
-        (Ok(_), Some(refusal)) => panic!("{} was taken although {}", case.server_name, refusal.text),
+        (Ok(_), Some(refusal)) => panic!("{} was taken although {}", case.server_name, refusal.kind),
         (Err(error), _) => panic!("{}: {}", case.server_name, error),
     }
 }
@@ -96,8 +84,8 @@ async fn cases_in_memory(handle: Handle) {
         let serving = async {
             match (Server::accept(server, Script::default()).await, &case.refusal) {
                 (Ok(server), None) => server.serve().await,
-                (Err(alert), Some(refusal)) => assert_eq!(alert, Some(refusal.alert), "{}", refusal.text),
-                (Ok(_), Some(refusal)) => panic!("the client went on although {}", refusal.text),
+                (Err(alert), Some(refusal)) => assert_eq!(alert, Some(refusal.alert), "{}", refusal.kind),
+                (Ok(_), Some(refusal)) => panic!("the client went on although {}", refusal.kind),
                 (Err(alert), None) => panic!("the client refused {} by {:?}", case.server_name, alert),
             }
         };
@@ -139,7 +127,7 @@ async fn read_that_waits_beside_a_write(handle: Handle) {
     let mut buffer = [0; 10];
     {
         let mut reading = pin!(stream.read(&mut buffer));
-        assert!(reading.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        assert!(poll_once(reading.as_mut()).await.is_none());
         let (written, data) = join(write_all(&stream, b"question"), server.reader.data(8)).await;
         written.unwrap();
         assert_eq!(data, b"question");
