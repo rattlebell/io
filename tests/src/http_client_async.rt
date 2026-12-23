@@ -1,5 +1,6 @@
 mod address;
 mod cookies;
+mod cookies_in_use;
 mod exchange;
 mod guard;
 mod network;
@@ -22,6 +23,7 @@ pub fn run() {
     responses::run();
     redirects::run();
     retries::run();
+    cookies_in_use::run();
     network::run();
     guard::run();
     proxy::run();

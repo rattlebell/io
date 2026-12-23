@@ -249,10 +249,10 @@ fn pairs() {
         ("a b=c\td", Some("a b=c\td")),
         ("a=\u{e4}\u{1f36a}", Some("a=\u{e4}\u{1f36a}")),
         ("a=%31", Some("a=%31")),
-        // Without a name, the value goes out alone.
-        ("a", Some("a")),
-        ("=a", Some("a")),
-        (" = a=b", Some("a=b")),
+        // Without a name it is no cookie.
+        ("a", None),
+        ("=a", None),
+        (" = a=b", None),
         ("", None),
         ("=", None),
         (" \t", None),
@@ -386,13 +386,8 @@ fn prefixes() {
         ("__Host-a=1; Secure; Path=/x", false),
         ("__Host-a=1; Secure; Path=/; Domain=a.test", false),
         ("__hOST-a=1; Secure; Path=/; Domain=a.test", false),
-        // Without a name, a server would read the prefix from the value.
-        ("__Secure-a; Secure", false),
-        ("=__secure-a=1; Secure", false),
-        ("__Host-a; Secure; Path=/", false),
-        ("=__HOST-a=1; Secure; Path=/", false),
         ("a=__Host-b", true),
-        ("=a__Host-b", true),
+        ("a__Host-b=1", true),
     ] {
         assert_eq!(jar_of("https://a.test/", &[set_cookie]).len() == 1, is_taken, "{}", set_cookie);
     }
@@ -400,9 +395,7 @@ fn prefixes() {
 }
 
 fn byte_bounds() {
-    for (name, value, is_taken) in
-        [(1, 4095, true), (4096, 0, true), (2048, 2048, true), (1, 4096, false), (0, 4097, false)]
-    {
+    for (name, value, is_taken) in [(1, 4095, true), (4096, 0, true), (2048, 2048, true), (1, 4096, false)] {
         // The blanks around the two do not count.
         let set_cookie = format!(" {} = {} ", "n".repeat(name), "v".repeat(value));
         assert_eq!(jar_of("http://a.test/", &[set_cookie.as_str()]).len() == 1, is_taken, "{} and {}", name, value);
@@ -504,10 +497,10 @@ fn expired_leave_first() {
 fn order() {
     let mut jar = jar_of(
         "http://b.a.test/",
-        &["a=1", "b=2; Path=/x/y", "c=3; Path=/x", "d=4; Domain=a.test", "e=5; Path=/x/y", "f; Path=/x"],
+        &["a=1", "b=2; Path=/x/y", "c=3; Path=/x", "d=4; Domain=a.test", "e=5; Path=/x/y", "f=6; Path=/x"],
     );
-    assert_eq!(sent(&mut jar, "http://b.a.test/x/y/z").as_deref(), Some("b=2; e=5; c=3; f; a=1; d=4"));
-    assert_eq!(sent(&mut jar, "http://b.a.test/x").as_deref(), Some("c=3; f; a=1; d=4"));
+    assert_eq!(sent(&mut jar, "http://b.a.test/x/y/z").as_deref(), Some("b=2; e=5; c=3; f=6; a=1; d=4"));
+    assert_eq!(sent(&mut jar, "http://b.a.test/x").as_deref(), Some("c=3; f=6; a=1; d=4"));
     assert_eq!(sent(&mut jar, "http://a.test/x").as_deref(), Some("d=4"));
     assert_eq!(sent(&mut jar, "http://c.test/x"), None);
 }
@@ -578,7 +571,7 @@ fn hostile() {
         assert_eq!(sent(&mut jar, "http://a.test/").as_deref(), header, "{:?}", set_cookie);
     }
     // The prefixes end inside a character here.
-    for set_cookie in ["__Secure\u{e4}=1", "__Hos\u{1f36a}=1", "\u{1f36a}\u{1f36a}\u{1f36a}"] {
+    for set_cookie in ["__Secure\u{e4}=1", "__Hos\u{1f36a}=1", "\u{1f36a}\u{1f36a}\u{1f36a}=1"] {
         assert_eq!(jar_of("http://a.test/", &[set_cookie]).len(), 1, "{}", set_cookie);
     }
     // The ends of the calendar.

@@ -1,8 +1,10 @@
 #![dialect(Rust)]
 
 //! One `set-cookie` value read into a cookie, sections 5.4 to 5.6, and the steps of section 5.7 that need no other
-//! cookie.
+//! cookie. The pair of name and value is read by the package that reads it on the server, so a client keeps what the
+//! server gets back as the same cookie. That refuses one without a name, which the draft would take.
 
+use rattlebell__cookie::Cookies;
 use rattlebell__datetime::DateTime;
 
 use crate::cookies::date::parse_cookie_date;
@@ -24,8 +26,7 @@ const HOST_PREFIX: &str = "__Host-";
 /// A cookie as a server set it. It holds a secret, so it has no `Debug`.
 #[derive(Clone)]
 pub(crate) struct Cookie {
-    /// Empty for a cookie of a value alone. Neither it nor the value has a control byte but the tab, or a blank at an
-    /// end, and one of them is not empty.
+    /// Never empty. Neither it nor the value has a control byte but the tab, or a blank at an end.
     pub(crate) name: String,
     pub(crate) value: String,
     /// In lower case.
@@ -51,17 +52,10 @@ pub(crate) fn read_cookie(place: &Place<'_>, set_cookie: &[u8], now: DateTime) -
         return None;
     }
     let mut pieces = set_cookie.split(|byte| *byte == b';');
-    let (name, value) = match split_at_equals(pieces.next()?) {
-        (name, Some(value)) => (name, value),
-        (value, None) => (&b""[..], value),
-    };
-    let length = name.len() + value.len();
-    if length == 0 || length > MAX_PAIR_BYTES {
+    let pair = Cookies::new(pieces.next()?).pairs().next()?.ok()?;
+    if pair.name().len() + pair.value().len() > MAX_PAIR_BYTES {
         return None;
     }
-    let name = std::str::from_utf8(name).ok()?;
-    let value = std::str::from_utf8(value).ok()?;
-
     let mut attributes = Attributes::default();
     for piece in pieces {
         attributes.read(piece, now);
@@ -78,18 +72,13 @@ pub(crate) fn read_cookie(place: &Place<'_>, set_cookie: &[u8], now: DateTime) -
     if domain.len() > MAX_ATTRIBUTE_BYTES || path.len() > MAX_ATTRIBUTE_BYTES {
         return None;
     }
-    // A cookie without a name goes out as its value, where a server would read the prefix.
-    let shown = if name.is_empty() { value } else { name };
-    if has_prefix(shown, SECURE_PREFIX) && (name.is_empty() || !is_secure) {
-        return None;
-    }
     let is_of_host = is_secure && is_host_only && attributes.path.is_some() && path == b"/";
-    if has_prefix(shown, HOST_PREFIX) && (name.is_empty() || !is_of_host) {
+    if (has_prefix(pair.name(), SECURE_PREFIX) && !is_secure) || (has_prefix(pair.name(), HOST_PREFIX) && !is_of_host) {
         return None;
     }
     Some(Cookie {
-        name: String::from(name),
-        value: String::from(value),
+        name: String::from(pair.name()),
+        value: String::from(pair.value()),
         domain,
         is_host_only,
         path: path.to_vec(),
@@ -114,7 +103,6 @@ impl<'a> Attributes<'a> {
     /// program has neither scripts nor a site.
     fn read(&mut self, piece: &'a [u8], now: DateTime) {
         let (name, value) = split_at_equals(piece);
-        let value = value.unwrap_or(b"");
         if value.len() > MAX_ATTRIBUTE_BYTES {
             return;
         }
@@ -183,11 +171,11 @@ fn has_prefix(text: &str, prefix: &str) -> bool {
 }
 
 /// What stands before the first `=` of `piece` and what stands after it, both without the blanks around them. Without
-/// a `=`, all of it and `None`.
-fn split_at_equals(piece: &[u8]) -> (&[u8], Option<&[u8]>) {
+/// a `=`, all of it and nothing.
+fn split_at_equals(piece: &[u8]) -> (&[u8], &[u8]) {
     match piece.iter().position(|byte| *byte == b'=') {
-        Some(equals) => (trim_blanks(&piece[..equals]), Some(trim_blanks(&piece[equals + 1..]))),
-        None => (trim_blanks(piece), None),
+        Some(equals) => (trim_blanks(&piece[..equals]), trim_blanks(&piece[equals + 1..])),
+        None => (trim_blanks(piece), b""),
     }
 }
 

@@ -17,7 +17,8 @@ const MAX_COOKIES: usize = 3000;
 /// The cookies a client got from servers, and sends back to them.
 ///
 /// It keeps to rfc6265bis (draft-ietf-httpbis-rfc6265bis-22) as a program without scripts and sites can: it ignores
-/// `SameSite` and `HttpOnly`. What breaks a rule is left out in silence, as the draft asks.
+/// `SameSite` and `HttpOnly`. What breaks a rule is left out in silence, as the draft asks, and so is a cookie without a
+/// name, which `rattlebell__cookie` reads on no server.
 ///
 /// It knows no list of public suffixes. It refuses a cookie for a whole top-level domain such as `com`, but a server
 /// under `co.uk` could set a cookie for all of `co.uk`, which then goes to every host there.
@@ -93,18 +94,8 @@ impl CookieJar {
         }
         // Stable, so cookies of paths of one length stay in the order of their creation.
         sent.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
-        let mut header = String::new();
-        for cookie in &sent {
-            if !header.is_empty() {
-                header.push_str("; ");
-            }
-            if !cookie.name.is_empty() {
-                header.push_str(&cookie.name);
-                header.push('=');
-            }
-            header.push_str(&cookie.value);
-        }
-        if sent.is_empty() { None } else { Some(header) }
+        let pairs: Vec<String> = sent.iter().map(|cookie| format!("{}={}", cookie.name, cookie.value)).collect();
+        if pairs.is_empty() { None } else { Some(pairs.join("; ")) }
     }
 
     /// How many cookies it holds, the expired among them until they leave.
