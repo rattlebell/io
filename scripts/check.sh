@@ -56,10 +56,13 @@ step="hold each package to the dependencies CONTRIBUTING.md allows"
 for dir in "$root"/packages/*/; do
   [ -d "$dir" ] || continue
   refused=$(node -e '
-    const dependencies = require(process.argv[1]).dependencies ?? {};
+    // bell publishes the entries of both keys as the dependencies of the package.
+    const { dependencies = {}, unsafeDependencies = {} } = require(process.argv[1]);
     const isAllowed = ([name, wanted]) =>
       name.startsWith("rattlebell__") || (name === "beasync" && wanted === "0.1.0");
-    const refused = Object.entries(dependencies).filter((dependency) => !isAllowed(dependency));
+    const refused = [...Object.entries(dependencies), ...Object.entries(unsafeDependencies)].filter(
+      (dependency) => !isAllowed(dependency),
+    );
     console.log(refused.map(([name, wanted]) => `${name} at ${JSON.stringify(wanted)}`).join(", "));
   ' "$dir/rattlebell.json")
   [ -z "$refused" ] ||
