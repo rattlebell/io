@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use beasync::sync::oneshot;
-use beasync::time::{sleep, timeout};
+use beasync::time::sleep;
 use beasync::{join, yield_now, Handle};
 use rattlebell__net_async::Socket;
 use rattlebell__websocket_async::{
@@ -14,12 +14,12 @@ use rattlebell__websocket_async::{
 
 use super::harness::{
     accepted, answer_to, both_sides, client_side, close_payload, connected, far_deadlines, far_settings, frame, jam,
-    jam_messages, next, one_by_one, one_side, open_policy, server_side, text, Peer, Side, BINARY, CLOSE, HANDSHAKE,
-    NARROW, PING, PONG, ROOMY, TEXT,
+    jam_messages, next, numbered, one_by_one, one_side, open_policy, send_until_held_up, server_side, text, Peer, Side,
+    BINARY, CLOSE, HANDSHAKE, HOLDING, NARROW, PING, PONG, ROOMY, TEXT, TOO_MANY,
 };
 use crate::memory::{pair, GreedySocket, HoldingSocket};
 use crate::runtime::{
-    a_while, begin, join_tests, patience, poll_once, read_more, read_to_end, run_on_runtime, run_on_workers, sample,
+    begin, join_tests, patience, poll_once, read_more, read_to_end, run_on_runtime, run_on_workers, sample,
     within_patience,
 };
 
@@ -338,33 +338,6 @@ async fn silent_peer(handle: Handle, is_server: bool) {
     }
     assert!(start.elapsed() >= deadlines.ping + deadlines.pong);
     assert_eq!(next(&handle, &mut side.receiver).await, Err(Ending::Silent));
-}
-
-/// What the socket holds before a peer that is held up.
-const HOLDING: usize = 1024;
-
-/// Far more messages than may wait for an application.
-const TOO_MANY: usize = 300;
-
-fn numbered(index: usize) -> Vec<u8> {
-    [&index.to_be_bytes(), sample(1000).as_slice()].concat()
-}
-
-/// Sends of `TOO_MANY` numbered messages as many bytes as the connection takes while its application takes none, over a
-/// socket of `HOLDING` bytes, and gives those that are left.
-async fn send_until_held_up(handle: &Handle, peer: &Peer, is_server: bool) -> Vec<u8> {
-    let mut stream: Vec<u8> = (0..TOO_MANY).flat_map(|index| frame(BINARY, &numbered(index), is_server)).collect();
-    // The connection reads until 64 KiB wait, and each message counts 64 bytes more. So much goes through however slow
-    // the machine is, and once it has, the connection has read the message that holds the peer up.
-    let waiting = (64 * 1024usize).div_ceil(numbered(0).len() + 64);
-    let mut taken = waiting * (stream.len() / TOO_MANY) + HOLDING;
-    peer.send(&stream[..taken]).await;
-    while let Ok(count) = timeout(handle, a_while(), peer.socket.write(&stream[taken..])).await {
-        taken += count.unwrap();
-        // What the last read had beyond that message comes on top.
-        assert!(taken < 80 * 1024, "the peer could write {} bytes", taken);
-    }
-    stream.split_off(taken)
 }
 
 /// The application takes nothing for longer than a silent peer has, and then all.
