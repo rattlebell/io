@@ -13,8 +13,8 @@ use rattlebell__websocket_async::{
 
 use super::harness::{
     both_sides, close_payload, connected, far_deadlines, far_settings, frame, handing_out, jam, jam_messages, next,
-    one_by_one, one_side, open_policy, reason, server_side, text, upgrading, Peer, Side, BINARY, CLOSE, NARROW, NORMAL,
-    PING, PONG, ROOMY, TEXT,
+    one_by_one, one_side, open_policy, reason, send_until_closed, server_side, text, upgrading, Peer, Side, BINARY,
+    CLOSE, NARROW, NORMAL, PING, PONG, ROOMY, TEXT,
 };
 use crate::http_async::server::harness::{far_deadlines as far_http_deadlines, serve_scripted, with_deadlines};
 use crate::memory::pair;
@@ -324,7 +324,7 @@ async fn break_behind_a_close(handle: Handle) {
         peer.send_frame(CLOSE, &close_payload(4000, "bye")).await;
         drop(peer);
         // The write of the first fails, and nothing is taken any more.
-        super::breaking::send_until_closed(&handle, &sender).await;
+        send_until_closed(&handle, &sender).await;
         for _ in 0..100 {
             assert_eq!(next(&handle, &mut receiver).await, Ok(Message::Binary(sample(1000))));
         }
