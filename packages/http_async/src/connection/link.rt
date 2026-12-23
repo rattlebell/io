@@ -1,15 +1,17 @@
 #![dialect(Rust)]
 
+use std::future::Future;
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use beasync::time::{sleep, timeout};
 use beasync::{yield_now, Handle};
+use rattlebell__net_async::Socket;
 
 use crate::pace::Pace;
 use crate::settings::Deadlines;
-use crate::socket::Socket;
 
 /// The calls of a socket after which a connection lets the others have a turn. beasync has no budget of its own, and a
 /// peer that always has bytes would hold a worker for ever.
@@ -27,8 +29,9 @@ pub(super) struct Link<S> {
     is_writing: AtomicBool,
 }
 
-/// The longest wait for room to write. Linux tells of room only once a third of its buffer is free, which a slow but
-/// honest peer may put off beyond the deadline where the buffer is large. A new call takes the room there is.
+/// The longest wait of one call for the peer to take bytes. Linux tells of room only once a third of its buffer is
+/// free, which a slow but honest peer may put off beyond the deadline where the buffer is large. A new call takes the
+/// room there is.
 const WRITE_SLICE_MILLIS: u64 = 500;
 
 /// Why a read gave no byte.
@@ -76,8 +79,8 @@ impl<S: Socket> Link<S> {
         }
     }
 
-    /// Writes `bytes`, one call at a time. After an `Err` it gives one for good, since a part of them may have gone
-    /// out, and the peer would read what follows as the rest of it.
+    /// Writes `bytes`, one call at a time, and waits until they are on their way. After an `Err` it gives one for good,
+    /// since a part of them may have gone out, and the peer would read what follows as the rest of it.
     #[unconfined]
     pub(super) async fn write_all(&self, bytes: &[u8], pace: &mut Pace) -> Result<(), Cut> {
         if self.is_writing.swap(true, Ordering::Relaxed) {
@@ -85,26 +88,42 @@ impl<S: Socket> Link<S> {
         }
         let mut written = 0;
         while written < bytes.len() {
-            self.take_turn().await;
-            let most = pace.left().min(Duration::from_millis(WRITE_SLICE_MILLIS));
-            let begun = Instant::now();
-            let count = match timeout(&self.handle, most, self.socket.write(&bytes[written..])).await {
-                Ok(Ok(count)) if count > 0 => {
-                    *self.taken_at.lock().unwrap() = Instant::now();
-                    count
-                }
-                Ok(_) => return Err(Cut),
-                Err(_) => 0,
-            };
-            // The last call comes with no time left, so it still takes the room that came during the wait before it.
-            if count == 0 && most.is_zero() {
-                return Err(Cut);
+            match self.wait_for_peer(pace, self.socket.write(&bytes[written..])).await? {
+                Some(0) => return Err(Cut),
+                Some(count) => written += count,
+                None => {}
             }
-            pace.count(begun.elapsed(), count);
-            written += count;
+        }
+        // Without a byte there is nothing to flush, and the peer took none either.
+        if written > 0 {
+            while self.wait_for_peer(pace, async { self.socket.flush().await.map(|()| 0) }).await?.is_none() {}
         }
         self.is_writing.store(false, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Awaits a call of the socket that ends once the peer takes bytes, and gives the count it brought, or `None` where
+    /// a new call has to go on. Its wait counts on `pace`.
+    #[unconfined]
+    async fn wait_for_peer<F>(&self, pace: &mut Pace, call: F) -> Result<Option<usize>, Cut>
+    where
+        F: Future<Output = io::Result<usize>>,
+    {
+        self.take_turn().await;
+        let most = pace.left().min(Duration::from_millis(WRITE_SLICE_MILLIS));
+        let begun = Instant::now();
+        let count = match timeout(&self.handle, most, call).await {
+            Ok(Ok(count)) => {
+                *self.taken_at.lock().unwrap() = Instant::now();
+                Some(count)
+            }
+            Ok(Err(_)) => return Err(Cut),
+            // The last call comes with no time left, so it still takes the room that came during the wait before it.
+            Err(_) if most.is_zero() => return Err(Cut),
+            Err(_) => None,
+        };
+        pace.count(begun.elapsed(), count.unwrap_or(0));
+        Ok(count)
     }
 
     /// When the peer last took a byte, or the start of the connection.

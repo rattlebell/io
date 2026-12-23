@@ -10,6 +10,7 @@ use std::time::{Instant, SystemTime};
 
 use beasync::sync::{channel, Mutex, Semaphore};
 use beasync::{race, Either};
+use rattlebell__net_async::Socket;
 
 use super::answer::{Answer, Handler, Take};
 use super::intake::Intake;
@@ -20,7 +21,6 @@ use crate::pace::{decide_half_closed_wait, Pace};
 use crate::protocol::{
     decide_next, encode_switch, is_offered, BodyLength, Encoder, Fault, Head, Next, Opening, RequestBody, CONTINUE,
 };
-use crate::socket::Socket;
 
 /// What becomes of the connection.
 pub(super) enum After<S> {

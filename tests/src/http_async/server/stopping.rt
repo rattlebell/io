@@ -1,6 +1,6 @@
 //! How a server ends: the stop, the seats of its connections, and a listener or a socket that misbehaves.
 
-use std::future::{pending, ready, Future};
+use std::future::{pending, ready};
 use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -12,12 +12,14 @@ use rattlebell__http_async::protocol::Limits;
 use rattlebell__http_async::{
     serve, Aborted, Answer, Body, Deadlines, Headers, Incoming, Listener, Request, Response, Settings, Socket, Status,
 };
+use rattlebell__net_async::write_all;
 
 use super::harness::{
-    ask_once, far_deadlines, get, path_of, post_chunked, with_deadlines, with_state, Client, DropWitness, GreedySocket,
-    Listening, Running, SingleListener, Stream, Work, GET,
+    ask_once, far_deadlines, get, path_of, post_chunked, until_ready, with_deadlines, with_state, Client, DropWitness,
+    GreedySocket, Listening, Running, SingleListener, Stream, Work, GET,
 };
-use crate::runtime::{bind, run_on_runtime, within_patience};
+use crate::memory::pair;
+use crate::runtime::{bind, read_to_end, run_on_runtime, within_patience};
 
 const LAST_GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
 const UPGRADE: &[u8] = b"GET /upgrade HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n";
@@ -352,11 +354,15 @@ async fn lasting_errors_of_the_listener(handle: Handle) {
 }
 
 async fn socket_of_single_bytes(handle: Handle) {
-    let (listener, address) = bind(&handle);
+    let (client, socket) = pair(1);
     let body: String = (0..2000).map(|number| format!("{} ", number)).collect();
     let handler = with_state(body.clone(), |body, _| async move { Response::new(Status::OK, Body::from(body)) });
-    let serving = serve(&handle, patient_settings(), NarrowListener(listener), handler, pending::<()>());
-    let answer = String::from_utf8(until_ready(ask_once(&handle, address, LAST_GET), serving).await).unwrap();
+    let serving = serve(&handle, patient_settings(), SingleListener::new(socket), handler, pending::<()>());
+    let asking = async {
+        write_all(&client, LAST_GET).await.unwrap();
+        read_to_end(&handle, &client).await
+    };
+    let answer = String::from_utf8(until_ready(asking, serving).await).unwrap();
     assert!(answer.starts_with("HTTP/1.1 200 "));
     assert_eq!(answer.split_once("\r\n\r\n").unwrap().1, body);
 }
@@ -469,33 +475,6 @@ impl Socket for WatchedSocket {
     }
 }
 
-struct NarrowListener(TcpListener);
-
-impl Listener for NarrowListener {
-    type Socket = NarrowSocket;
-
-    async fn accept(&self) -> io::Result<NarrowSocket> {
-        self.0.accept().await.map(|(stream, _)| NarrowSocket(stream))
-    }
-}
-
-/// Writes one byte per call.
-struct NarrowSocket(TcpStream);
-
-impl Socket for NarrowSocket {
-    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buffer).await
-    }
-
-    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.write(&bytes[..1]).await
-    }
-
-    async fn shutdown(&self) -> io::Result<()> {
-        self.0.shutdown(std::net::Shutdown::Write)
-    }
-}
-
 async fn answer(_request: Request<Incoming>) -> Response<Body> {
     Response::new(Status::OK, Body::empty())
 }
@@ -503,14 +482,6 @@ async fn answer(_request: Request<Incoming>) -> Response<Body> {
 /// Settings under which only the stop ends what waits.
 fn patient_settings() -> Settings {
     with_deadlines(far_deadlines())
-}
-
-/// The output of `client`, for which a server that does not end by itself runs beside it.
-async fn until_ready<F: Future>(client: F, serving: impl Future<Output = io::Result<()>>) -> F::Output {
-    match race(client, serving).await {
-        Either::First(output) => output,
-        Either::Second(outcome) => panic!("the server ended by itself: {:?}", outcome),
-    }
 }
 
 /// Connects until the kernel refuses it, which shows that the listener is closed.

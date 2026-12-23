@@ -62,6 +62,9 @@ them itself: the verified build of bell takes no library that awaits a socket of
 that does. So the server is written over the traits `Listener` and `Socket`, and the macro implements them where the
 verified build accepts it. Anything else that reads and writes bytes can implement them too.
 
+Both traits and the macro come from [`rattlebell__net_async`][net_async], where a client finds them as well. This
+package gives them on under its own name, so a program that only serves names `rattlebell__http_async` alone.
+
 ## API
 
 ### The server
@@ -70,7 +73,7 @@ verified build accepts it. Anything else that reads and writes bytes can impleme
   `stop` is ready, such as the receiver of a `beasync::sync::oneshot`, or for ever with `std::future::pending::<()>()`.
   It returns once every handler has ended or is dropped, and with an `Err` where the listener broke for good.
 - `Settings`: `limits: Limits`, `deadlines: Deadlines`, and `connections: usize`, the most at one time, 1024.
-- `Listener` and `Socket`: the traits above. `beasync_sockets!`: the macro above.
+- `Listener`, `Socket`, and `beasync_sockets!`: the traits and the macro above, those of `rattlebell__net_async`.
 
 A handler is a `Fn(Request<Incoming>)` that gives a future of a `Response<Body>`, or of an `Answer<S>` where it may
 upgrade. The calls of one connection come one after another, those of several at the same time.
@@ -233,4 +236,5 @@ Each of these gets the status named, and then the connection closes, since nothi
 Apache License 2.0, see [LICENSE](LICENSE).
 
 [beasync]: https://rattlebell.com/packages/beasync
+[net_async]: https://rattlebell.com/packages/rattlebell__net_async
 [repository]: https://github.com/rattlebell/io

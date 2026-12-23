@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use beasync::net::TcpStream;
 use beasync::sync::{channel, oneshot, Semaphore};
-use beasync::{Handle, JoinHandle};
+use beasync::{race, Either, Handle, JoinHandle};
 use rattlebell__http_async::{serve, Answer, Deadlines, Incoming, Listener, Request, Settings, Socket, Target};
 
 use crate::runtime::{bind, within_patience, PATIENCE_SECONDS};
@@ -113,18 +113,18 @@ impl Drop for DropWitness {
 }
 
 /// Gives its one connection, and then none.
-pub struct SingleListener(Mutex<Option<GreedySocket>>);
+pub struct SingleListener<S>(Mutex<Option<S>>);
 
-impl SingleListener {
-    pub fn new(socket: GreedySocket) -> SingleListener {
+impl<S: Socket> SingleListener<S> {
+    pub fn new(socket: S) -> SingleListener<S> {
         SingleListener(Mutex::new(Some(socket)))
     }
 }
 
-impl Listener for SingleListener {
-    type Socket = GreedySocket;
+impl<S: Socket> Listener for SingleListener<S> {
+    type Socket = S;
 
-    async fn accept(&self) -> io::Result<GreedySocket> {
+    async fn accept(&self) -> io::Result<S> {
         let socket = self.0.lock().unwrap().take();
         match socket {
             Some(socket) => Ok(socket),
@@ -206,6 +206,14 @@ impl Running {
 
     pub async fn connect(&self) -> Client {
         Client::connect(&self.handle, self.address).await
+    }
+}
+
+/// The output of `client`, for which a server that does not end by itself runs beside it.
+pub async fn until_ready<F: Future>(client: F, serving: impl Future<Output = io::Result<()>>) -> F::Output {
+    match race(client, serving).await {
+        Either::First(output) => output,
+        Either::Second(outcome) => panic!("the server ended by itself: {:?}", outcome),
     }
 }
 
