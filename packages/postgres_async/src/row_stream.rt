@@ -11,8 +11,8 @@ use crate::wire::within;
 /// The rows of a statement, read one at a time. The server sends them a portion at a time and waits between two, so an
 /// answer of any size takes the memory of one portion at most.
 ///
-/// Dropped before its end, it leaves the rows it did not read to the next call on the connection, which drops them: those
-/// of the portion that was under way.
+/// Dropped before its end, it leaves the rows it did not read to the next call on the connection, which drops them:
+/// those of the portion that was under way.
 pub struct RowStream<'a> {
     connection: &'a mut Connection,
     portion: u32,

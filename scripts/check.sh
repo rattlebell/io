@@ -4,8 +4,9 @@
 # test program, depends on nothing but packages of the scope rattlebell and beasync at its one version,
 # carries the root LICENSE and proofs/Lib.antt, and passes the local rules of a publish; then each example
 # pins the toolchain of the test program and builds, and the test program builds and runs, on x86-64 Linux
-# beside the servers of scripts/with-tls-peer.sh and scripts/with-redis-peers.sh, as far as there are any.
-# Exit 0 is a pass. scripts/check-verified-build.sh is the other check.
+# beside the servers of scripts/with-tls-peer.sh, scripts/with-redis-peers.sh, and
+# scripts/with-postgres-peers.sh, as far as there are any. Exit 0 is a pass. scripts/check-verified-build.sh
+# is the other check.
 set -eu
 
 # Without the CDPATH of the caller, under which cd may find another folder and print it.
@@ -110,7 +111,8 @@ done
 step="run the test program"
 build="$root/tests/.rattlebell/build"
 if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
-  "$root/scripts/with-tls-peer.sh" "$root/scripts/with-redis-peers.sh" "$build/io_tests"
+  "$root/scripts/with-tls-peer.sh" "$root/scripts/with-redis-peers.sh" "$root/scripts/with-postgres-peers.sh" \
+    "$build/io_tests"
 else
   docker run --rm --platform linux/amd64 --network none \
     --volume "$build:/build:ro" "$runner_image" /build/io_tests

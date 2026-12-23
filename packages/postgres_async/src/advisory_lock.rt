@@ -11,13 +11,13 @@ use crate::session::{key_literal, Owed};
 use crate::transaction::Transaction;
 use crate::wire::within;
 
-/// An advisory lock of the session, held until `release` or the drop. It stands for the connection: call `query` and the
+/// An advisory lock of the session, held until `release` or drop. It stands for the connection: call `query` and the
 /// others on it.
 ///
-/// A lock means what the programs that take it agree on, and those that pick the same key for two things hold each other
+/// A lock means what the programs that take it agree on, and two that pick the same key for two things hold each other
 /// up. A session may take one several times and gives it up as often.
 ///
-/// Take it outside of a transaction. Within one that failed the server refuses to give it up, so the drop there ends the
+/// Take it outside a transaction. Within one that failed the server refuses to give it up, so the drop there ends the
 /// connection, and the lock with it. The locks of a `Transaction` have no such corner.
 pub struct AdvisoryLock<'a> {
     debtor: Debtor<'a>,
@@ -77,7 +77,7 @@ impl Transaction<'_> {
         Ok(())
     }
 
-    /// Takes the lock `key` as `advisory_xact_lock` does and gives `true`, or `false` at once where another session holds
+    /// Takes the lock `key` as `advisory_xact_lock` does and gives `true`, or `false` at once where another session has
     /// it.
     #[unconfined]
     pub async fn try_advisory_xact_lock(&mut self, key: i64) -> Result<bool, Error> {

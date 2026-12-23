@@ -39,7 +39,7 @@ pub struct Config {
     pub password: Option<Vec<u8>>,
     /// The database, or `None` for the one named like the user.
     pub database: Option<String>,
-    /// Settings of the session, each a name and a value, such as `application_name` or `search_path`. The reset of a pool
+    /// Settings of the session, each a name and value, such as `application_name` or `search_path`. The reset of a pool
     /// goes back to them.
     pub parameters: Vec<(String, String)>,
     /// Whether the connection is protected.
@@ -87,7 +87,7 @@ pub struct Deadlines {
     /// One call on a connection, the work of the server within it, 30 seconds by default.
     /// `Connection::set_call_deadline` changes it for one connection.
     pub call: Duration,
-    /// How long a `Subscription` hears nothing before it asks the server whether it still stands, 30 seconds by default.
+    /// How long a `Subscription` hears nothing before it asks whether the server still stands, 30 seconds by default.
     /// An answer has `call` to come.
     pub silence: Duration,
 }
@@ -105,7 +105,7 @@ impl Default for Deadlines {
 /// How much memory an answer of the server may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResponseLimits {
-    /// The most bytes of one message, such as a row, 16 MiB by default. The connection ends at a longer one. The data of a
+    /// The most bytes of a message, such as a row, 16 MiB by default. A longer one ends the connection. The data of a
     /// COPY passes in pieces and is not held to it.
     pub message: usize,
     /// The most bytes of the rows that one call gives back together, 64 MiB by default. Each value counts 32 bytes more
@@ -131,7 +131,7 @@ pub enum RootsSource {
     Anchors(Vec<TrustAnchor>),
 }
 
-/// Whether a connection is protected by TLS. Where it is, the certificate is always checked: it is valid now, leads to a
+/// Whether TLS protects a connection. Where it does, the certificate is always checked: it is valid now, leads to a
 /// root, and is for the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum TlsMode {
@@ -180,9 +180,9 @@ impl TlsMode {
 }
 
 /// What to tell where both ways failed: the failure of the second one, such as a wrong password. Where the server took
-/// offence at that way itself, the first one says what is to be mended.
+/// offence at that way itself, or does not have it, the first one says what is to be mended.
 pub fn choose_failure(first: ConnectError, second: ConnectError) -> ConnectError {
-    if refuses_way(&second) { first } else { second }
+    if refuses_way(&second) || matches!(second, ConnectError::NoTls) { first } else { second }
 }
 
 /// Whether the server refused the login for the way it came.

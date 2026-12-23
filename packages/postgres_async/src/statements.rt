@@ -8,7 +8,7 @@ use rattlebell__postgres::{Column, DataType, Format, Value};
 
 use crate::row::is_readable;
 
-/// The prepared statements of one connection, at most as many as its limit. With the limit 0 it stores nothing, and each
+/// The prepared statements of a connection, at most as many as its limit. With the limit 0 it stores nothing, and each
 /// statement goes by the unnamed one.
 ///
 /// A name is never used twice, so an answer that comes late can not meet another statement.
@@ -49,7 +49,7 @@ impl StatementCache {
     /// How to run `sql` with `parameters`, and counts it as prepared from now on, so the caller prepares it if the plan
     /// says that it is not.
     ///
-    /// A statement whose parameters have other types than before is prepared anew in the place of the old one. NULL fits
+    /// A statement whose parameters have other types than before is prepared anew in place of the old one. NULL fits
     /// every type.
     pub fn plan(&mut self, sql: &str, parameters: &[Value]) -> Plan {
         let types: Vec<Option<DataType>> = parameters.iter().map(declared_type).collect();
@@ -103,7 +103,7 @@ impl StatementCache {
         self.entries.retain(|entry| entry.plan.name != name);
     }
 
-    /// The plan of the statement `name` does not hold any more, such as after a change of its table. Gives whether it is
+    /// The plan of the statement `name` no longer holds, such as after a change of its table. Gives whether it is
     /// stored here.
     pub fn discard(&mut self, name: &str) -> bool {
         let is_known = self.entries.iter().any(|entry| entry.plan.name == name);

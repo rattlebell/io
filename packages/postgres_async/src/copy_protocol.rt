@@ -3,7 +3,7 @@
 //! COPY in both directions, which `rattlebell__postgres` does not speak, without IO.
 //!
 //! The bytes of the server pass through here on their way to that protocol machine. While a COPY is asked for, its four
-//! messages are taken out: `G` and `H`, which start it, `d` with its data, and `c`, which ends it. So the machine sees a
+//! messages are taken out: `G` and `H`, which start it, `d` with data, and `c`, which ends it. So the machine sees a
 //! simple query that completes. All else goes on as it came, those messages at any other time among it, and the machine
 //! ends the connection at them.
 

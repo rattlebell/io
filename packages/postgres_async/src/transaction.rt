@@ -14,7 +14,7 @@ use crate::wire::within;
 /// A transaction, or a savepoint within one. It stands for the connection: call `query` and the others on it.
 ///
 /// Dropped before `commit`, it is rolled back: the next call on the connection first waits until the server has done
-/// that. After a statement that failed the server refuses each further one with the SQLSTATE `25P02`, up to the rollback of
+/// that. After a failed statement the server refuses each further one with the SQLSTATE `25P02`, up to the rollback of
 /// the transaction or of a savepoint around that statement.
 pub struct Transaction<'a> {
     debtor: Debtor<'a>,

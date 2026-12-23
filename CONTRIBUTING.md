@@ -60,9 +60,10 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
    **Differs:** a test may talk to a foreign program as its peer. Rattle starts no process, so a script does, which runs
    the test program beside the peer and names the port in the environment: `scripts/with-tls-peer.sh` starts the server
    of `openssl` for `tls_async`, `scripts/with-redis-peers.sh` takes the containers of Redis and Valkey that CI runs for
-   `redis_async`, and `scripts/check-autobahn.sh`, a job of CI of its own, starts the Autobahn test suite for
-   `websocket_async`. Without the peer the test program says that it left it out, and passes. So a peer only confirms:
-   each behaviour is also held against a server or a client inside the test program.
+   `redis_async`, `scripts/with-postgres-peers.sh` those of PostgreSQL for `postgres_async`, and
+   `scripts/check-autobahn.sh`, a job of CI of its own, starts the Autobahn test suite for `websocket_async`. Without the
+   peer the test program says that it left it out, and passes. So a peer only confirms: each behaviour is also held
+   against a server or a client inside the test program.
 8. **`proofs/Lib.antt` and nothing else of proofs.** **Differs:** safe code that calls the kernel or awaits a future
    leaves goals, so each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default
    tactic of Rattle try them. No function states a contract yet, as "State" in the README says, so no manifest has a
@@ -103,6 +104,14 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes:
   `ByLifetimes`. Return a struct with an `async` method in its place, as the `Driver` there. A test helper generic over
   a `Socket` that returned a handler as `impl Fn` beside a channel failed the same way; return the part that names no
   socket, as `handing_out` in the tests of `websocket_async`.
+- **A type of a program that rests on an impl whose methods give futures**, such as a struct with a field
+  `Pool<Lifecycle>` or `Client<Stream>` where the parameter has the bound of an `async` trait. The log says "proofs
+  don't support a type" that "depends on an impl whose method gives a future yet". A value in a function passes. So a
+  package whose types a program keeps in its own structs hides the sockets once behind a `dyn`, as `dialing` of
+  `postgres_async` does, and gives types without a parameter.
+- **A `dyn` whose boxed future is the future of a trait method itself**, such as `Box::pin(Socket::read(self, buffer))`.
+  The log says "no proof can be generated yet for a `dyn` that hides a generic associated type with a lifetime". Box an
+  `async` block that awaits it.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.

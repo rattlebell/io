@@ -54,6 +54,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
 | `scripts/with-tls-peer.sh`        | runs the test program beside a TLS server of `openssl`, which `scripts/check.sh` does     |
 | `scripts/with-redis-peers.sh`     | runs it beside servers of Redis and Valkey in containers, which `scripts/check.sh` does   |
+| `scripts/with-postgres-peers.sh`  | runs it beside servers of PostgreSQL in containers, which `scripts/check.sh` does         |
 | `scripts/check-autobahn.sh`       | holds `websocket_async` against the Autobahn test suite, the same on a machine and in CI  |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI    |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
@@ -82,13 +83,17 @@ On x86-64 Linux the test program also talks to the TLS server of the `openssl` o
 `scripts/with-tls-peer.sh` starts and ends. Where there is none, and in the container, it says that it left that server
 out.
 
-It also talks to servers of Redis and Valkey, which CI brings as containers and a machine only where you start them and
-name them. The names are yours to pick, and the check writes keys that begin with `redis_async`:
+It also talks to servers of Redis, Valkey, and PostgreSQL, which CI brings as containers and a machine only where you
+start them and name them. The names are yours to pick. The check writes keys that begin with `redis_async`, and leaves
+nothing in the databases of PostgreSQL:
 
 ```sh
 docker run --detach --name io-redis --publish 127.0.0.1::6379 --publish 127.0.0.1::6380 redis:8
 docker run --detach --name io-valkey --publish 127.0.0.1::6379 --publish 127.0.0.1::6380 valkey/valkey:9
-REDIS_PEER_CONTAINERS="io-redis io-valkey" pnpm run check
+docker run --detach --name io-postgres --publish 127.0.0.1::5432 --env POSTGRES_PASSWORD=secret postgres:19
+docker run --detach --name io-postgres-tls --publish 127.0.0.1::5432 --env POSTGRES_PASSWORD=secret postgres:19
+REDIS_PEER_CONTAINERS="io-redis io-valkey" POSTGRES_PEER_CONTAINERS=io-postgres \
+  POSTGRES_TLS_PEER_CONTAINERS=io-postgres-tls pnpm run check
 ```
 
 Both sides of `websocket_async` are held against the Autobahn test suite, which plays the cases of RFC 6455. That needs

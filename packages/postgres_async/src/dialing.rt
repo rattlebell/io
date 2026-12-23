@@ -88,8 +88,8 @@ impl<C: Connector> HiddenConnector for C {
     }
 }
 
-/// `Socket` in a form a `dyn` takes. The futures of `Socket` stand within others, since the verified build takes none of
-/// them behind a `dyn` by itself.
+/// `Socket` in a form a `dyn` takes. The futures of `Socket` stand within others, since the verified build takes none
+/// of them behind a `dyn` by itself.
 trait HiddenSocket: Send + Sync {
     #[unconfined]
     fn read<'a>(&'a self, buffer: &'a mut [u8]) -> Hidden<'a, io::Result<usize>>;

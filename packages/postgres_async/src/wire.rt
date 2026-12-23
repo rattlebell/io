@@ -65,7 +65,7 @@ impl Wire {
         self.session.is_settled() && is_quiet(&self.socket)
     }
 
-    /// Waits for the next event of the session, and sends meanwhile what it has to send. A call that is dropped before it
+    /// Waits for the next event, and sends meanwhile what the session has to send. A call that is dropped before it
     /// is ready loses nothing.
     #[unconfined]
     pub(crate) async fn next_event(&mut self) -> Result<SessionEvent, Error> {
@@ -123,7 +123,7 @@ impl Wire {
         }
     }
 
-    /// Reads to the end of what was queued, for a caller that needs no row of it, and gives how its last statement ended.
+    /// Reads to the end of what was queued, for a caller that needs no row, and gives how its last statement ended.
     #[unconfined]
     pub(crate) async fn finish(&mut self) -> Result<Completion, Error> {
         let mut last = Completion::default();
@@ -151,7 +151,7 @@ impl Wire {
         }
     }
 
-    /// Leaves what is open to the next caller, who settles it. It is for a `drop`, which can not wait: it queues what the
+    /// Leaves what is open to the next caller, who settles it. For a `drop`, which can not wait: it queues what the
     /// open requests owe the server, and `debt` behind them, and sends as much as the socket takes at once.
     #[unconfined]
     pub(crate) fn abandon(&mut self, debt: Option<Owed>) {
@@ -193,7 +193,7 @@ impl Wire {
             // It comes before the calls, since a caller dropped behind a read would lose the bytes.
             yield_now().await;
         }
-        // The write comes first, so a server that sends without an end can not keep it back. The read goes on beside it,
+        // The write comes first, so a server that sends without end can not keep it back. The read goes on beside it,
         // since a server whose answers nobody reads takes no more requests.
         let read = if let Some(refusal) = self.refusal.take() {
             match race(self.socket.read(&mut self.received), ready(())).await {
@@ -232,8 +232,8 @@ impl Wire {
 
     /// Counts what a write or a flush gave. A write gives the count of its bytes, a flush 0.
     ///
-    /// The bytes of a socket that takes none stay unsent, and the reason of the server may still be there to read, such as
-    /// that it shuts down.
+    /// The bytes of a socket that takes none stay unsent, and the reason of the server may still be there to read, such
+    /// as that it shuts down.
     fn count_sent(&mut self, sent: io::Result<usize>) {
         match sent {
             Ok(0) if self.session.unsent().is_empty() => self.is_flush_due = false,
@@ -252,7 +252,7 @@ impl Wire {
     }
 }
 
-/// Awaits a call on a connection for at most `most`. A call that is dropped leaves its requests open in the session, and
+/// Awaits a call on a connection for at most `most`. A dropped call leaves its requests open in the session, and
 /// the next one settles them.
 #[unconfined]
 pub(crate) async fn within<T, F>(handle: &Handle, most: Duration, call: F) -> Result<T, Error>

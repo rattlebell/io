@@ -64,10 +64,10 @@ impl Connection {
 }
 
 impl CopyIn<'_> {
-    /// Sends the next bytes of the data, cut anywhere. It is ready once the socket has them, so a server that takes them
+    /// Sends the next bytes of data, cut anywhere. It is ready once the socket has them, so a server that takes them
     /// slowly holds the caller back.
     ///
-    /// The bytes are taken with the first poll: a call that is dropped or out of time after that still sends them, so do
+    /// The first poll takes the bytes: a call that is dropped or out of time after that still sends them, so do
     /// not give them again. Once the server refused the data, such as for a row that breaks a constraint, each call
     /// gives that error.
     #[unconfined]

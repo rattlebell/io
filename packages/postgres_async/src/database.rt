@@ -20,7 +20,7 @@ use crate::connection::{CancelRequest, Connection};
 use crate::dialing::{Dialed, Dialer};
 use crate::error::ConnectError;
 
-/// One server and one login, from which connections, pools, and subscriptions come. A clone is cheap and names the same.
+/// One server and one login, the source of connections, pools, and subscriptions. A clone is cheap and names the same.
 ///
 /// It holds the password, so it has no `Debug`, no comparison, and no `Hash`.
 #[derive(Clone)]

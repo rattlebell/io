@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-//! The steps on the way to one connection behind the socket: the request for TLS, and the login. Which of them come, and
+//! The steps on the way to a connection behind the socket: the request for TLS, and the login. Which of them come, and
 //! in which order, is decided in `database`.
 
 use std::io;

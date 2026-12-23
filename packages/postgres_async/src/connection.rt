@@ -24,7 +24,7 @@ pub struct Answer {
 
 /// A session with the server, ready for statements.
 ///
-/// Each call that may wait has `Deadlines::call` for all it does. One that is dropped or out of time leaves the connection
+/// Each call that waits has `Deadlines::call` for all it does. One that is dropped or out of time leaves the connection
 /// in order: what it sent may still run at the server, and the next call first waits for that, reads its answer to the
 /// end, and drops it. `cancel_request` cuts that wait short. The transaction, the stream, the COPY, or the lock that
 /// was dropped gets its end in the same way.
@@ -111,13 +111,13 @@ impl Connection {
         self.wire.is_encrypted()
     }
 
-    /// Gives each later call `most` in the place of `Deadlines::call`, such as for a migration. `Duration::MAX` means for
+    /// Gives each later call `most` in place of `Deadlines::call`, such as for a migration. `Duration::MAX` means for
     /// ever.
     pub fn set_call_deadline(&mut self, most: Duration) {
         self.call_deadline = most;
     }
 
-    /// What asks the server to cancel the statement that runs here, for `Database::cancel` in another task. Take it before
+    /// What asks the server to cancel what runs here, for `Database::cancel` in another task. Take it before
     /// the call. A server that gave no key for it, as some poolers do, has none.
     pub fn cancel_request(&self) -> Option<CancelRequest> {
         Some(CancelRequest {

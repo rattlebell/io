@@ -76,8 +76,8 @@ impl Pool {
         }
     }
 
-    /// Closes the pool, and returns once every connection is gone: the idle ones at once, and each that is lent out when
-    /// it comes back.
+    /// Closes the pool, and returns once every connection is gone: the idle ones at once, and each that is lent out
+    /// when it comes back.
     #[unconfined]
     pub async fn close(&self) {
         self.connections.close().await;

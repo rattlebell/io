@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-//! What a subscription does next, decided without a clock and without IO. Each time counts from a start of the caller's.
+//! What a subscription does next, decided without a clock or IO. Each time counts from a start of the caller's.
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::time::Duration;
@@ -55,7 +55,7 @@ impl Listening {
         }
     }
 
-    /// An attempt to connect failed. Gives the shortest and the longest pause before the next one, in milliseconds. Pick
+    /// An attempt to connect failed. Gives the shortest and longest pause before the next one, in milliseconds. Pick
     /// one by chance, so that the clients of a server that comes back do not all come at once.
     pub fn fail(&mut self) -> (u64, u64) {
         self.failures = self.failures.saturating_add(1);

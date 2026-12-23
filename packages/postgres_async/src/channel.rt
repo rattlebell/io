@@ -8,7 +8,7 @@ use crate::error::ChannelError;
 /// The most bytes of a name the server holds.
 const NAME_MAX: usize = 63;
 
-/// The name of a channel of LISTEN and NOTIFY, with its case and its signs as given: `Channel::new("Orders")` is another
+/// The name of a channel of LISTEN and NOTIFY, with its case and signs as given: `Channel::new("Orders")` is another
 /// one than the `orders` that `LISTEN Orders` means.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Channel {

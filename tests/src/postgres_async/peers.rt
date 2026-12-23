@@ -445,7 +445,7 @@ async fn connections_of_a_pool(handle: Handle, peer: Peer) {
     let process = "SELECT pg_backend_pid()::text";
     let mut lent = pool.take().await.unwrap();
     let first = ask(&mut lent, process).await;
-    lent.run_script("SET search_path = nowhere; CREATE TEMP TABLE mine (); SELECT pg_advisory_lock(812)").await.unwrap();
+    lent.run_script("SET search_path = nowhere; CREATE TEMP TABLE own (); SELECT pg_advisory_lock(812)").await.unwrap();
     lent.run_script("BEGIN; SELECT 1").await.unwrap();
     assert!(timeout(&handle, Duration::from_millis(50), lent.query("SELECT pg_sleep(60)", &[])).await.is_err());
     drop(lent);
@@ -455,7 +455,7 @@ async fn connections_of_a_pool(handle: Handle, peer: Peer) {
     assert_eq!(ask(&mut lent, process).await, first);
     assert_eq!(ask(&mut lent, "SHOW search_path").await, "\"$user\", public");
     assert_eq!(ask(&mut lent, "SELECT count(*)::text FROM pg_locks WHERE locktype = 'advisory'").await, "0");
-    refusal(lent.run_script("SELECT * FROM mine").await);
+    refusal(lent.run_script("SELECT * FROM own").await);
     drop(lent);
 
     // One that the server ended is replaced.

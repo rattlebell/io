@@ -1,9 +1,9 @@
 #![dialect(Rust)]
 
-//! One session with a server as a state, without IO: the protocol machine of `rattlebell__postgres`, COPY beside it, the
+//! A session with a server as a state, without IO: the protocol machine of `rattlebell__postgres`, COPY beside it, the
 //! prepared statements, and the bytes on their way out.
 //!
-//! A caller may be dropped at any await, such as by a timeout, and leaves its requests open here. The session knows them
+//! A caller may be dropped at any await, such as by a timeout, and leaves its requests open. The session knows them
 //! and what they owe the server, so the next caller settles them first and never meets their answers.
 
 use std::collections::VecDeque;
@@ -58,7 +58,7 @@ pub enum Sequence<'a> {
 
 /// What an abandoned use owes the server, beyond what its open requests show by themselves.
 ///
-/// A debt has to be paid: if the server refuses it, the connection ends, since a transaction or a lock would else be left
+/// A debt must be paid: if the server refuses it, the connection ends, since a transaction or a lock would else be left
 /// to the next use without a word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Owed {

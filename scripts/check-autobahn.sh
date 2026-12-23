@@ -70,12 +70,9 @@ suite=$(docker create --network host "$suite_image" \
   wstest --mode fuzzingserver --webport 0 --spec /config/server.json)
 docker cp --quiet "$folder/config" "$suite:/"
 docker start "$suite" >/dev/null
-tries=0
-until node -e 'require("net").connect(process.argv[1], "127.0.0.1", () => process.exit(0)).on("error", () => process.exit(1))' "$port"; do
-  [ "$tries" -lt 100 ] || fail "the suite did not start"
-  tries=$((tries + 1))
-  sleep 0.1
-done
+wait_until node -e '
+  require("net").connect(process.argv[1], "127.0.0.1", () => process.exit(0)).on("error", () => process.exit(1));
+' "$port" || fail "the suite did not start"
 
 AUTOBAHN_PORT="$port" "$program" >"$folder/output" 2>&1 &
 child=$!

@@ -18,7 +18,7 @@ use crate::session::SessionEvent;
 /// What a `Subscription` hears.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Heard {
-    /// The subscription listens from now on, for the first time or again after a break. Messages that were sent before may
+    /// The subscription listens from now on, for the first time or again after a break. Messages sent before may
     /// be lost, so read now what they would have told, such as the rows that wait in a table.
     Listening,
     /// A message.
@@ -65,11 +65,11 @@ impl Database {
 }
 
 impl Subscription {
-    /// Waits for what comes next, for as long as it takes. The first is `Heard::Listening`. A call that is dropped before
+    /// Waits for what comes next, as long as it takes. The first is `Heard::Listening`. A call that is dropped before
     /// it is ready loses nothing.
     ///
     /// An `Err` tells that the connection broke or did not come about, and the next call goes on: it connects again,
-    /// after a pause that grows from 100 milliseconds to 30 seconds while the attempts fail. So give up only on an error
+    /// after a pause that grows from 100 milliseconds to 30 seconds while attempts fail. So give up only on an error
     /// that no attempt changes, such as a wrong password. While the channels are silent it asks the server from time to
     /// time whether it still stands, as `Deadlines::silence` says.
     ///

@@ -15,8 +15,8 @@ use rattlebell__postgres::{
 use rattlebell__secure_random::SourceError;
 use rattlebell__tls_async::{HandshakeError, RootsError, ServerNameError};
 
-/// Why a call on a connection failed. It may hold an error of the kernel, which has no comparison and no hash, so it has
-/// none.
+/// Why a call on a connection failed. It may hold an error of the kernel, which has no comparison and no hash, so it
+/// has none.
 #[derive(Debug)]
 pub enum Error {
     /// The server refused the statement. The connection goes on, unless the severity is `FATAL`.
@@ -24,7 +24,7 @@ pub enum Error {
     /// `Deadlines::call` passed. The statement may have run or may still run. The connection goes on: its next call
     /// first waits for the rest of this one, which `Connection::cancel_request` shortens.
     TimedOut,
-    /// The socket failed, or the server ended the connection without a word, which is the kind `UnexpectedEof`. What was
+    /// The socket failed, or the server ended the connection without a word, the kind `UnexpectedEof`. What was
     /// under way may have run or not.
     Socket(io::Error),
     /// The connection had ended before, or the server broke the protocol. A statement that starts a COPY and came by
@@ -154,7 +154,7 @@ pub enum ConnectError {
     Tls(HandshakeError),
     /// The server refused the login, such as for a wrong password with the SQLSTATE `28P01`.
     Refused(ServerError),
-    /// The login failed on this side: the server did not prove that it knows the password, asks for a method this package
+    /// The login failed on this side: the server did not prove to know the password, asks for a method this package
     /// does not speak, or broke the protocol.
     Ended(ConnectionError),
     /// The user, the database, the password, or a parameter of the config can not be sent.

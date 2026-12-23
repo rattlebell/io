@@ -1,6 +1,6 @@
 //! A PostgreSQL client over any socket of `rattlebell__net_async`, on the protocol machine `rattlebell__postgres`.
 //!
-//! A `Database` is one server and one login: `Database::connect` opens a `Connection`, `Database::pool` keeps several of
+//! A `Database` is a server and a login: `Database::connect` opens a `Connection`, `Database::pool` keeps several of
 //! them for many callers, and `Database::subscribe` listens to the messages of NOTIFY. A `Connection` runs statements
 //! with bound parameters, streams rows, and holds transactions, COPY, and advisory locks. A call that is dropped or out
 //! of time leaves the connection in order, and its answer reaches no later call.
