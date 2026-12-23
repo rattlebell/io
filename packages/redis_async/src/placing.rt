@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use rattlebell__redis::Command;
 
+use crate::digits::parse_digits;
 use crate::error::Unsendable;
 use crate::request::Call;
 
@@ -20,7 +21,8 @@ pub(crate) enum Place {
 }
 
 /// Commands that change the connection they run on, or how the server answers on it, or that ask what ran there. The
-/// machine refuses a part of them itself, and a test holds that part against this list.
+/// machine refuses a part of them itself: a test sends each name that it refuses to the machine and here. One that a
+/// later version of the machine adds is caught at the send.
 const BOUND: [&str; 25] = [
     "ASKING",
     "AUTH",
@@ -51,8 +53,10 @@ const BOUND: [&str; 25] = [
 ];
 
 /// The subcommands that do so, each behind its command.
-const BOUND_SUBCOMMANDS: [(&str, &str); 8] = [
+const BOUND_SUBCOMMANDS: [(&str, &str); 10] = [
     ("CLIENT", "CACHING"),
+    ("CLIENT", "CAPA"),
+    ("CLIENT", "IMPORT-SOURCE"),
     ("CLIENT", "NO-EVICT"),
     ("CLIENT", "NO-TOUCH"),
     ("CLIENT", "REPLY"),
@@ -72,7 +76,7 @@ const BLOCKING_BY_FIRST: [&str; 2] = ["BLMPOP", "BZMPOP"];
 const BLOCKING_BY_OPTION: [&str; 2] = ["XREAD", "XREADGROUP"];
 
 /// Where `call` runs when it is sent alone.
-pub(crate) fn place(call: &Call) -> Result<Place, Unsendable> {
+pub(crate) fn decide_place(call: &Call) -> Result<Place, Unsendable> {
     let command = match call {
         Call::Command(command) => command,
         // A script cannot change its connection, and a blocking command inside one does not block.
@@ -91,7 +95,7 @@ pub(crate) fn place(call: &Call) -> Result<Place, Unsendable> {
 /// Whether each of `calls` can run between others.
 pub(crate) fn check_together(calls: &[Call]) -> Result<(), Unsendable> {
     for call in calls {
-        match place(call) {
+        match decide_place(call) {
             Ok(Place::Shared) => {}
             Ok(Place::Own { .. }) | Err(Unsendable::WithoutEnd) => return Err(Unsendable::BlocksOthers),
             Err(reason) => return Err(reason),
@@ -119,14 +123,30 @@ fn find_wait(command: &Command) -> Option<Option<Duration>> {
         return Some(arguments.first().and_then(|text| read_seconds(text)));
     }
     if is_among(command, &BLOCKING_BY_OPTION) {
-        // The options end at `STREAMS`. A group or a consumer named `block` counts too, and is refused, which is better
-        // than one that blocks the others.
-        let options = arguments.iter().take_while(|argument| !argument.eq_ignore_ascii_case(b"STREAMS"));
-        let mut after = options.skip_while(|argument| !argument.eq_ignore_ascii_case(b"BLOCK"));
-        after.next()?;
-        return Some(after.next().and_then(|text| read_whole(text)).map(Duration::from_millis));
+        return find_block_option(arguments);
     }
     None
+}
+
+/// What the option `BLOCK` among `arguments` says, as `find_wait` gives it. It walks the options as the server does, so
+/// a group or a consumer named like an option is none.
+fn find_block_option(arguments: &[Vec<u8>]) -> Option<Option<Duration>> {
+    let mut wait = None;
+    let mut rest = arguments.iter();
+    while let Some(word) = rest.next() {
+        if word.eq_ignore_ascii_case(b"STREAMS") {
+            break;
+        } else if word.eq_ignore_ascii_case(b"GROUP") {
+            // The group and the consumer.
+            rest.nth(1);
+        } else if word.eq_ignore_ascii_case(b"COUNT") {
+            rest.next();
+        } else if word.eq_ignore_ascii_case(b"BLOCK") {
+            // The last one counts.
+            wait = Some(rest.next().and_then(|text| read_milliseconds(text)));
+        }
+    }
+    wait
 }
 
 fn is_among(command: &Command, names: &[&str]) -> bool {
@@ -138,7 +158,7 @@ fn is_among(command: &Command, names: &[&str]) -> bool {
 fn read_seconds(text: &[u8]) -> Option<Duration> {
     let text = std::str::from_utf8(text).ok()?;
     let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
-    let seconds = read_whole(whole.as_bytes())?;
+    let seconds = parse_digits(whole)?;
     if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -146,10 +166,7 @@ fn read_seconds(text: &[u8]) -> Option<Duration> {
     Some(Duration::new(seconds, format!("{:0<9.9}", fraction).parse().ok()?))
 }
 
-/// The number that `text` writes in decimal digits alone.
-fn read_whole(text: &[u8]) -> Option<u64> {
-    if text.is_empty() || !text.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    std::str::from_utf8(text).ok()?.parse().ok()
+/// The milliseconds that `text` writes as decimal digits.
+fn read_milliseconds(text: &[u8]) -> Option<Duration> {
+    parse_digits(std::str::from_utf8(text).ok()?).map(Duration::from_millis)
 }

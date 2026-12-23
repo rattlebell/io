@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use beasync::sync::{channel, oneshot, Semaphore};
 use beasync::time::{sleep, timeout};
 use beasync::{race, Either, Handle};
-use rattlebell__redis::{Command, Event, Reply, RequestId, SendError};
+use rattlebell__redis::{Event, Reply};
 
 use crate::backlog::{Message, SubscriberEvent, Waiting};
 use crate::client::Client;
@@ -17,6 +17,7 @@ use crate::dialing::Dialer;
 use crate::error::{AnswerError, Cause, Error, OpenError, ServerFault};
 use crate::link::{new_buffer, Link};
 use crate::outstanding::Outstanding;
+use crate::standing::Standing;
 use crate::topics::{Topic, Topics};
 
 /// How many calls wait for the task. A further one waits for room, within its deadline.
@@ -39,7 +40,7 @@ impl Client {
         let task = Task {
             handle: self.core.handle.clone(),
             dialer: self.core.dialer.clone(),
-            answer: settings.deadlines.answer,
+            answer_deadline: settings.deadlines.answer,
             orders: incoming,
             inbox: Filling(inbox.clone()),
             topics: Topics::default(),
@@ -48,7 +49,7 @@ impl Client {
         };
         // It ends by itself, once the `Subscriber` is gone.
         drop(self.core.handle.spawn(async move { task.run().await }));
-        Subscriber { handle: self.core.handle.clone(), answer: settings.deadlines.answer, orders, inbox }
+        Subscriber { handle: self.core.handle.clone(), answer_deadline: settings.deadlines.answer, orders, inbox }
     }
 }
 
@@ -60,7 +61,7 @@ impl Client {
 pub struct Subscriber {
     handle: Handle,
     /// How long the server has to confirm.
-    answer: Duration,
+    answer_deadline: Duration,
     orders: channel::Sender<Order>,
     inbox: Arc<Inbox>,
 }
@@ -119,7 +120,7 @@ impl Subscriber {
                 Err(_) => Err(Error::Closed),
             }
         };
-        timeout(&self.handle, self.answer, asking).await.unwrap_or(Err(Error::FateUnknown(Cause::TimedOut)))
+        timeout(&self.handle, self.answer_deadline, asking).await.unwrap_or(Err(Error::FateUnknown(Cause::TimedOut)))
     }
 }
 
@@ -138,6 +139,14 @@ impl Filling {
     fn push(&self, event: SubscriberEvent) {
         if self.0.waiting.lock().unwrap().push(event) {
             self.0.unread.add_permits(1);
+        }
+    }
+
+    /// `push` of what `Standing` gives, if it gives an event.
+    #[unconfined]
+    fn push_any(&self, event: Option<SubscriberEvent>) {
+        if let Some(event) = event {
+            self.push(event);
         }
     }
 }
@@ -169,18 +178,10 @@ enum Group {
     Unsubscribe(Waiter),
 }
 
-/// What the reader knows of the connection.
-enum Standing {
-    /// Nothing was lost since the last `Resumed`.
-    Sound,
-    Interrupted,
-    Unreachable,
-}
-
 struct Task {
     handle: Handle,
     dialer: Arc<Dialer>,
-    answer: Duration,
+    answer_deadline: Duration,
     orders: channel::Receiver<Order>,
     inbox: Filling,
     topics: Topics,
@@ -198,9 +199,8 @@ impl Task {
                 Ok(link) => {
                     let Err(cause) = self.serve(&link).await else { return };
                     // Who listens to nothing loses nothing.
-                    if matches!(self.standing, Standing::Sound) && !self.topics.is_empty() {
-                        self.inbox.push(SubscriberEvent::Interrupted(cause));
-                        self.standing = Standing::Interrupted;
+                    if !self.topics.is_empty() {
+                        self.inbox.push_any(self.standing.note_break(cause));
                     }
                     drop(link);
                     sleep(&self.handle, Duration::from_millis(AFTER_BREAK_MILLISECONDS)).await;
@@ -251,20 +251,14 @@ impl Task {
         for waiter in self.waiters.drain(..) {
             waiter.answer(Err(Error::Unreachable(why.clone())));
         }
-        if !matches!(self.standing, Standing::Unreachable) {
-            self.inbox.push(SubscriberEvent::Unreachable(why.clone()));
-            self.standing = Standing::Unreachable;
-        }
+        self.inbox.push_any(self.standing.note_unreachable(why));
     }
 
     /// Runs one connection to its end: `Ok` where the `Subscriber` is gone, else why it broke.
     #[unconfined]
     async fn serve(&mut self, link: &Link) -> Result<(), Cause> {
         let mut outstanding = Outstanding::new();
-        let ended = match race(link.write_on(), self.converse(link, &mut outstanding)).await {
-            Either::First(cause) => Err(cause),
-            Either::Second(ended) => ended,
-        };
+        let ended = link.drive(self.converse(link, &mut outstanding)).await;
         for group in outstanding.give_up() {
             match group {
                 Group::Ping => {}
@@ -292,17 +286,16 @@ impl Task {
         loop {
             let is_owed = outstanding.len() > 0;
             let left = if is_owed {
-                outstanding.time_left(Instant::now(), self.answer)
+                outstanding.time_left(Instant::now(), self.answer_deadline)
             } else {
-                self.answer.saturating_sub(heard_at.elapsed())
+                self.answer_deadline.saturating_sub(heard_at.elapsed())
             };
             if left.is_zero() && is_owed {
                 return Err(Cause::TimedOut);
             }
             if left.is_zero() {
                 // A server that is gone says no more than one without a message.
-                let request = link.with_machine(|machine| machine.send(&Command::new("PING"))).map_err(read_refusal)?;
-                outstanding.add(vec![request], Group::Ping, Instant::now());
+                outstanding.add(vec![link.send_ping()?], Group::Ping, Instant::now());
                 continue;
             }
             match race(race(sleep(&self.handle, left), self.orders.recv()), link.next_event(&mut buffer)).await {
@@ -312,7 +305,7 @@ impl Task {
                 }
                 Either::First(Either::Second(Some(Order { waiter, is_wanted: false }))) => {
                     self.topics.drop_wish(&waiter.topics);
-                    let requests = ask(link, &waiter.topics, false)?;
+                    let requests = link.send_topics(&waiter.topics, false)?;
                     outstanding.add(requests, Group::Unsubscribe(waiter), Instant::now());
                 }
                 Either::First(Either::Second(None)) => return Ok(()),
@@ -335,7 +328,7 @@ impl Task {
         is_first: bool,
     ) -> Result<(), Cause> {
         let number = self.topics.want(&topics);
-        match ask(link, &topics, true) {
+        match link.send_topics(&topics, true) {
             Ok(requests) => {
                 outstanding.add(requests, Group::Subscribe { topics, number, waiters, is_first }, Instant::now());
                 Ok(())
@@ -363,33 +356,35 @@ impl Task {
             Some((Group::Subscribe { topics, number, waiters, is_first }, replies)) => {
                 let refused = topics.into_iter().zip(replies).filter_map(|(topic, reply)| read_fault(reply, topic));
                 self.settle(refused.collect(), number, waiters);
-                if is_first && !matches!(self.standing, Standing::Sound) {
-                    self.inbox.push(SubscriberEvent::Resumed);
-                    self.standing = Standing::Sound;
+                if is_first {
+                    self.inbox.push_any(self.standing.note_heard());
                 }
             }
             Some((Group::Unsubscribe(waiter), replies)) => {
                 let fault = replies.into_iter().find_map(|reply| read_fault(reply, ()));
-                waiter.answer(fault.map_or(Ok(()), |((), fault)| Err(refusal(fault))));
+                waiter.answer(fault.map_or(Ok(()), |((), fault)| Err(wrap_fault(fault))));
             }
             Some((Group::Ping, _)) | None => {}
         }
     }
 
     /// Tells the outcome of the request `number`, in which the server refused `refused`, to `waiters`, and to the reader
-    /// what none of them asked for.
+    /// what none of them heard of: no one asked for it in a call, or whoever did is gone.
     #[unconfined]
     fn settle(&mut self, refused: Vec<(Topic, ServerFault)>, number: u64, waiters: Vec<Waiter>) {
-        for (topic, fault) in &refused {
-            let is_wish_ended = self.topics.refuse(topic, number);
-            if is_wish_ended && !waiters.iter().any(|waiter| waiter.topics.contains(topic)) {
-                self.inbox.push(SubscriberEvent::Refused { topic: topic.clone(), fault: fault.clone() });
+        let mut told = Vec::new();
+        for Waiter { topics, answer } in waiters {
+            let fault = refused.iter().find(|(topic, _)| topics.contains(topic));
+            let outcome = fault.map_or(Ok(()), |(_, fault)| Err(wrap_fault(fault.clone())));
+            if answer.send(outcome).is_ok() {
+                told.extend(topics);
             }
         }
-        for waiter in waiters {
-            let fault = refused.iter().find(|(topic, _)| waiter.topics.contains(topic));
-            let answer = fault.map_or(Ok(()), |(_, fault)| Err(refusal(fault.clone())));
-            waiter.answer(answer);
+        for (topic, fault) in refused {
+            let is_wish_ended = self.topics.refuse(&topic, number);
+            if is_wish_ended && !told.contains(&topic) {
+                self.inbox.push(SubscriberEvent::Refused { topic, fault });
+            }
         }
     }
 }
@@ -402,36 +397,11 @@ impl Waiter {
     }
 }
 
-/// Sends one request for each of `topics`, to subscribe to it or to end that.
-#[unconfined]
-fn ask(link: &Link, topics: &[Topic], is_wanted: bool) -> Result<Vec<RequestId>, Cause> {
-    let asked: Result<Vec<RequestId>, SendError> = link.with_machine(|machine| {
-        let ask_one = |topic: &Topic| match (topic, is_wanted) {
-            (Topic::Channel(name), true) => machine.subscribe(&[name]),
-            (Topic::Channel(name), false) => machine.unsubscribe(&[name]),
-            (Topic::Pattern(name), true) => machine.psubscribe(&[name]),
-            (Topic::Pattern(name), false) => machine.punsubscribe(&[name]),
-        };
-        topics.iter().map(ask_one).collect()
-    });
-    asked.map_err(read_refusal)
-}
-
-/// Why the machine took no request. One that only subscribes and pings gets no refusal but that of a broken connection.
-fn read_refusal(error: SendError) -> Cause {
-    match error {
-        SendError::Failed(error) => Cause::from(error),
-        SendError::Reserved { .. } | SendError::Subscribed | SendError::ScriptUnanswered | SendError::NoChannels => {
-            Cause::Ended
-        }
-    }
-}
-
 /// `place` with the error the server answered there, if it did.
 fn read_fault<T>(reply: Reply, place: T) -> Option<(T, ServerFault)> {
     reply.into_result().err().map(|error| (place, ServerFault::from(error)))
 }
 
-fn refusal(fault: ServerFault) -> Error {
+fn wrap_fault(fault: ServerFault) -> Error {
     Error::Answer(AnswerError::Server(fault))
 }

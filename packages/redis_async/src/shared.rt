@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 use beasync::sync::{channel, oneshot, Semaphore};
 use beasync::time::{sleep, timeout};
 use beasync::{race, Either, Handle};
-use rattlebell__redis::{Event, Reply, SendError};
+use rattlebell__redis::{Event, Reply};
 
 use crate::batch::Calls;
 use crate::dialing::Dialer;
-use crate::error::{Cause, Error, Unsendable};
-use crate::link::{new_buffer, Link};
+use crate::error::{Cause, Error};
+use crate::link::{new_buffer, Link, SendFault};
 use crate::outstanding::Outstanding;
 
 /// How many batches wait for the task. A further caller waits for room, within its deadline.
@@ -37,26 +37,37 @@ pub(crate) struct Shared {
 /// How the task learns that it has to end, and how others learn that it has. Neither ever has a permit, so whoever waits
 /// for one waits for the close.
 struct End {
-    is_asked: Semaphore,
-    is_reached: Semaphore,
+    close_asked: Semaphore,
+    end_reached: Semaphore,
 }
 
 /// A batch on its way to the task.
 struct Envelope {
     calls: Arc<Calls>,
-    /// Taken by whoever is first: the task before it writes the batch, or the caller when it gives up. So the caller
-    /// knows for certain whether the batch was sent.
-    claim: Arc<AtomicBool>,
+    claim: Claim,
     answer: oneshot::Sender<Answer>,
+}
+
+/// The right to decide over a batch, which goes to whoever is first: the task before it writes the batch, or the caller
+/// when it gives up. So the caller knows for certain whether the batch was sent.
+#[derive(Clone)]
+struct Claim(Arc<AtomicBool>);
+
+impl Claim {
+    /// Takes the right, and says whether the caller got it.
+    #[unconfined]
+    fn take(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
 }
 
 impl Shared {
     /// The connection is opened once the first batch comes.
     #[unconfined]
-    pub(crate) fn new(handle: &Handle, dialer: Arc<Dialer>, answer: Duration) -> Shared {
+    pub(crate) fn new(handle: &Handle, dialer: Arc<Dialer>, answer_deadline: Duration) -> Shared {
         let (queue, incoming) = channel::channel(QUEUED_MOST);
-        let end = Arc::new(End { is_asked: Semaphore::new(0), is_reached: Semaphore::new(0) });
-        let task = Task { handle: handle.clone(), dialer, incoming, end: Reached(end.clone()), answer };
+        let end = Arc::new(End { close_asked: Semaphore::new(0), end_reached: Semaphore::new(0) });
+        let task = Task { handle: handle.clone(), dialer, incoming, end: Reached(end.clone()), answer_deadline };
         // The task ends by itself, once every `Shared` is gone or `close` is called.
         drop(handle.spawn(async move { task.run().await }));
         Shared { handle: handle.clone(), queue, end }
@@ -65,11 +76,11 @@ impl Shared {
     /// Sends `calls` and waits for the reply to each, for `most` at most.
     #[unconfined]
     pub(crate) async fn ask(&self, calls: &Arc<Calls>, most: Duration) -> Answer {
-        if self.end.is_asked.is_closed() {
+        if self.end.close_asked.is_closed() {
             return Err(Error::Closed);
         }
         let (answer, reply) = oneshot::channel();
-        let claim = Arc::new(AtomicBool::new(false));
+        let claim = Claim(Arc::new(AtomicBool::new(false)));
         let envelope = Envelope { calls: calls.clone(), claim: claim.clone(), answer };
         let asking = async {
             match self.queue.send(envelope).await {
@@ -78,23 +89,22 @@ impl Shared {
             }
         };
         let answer = timeout(&self.handle, most, asking).await;
-        let is_sent = || claim.swap(true, Ordering::AcqRel);
         match answer {
             Ok(Some(answer)) => answer,
             // The task ended without an answer, with the client or with the runtime.
-            Ok(None) if is_sent() => Err(Error::FateUnknown(Cause::Ended)),
-            Ok(None) => Err(Error::Closed),
-            Err(_) if is_sent() => Err(Error::FateUnknown(Cause::TimedOut)),
-            Err(_) => Err(Error::NotSent(Cause::TimedOut)),
+            Ok(None) if claim.take() => Err(Error::Closed),
+            Ok(None) => Err(Error::FateUnknown(Cause::Ended)),
+            Err(_) if claim.take() => Err(Error::NotSent(Cause::TimedOut)),
+            Err(_) => Err(Error::FateUnknown(Cause::TimedOut)),
         }
     }
 
     /// Refuses new batches, and returns once those that came before are answered and the connection is closed.
     #[unconfined]
     pub(crate) async fn close(&self) {
-        self.end.is_asked.close();
+        self.end.close_asked.close();
         // It has no permit to give, so this waits for the close.
-        let _ = self.end.is_reached.acquire().await;
+        let _ = self.end.end_reached.acquire().await;
     }
 }
 
@@ -104,7 +114,7 @@ struct Reached(Arc<End>);
 impl Drop for Reached {
     #[unconfined]
     fn drop(&mut self) {
-        self.0.is_reached.close();
+        self.0.end_reached.close();
     }
 }
 
@@ -114,7 +124,7 @@ struct Task {
     incoming: channel::Receiver<Envelope>,
     end: Reached,
     /// How long the server may owe an answer.
-    answer: Duration,
+    answer_deadline: Duration,
 }
 
 impl Task {
@@ -143,7 +153,7 @@ impl Task {
     /// The next batch, or `None` once no more come: every `Shared` is gone, or it was closed and the queue is empty.
     #[unconfined]
     async fn next_envelope(&self) -> Option<Envelope> {
-        match race(self.end.0.is_asked.acquire(), self.incoming.recv()).await {
+        match race(self.end.0.close_asked.acquire(), self.incoming.recv()).await {
             Either::First(_) => self.incoming.try_recv().ok(),
             Either::Second(envelope) => envelope,
         }
@@ -155,11 +165,7 @@ impl Task {
     async fn serve(&self, link: &Link, first: Envelope) -> Option<Envelope> {
         let mut arrived = Some(first);
         let mut outstanding = Outstanding::new();
-        let ended = match race(link.write_on(), self.converse(link, &mut arrived, &mut outstanding)).await {
-            Either::First(cause) => Err(cause),
-            Either::Second(ended) => ended,
-        };
-        match ended {
+        match link.drive(self.converse(link, &mut arrived, &mut outstanding)).await {
             Ok(()) => link.leave(&self.handle).await,
             Err(cause) => {
                 for answer in outstanding.give_up() {
@@ -192,7 +198,10 @@ impl Task {
             if is_ending && outstanding.len() == 0 {
                 return Ok(());
             }
-            let left = outstanding.time_left(Instant::now(), self.answer);
+            let now = Instant::now();
+            // A server that answered everything may still take no bytes, and what waits behind them has to go elsewhere.
+            let write_left = link.write_time_left(now, self.answer_deadline);
+            let left = outstanding.time_left(now, self.answer_deadline).min(write_left);
             if left.is_zero() {
                 return Err(Cause::TimedOut);
             }
@@ -246,7 +255,7 @@ impl Envelope {
     /// Hands the batch to the connection, unless its caller has given up.
     #[unconfined]
     fn send(self, link: &Link, outstanding: &mut Outstanding<oneshot::Sender<Answer>>) -> Result<(), Cause> {
-        if self.answer.is_closed() || self.claim.swap(true, Ordering::AcqRel) {
+        if self.answer.is_closed() || !self.claim.take() {
             return Ok(());
         }
         match link.send(&self.calls.calls) {
@@ -254,20 +263,13 @@ impl Envelope {
                 outstanding.add(requests, self.answer, Instant::now());
                 Ok(())
             }
-            Err(SendError::Failed(error)) => {
-                let cause = Cause::from(error);
-                let _ = self.answer.send(Err(Error::NotSent(cause)));
-                Err(cause)
-            }
-            // `placing` keeps such a command away, so only one that a later version of the machine refuses gets here.
-            Err(
-                SendError::Reserved { .. }
-                | SendError::Subscribed
-                | SendError::ScriptUnanswered
-                | SendError::NoChannels,
-            ) => {
-                let _ = self.answer.send(Err(Error::Unsendable(Unsendable::BoundToConnection)));
-                Ok(())
+            Err(fault) => {
+                let ended = match &fault {
+                    SendFault::Failed(cause) => Err(*cause),
+                    SendFault::NotTaken => Ok(()),
+                };
+                let _ = self.answer.send(Err(Error::from(fault)));
+                ended
             }
         }
     }

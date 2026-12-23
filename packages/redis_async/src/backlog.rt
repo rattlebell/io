@@ -16,6 +16,7 @@ use crate::topics::Topic;
 /// comparison and no hash, so it has none.
 #[derive(Debug, Clone)]
 pub enum SubscriberEvent {
+    /// A message came on a channel the subscriber listens to, itself or by a pattern.
     Message(Message),
     /// The connection broke. **From here to `Resumed` messages are lost**, since a server keeps none for a subscriber
     /// that is gone. The subscriber connects and subscribes again by itself.
@@ -78,7 +79,7 @@ impl Waiting {
     /// Puts `event` behind the others, or counts it as dropped where the limits leave no room. It gives whether one more
     /// event waits now.
     pub(crate) fn push(&mut self, event: SubscriberEvent) -> bool {
-        let bytes = self.bytes.saturating_add(measure(&event));
+        let bytes = self.bytes.saturating_add(count_event_bytes(&event));
         if self.count < self.limits.messages && bytes <= self.limits.bytes {
             self.count += 1;
             self.bytes = bytes;
@@ -96,14 +97,14 @@ impl Waiting {
         let event = self.events.pop_front()?;
         if !matches!(event, SubscriberEvent::Overflowed { .. }) {
             self.count -= 1;
-            self.bytes -= measure(&event);
+            self.bytes -= count_event_bytes(&event);
         }
         Some(event)
     }
 }
 
 /// The bytes of `event` that the server chose.
-fn measure(event: &SubscriberEvent) -> usize {
+fn count_event_bytes(event: &SubscriberEvent) -> usize {
     match event {
         SubscriberEvent::Message(Message { channel, pattern, payload }) => {
             channel.len() + pattern.as_ref().map_or(0, Vec::len) + payload.len()

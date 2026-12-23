@@ -28,7 +28,7 @@ impl FromReply for () {
     fn from_reply(reply: Reply) -> Result<(), ReplyError> {
         match reply.as_bytes() {
             Some(b"OK") => Ok(()),
-            _ => Err(misread(reply, "OK")),
+            _ => Err(explain_misread(reply, "OK")),
         }
     }
 }
@@ -50,28 +50,28 @@ impl FromReply for String {
 /// An integer, or a string that writes one in decimal, as a counter read by `GET` is.
 impl FromReply for i64 {
     fn from_reply(reply: Reply) -> Result<i64, ReplyError> {
-        reply.as_i64().ok_or_else(|| misread(reply, "an integer"))
+        reply.as_i64().ok_or_else(|| explain_misread(reply, "an integer"))
     }
 }
 
 /// A count: an integer that is not negative.
 impl FromReply for u64 {
     fn from_reply(reply: Reply) -> Result<u64, ReplyError> {
-        reply.as_i64().and_then(|value| u64::try_from(value).ok()).ok_or_else(|| misread(reply, "a count"))
+        reply.as_i64().and_then(|value| u64::try_from(value).ok()).ok_or_else(|| explain_misread(reply, "a count"))
     }
 }
 
 /// A double, an integer, or a string that writes one of them.
 impl FromReply for f64 {
     fn from_reply(reply: Reply) -> Result<f64, ReplyError> {
-        reply.as_f64().ok_or_else(|| misread(reply, "a number"))
+        reply.as_f64().ok_or_else(|| explain_misread(reply, "a number"))
     }
 }
 
 /// A boolean, or the integer 1 or 0 that stands for one.
 impl FromReply for bool {
     fn from_reply(reply: Reply) -> Result<bool, ReplyError> {
-        reply.as_bool().ok_or_else(|| misread(reply, "a boolean"))
+        reply.as_bool().ok_or_else(|| explain_misread(reply, "a boolean"))
     }
 }
 
@@ -101,12 +101,12 @@ impl<K: FromReply, V: FromReply> FromReply for Vec<(K, V)> {
 /// The id of an entry of a stream, as `XADD` answers it.
 impl FromReply for StreamId {
     fn from_reply(reply: Reply) -> Result<StreamId, ReplyError> {
-        reply.as_bytes().and_then(StreamId::parse).ok_or_else(|| misread(reply, "the id of an entry"))
+        reply.as_bytes().and_then(StreamId::parse).ok_or_else(|| explain_misread(reply, "the id of an entry"))
     }
 }
 
 /// Why `reply` is not `expected`: the error it is, or its other shape.
-fn misread(reply: Reply, expected: &'static str) -> ReplyError {
+fn explain_misread(reply: Reply, expected: &'static str) -> ReplyError {
     match reply.into_result() {
         Err(error) => ReplyError::Server(error),
         Ok(_) => ReplyError::Unexpected { expected },

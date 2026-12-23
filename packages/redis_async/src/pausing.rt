@@ -14,8 +14,8 @@ const LONGEST_MILLISECONDS: u64 = 2000;
 
 /// The failures in a row of one client.
 pub(crate) struct Pausing {
-    /// The most milliseconds the next pause takes.
-    most: u64,
+    /// How long the next pause takes at most.
+    most_milliseconds: u64,
     /// The last pause, which may be over.
     pause: Option<Pause>,
 }
@@ -28,7 +28,7 @@ struct Pause {
 impl Pausing {
     /// Before the first failure, and after each success.
     pub(crate) fn new() -> Pausing {
-        Pausing { most: FIRST_MILLISECONDS, pause: None }
+        Pausing { most_milliseconds: FIRST_MILLISECONDS, pause: None }
     }
 
     /// Why the server is left alone at `now`, if it is.
@@ -47,9 +47,9 @@ impl Pausing {
         if self.reason(now).is_some() {
             return;
         }
-        let half = self.most / 2;
-        let pause = half + random % (half + 1);
-        self.most = (self.most * 2).min(LONGEST_MILLISECONDS);
-        self.pause = Some(Pause { until: now + Duration::from_millis(pause), why });
+        let half_milliseconds = self.most_milliseconds / 2;
+        let pause_milliseconds = half_milliseconds + random % (half_milliseconds + 1);
+        self.most_milliseconds = (self.most_milliseconds * 2).min(LONGEST_MILLISECONDS);
+        self.pause = Some(Pause { until: now + Duration::from_millis(pause_milliseconds), why });
     }
 }
