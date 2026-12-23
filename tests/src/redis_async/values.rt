@@ -91,7 +91,7 @@ fn texts_of_a_cause() {
         (Cause::Socket(io::ErrorKind::ConnectionReset), "the socket failed: connection reset"),
         (Cause::Protocol(broken), "the server broke the protocol: invalid integer at byte 12"),
         (Cause::TransactionOpen, "the server left a transaction open"),
-        (Cause::Abandoned, "an earlier call on the connection got no answer"),
+        (Cause::Abandoned, "an earlier call on the connection did not come to its end"),
     ];
     for (cause, text) in texts {
         assert_eq!(cause.to_string(), text);

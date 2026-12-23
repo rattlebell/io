@@ -159,9 +159,11 @@ impl OwnLink {
         self.is_watching = is_watching;
     }
 
-    /// Starts a call, unless the answer to an earlier one may still be on its way.
+    /// Starts a call, unless the answer to an earlier one may still be on its way, or the server answered it without
+    /// taking all of it and would read this one as the rest.
+    #[unconfined]
     fn begin(&mut self) -> Result<(), Error> {
-        if self.is_busy {
+        if self.is_busy || !self.link.is_idle() {
             return Err(Error::NotSent(Cause::Abandoned));
         }
         self.is_busy = true;

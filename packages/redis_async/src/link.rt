@@ -129,7 +129,7 @@ impl Link {
     #[unconfined]
     fn with_machine<T>(&self, take: impl FnOnce(&mut Connection) -> T) -> T {
         let output = take(&mut self.state().machine);
-        raise(&self.unwritten);
+        raise_signal(&self.unwritten);
         output
     }
 
@@ -210,7 +210,7 @@ impl Link {
             // First the state and then the signal, so whoever the signal wakes finds no write, or a new one whose end
             // gives another signal.
             self.state().writing_since = None;
-            raise(&self.write_ended);
+            raise_signal(&self.write_ended);
         }
     }
 
@@ -286,7 +286,7 @@ impl Link {
 
 /// Gives `signal` a permit, unless one is left there: one is enough to wake the one task that waits.
 #[unconfined]
-fn raise(signal: &Semaphore) {
+fn raise_signal(signal: &Semaphore) {
     if signal.available_permits() == 0 {
         signal.add_permits(1);
     }

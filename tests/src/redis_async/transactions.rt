@@ -29,6 +29,7 @@ pub fn run() {
     run_on_runtime(watched_keys_given_up);
     run_on_runtime(watching_dropped);
     run_on_runtime(call_dropped_while_watching);
+    run_on_runtime(answer_during_a_stuck_write_while_watching);
 }
 
 async fn answers_with_an_error_among_them(handle: Handle) {
@@ -174,6 +175,23 @@ async fn call_dropped_while_watching(handle: Handle) {
     let executed = watching.execute((commands::incr(b"n"),)).await;
     assert!(matches!(executed, Err(Error::NotSent(Cause::Abandoned))));
     own.expect_leave().await;
+    expect_service_by_a_new_one(&server, &client).await;
+}
+
+/// The server answers a command it has not read to its end, and would take the next one for the rest of it, so nothing
+/// more is sent on the connection.
+async fn answer_during_a_stuck_write_while_watching(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    server.set_room(64);
+    let (mut watching, mut own) = watch(&server, &client).await;
+    let answering = async {
+        own.reads_bytes().await;
+        own.says("+OK\r\n").await;
+    };
+    join(watching.run(commands::set(b"a", &[b'x'; 10_000])), answering).await.0.unwrap();
+    assert!(matches!(watching.run(request("GET b")).await, Err(Error::NotSent(Cause::Abandoned))));
+    let executed = watching.execute((commands::incr(b"n"),)).await;
+    assert!(matches!(executed, Err(Error::NotSent(Cause::Abandoned))));
     expect_service_by_a_new_one(&server, &client).await;
 }
 
