@@ -7,6 +7,7 @@ use std::fmt;
 use std::future::Future;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::pin::Pin;
+use std::sync::{Arc, Weak};
 
 use beasync::sync::{channel, oneshot};
 
@@ -60,17 +61,28 @@ pub(crate) type Demand = oneshot::Sender<Result<Piece, BodyFault>>;
 /// A handler that drops it unread still has its answer sent.
 pub struct Incoming {
     demands: channel::Sender<Demand>,
-    /// The demand of a call that was dropped before its piece came, so that the next call takes that piece.
-    awaited: Option<oneshot::Receiver<Result<Piece, BodyFault>>>,
-    end: Option<Result<Headers, BodyFault>>,
+    reading: Reading,
+    /// It lives as long as the body, which tells the server whether anything may still read it.
+    _hold: Arc<()>,
+}
+
+/// How far the handler has read.
+enum Reading {
+    /// It waits for no piece.
+    Idle,
+    /// It asked for a piece. A call that is dropped before the piece came leaves this for the next call.
+    Awaited(oneshot::Receiver<Result<Piece, BodyFault>>),
+    Ended(Result<Headers, BodyFault>),
 }
 
 impl Incoming {
-    /// A body, and where its demands arrive.
+    /// A body, where its demands arrive, and what tells whether it is still held.
     #[unconfined]
-    pub(crate) fn open() -> (Incoming, channel::Receiver<Demand>) {
+    pub(crate) fn open() -> (Incoming, channel::Receiver<Demand>, Weak<()>) {
         let (sender, receiver) = channel::channel(1);
-        (Incoming { demands: sender, awaited: None, end: None }, receiver)
+        let hold = Arc::new(());
+        let holder = Arc::downgrade(&hold);
+        (Incoming { demands: sender, reading: Reading::Idle, _hold: hold }, receiver, holder)
     }
 
     /// The next bytes of the body, at least one, or `None` at its end. A call that is dropped before it is ready loses
@@ -79,46 +91,41 @@ impl Incoming {
     /// After an `Err` or the end it gives the same for good.
     #[unconfined]
     pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, BodyFault> {
-        if self.end.is_none() {
-            match self.take_piece().await {
-                Ok(Piece::Data(bytes)) => return Ok(Some(bytes)),
-                Ok(Piece::End(trailers)) => self.end = Some(Ok(trailers)),
-                Err(fault) => self.end = Some(Err(fault)),
+        loop {
+            match &mut self.reading {
+                Reading::Idle => {
+                    let (sender, receiver) = oneshot::channel();
+                    self.reading = match self.demands.send(sender).await {
+                        Ok(()) => Reading::Awaited(receiver),
+                        Err(_) => Reading::Ended(Err(BodyFault::Gone)),
+                    };
+                }
+                Reading::Awaited(receiver) => match receiver.await {
+                    Ok(Ok(Piece::Data(bytes))) => {
+                        self.reading = Reading::Idle;
+                        return Ok(Some(bytes));
+                    }
+                    Ok(Ok(Piece::End(trailers))) => self.reading = Reading::Ended(Ok(trailers)),
+                    Ok(Err(fault)) => self.reading = Reading::Ended(Err(fault)),
+                    Err(_) => self.reading = Reading::Ended(Err(BodyFault::Gone)),
+                },
+                Reading::Ended(Ok(_)) => return Ok(None),
+                Reading::Ended(Err(fault)) => return Err(*fault),
             }
-        }
-        match &self.end {
-            Some(Err(fault)) => Err(*fault),
-            _ => Ok(None),
-        }
-    }
-
-    #[unconfined]
-    async fn take_piece(&mut self) -> Result<Piece, BodyFault> {
-        if self.awaited.is_none() {
-            let (sender, receiver) = oneshot::channel();
-            if self.demands.send(sender).await.is_err() {
-                return Err(BodyFault::Gone);
-            }
-            self.awaited = Some(receiver);
-        }
-        let answer = match &mut self.awaited {
-            Some(receiver) => receiver.await,
-            None => return Err(BodyFault::Gone),
-        };
-        self.awaited = None;
-        match answer {
-            Ok(piece) => piece,
-            Err(_) => Err(BodyFault::Gone),
         }
     }
 
     /// The rest of the body in one, or `Fault::BodyTooLarge` where it has more than `limit` bytes.
+    ///
+    /// After an `Err` it gives the same for good, and `chunk` too, since the bytes read so far are dropped.
     #[unconfined]
     pub async fn bytes(&mut self, limit: usize) -> Result<Vec<u8>, BodyFault> {
         let mut bytes = Vec::new();
         while let Some(chunk) = self.chunk().await? {
             if chunk.len() > limit - bytes.len() {
-                return Err(BodyFault::Refused(Fault::BodyTooLarge));
+                let fault = BodyFault::Refused(Fault::BodyTooLarge);
+                self.reading = Reading::Ended(Err(fault));
+                return Err(fault);
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -127,8 +134,8 @@ impl Incoming {
 
     /// The headers behind a chunked body, or `None` until `chunk` or `bytes` came to its end.
     pub fn trailers(&self) -> Option<&Headers> {
-        match &self.end {
-            Some(Ok(trailers)) => Some(trailers),
+        match &self.reading {
+            Reading::Ended(Ok(trailers)) => Some(trailers),
             _ => None,
         }
     }
@@ -182,7 +189,7 @@ impl Body {
         W: FnOnce(BodyWriter) -> P + Send + 'static,
         P: Future<Output = Result<Headers, Aborted>> + Send + 'static,
     {
-        Body { source: Source::Stream { length: None, produce: box_produce(write) } }
+        Body { source: Source::Stream { length: None, produce: Box::new(move |writer| Box::pin(write(writer))) } }
     }
 
     /// The same with a length the client gets first, and no trailers. The server cuts the connection where `write`
@@ -190,18 +197,17 @@ impl Body {
     pub fn sized<W, P>(length: u64, write: W) -> Body
     where
         W: FnOnce(BodyWriter) -> P + Send + 'static,
-        P: Future<Output = Result<Headers, Aborted>> + Send + 'static,
+        P: Future<Output = Result<(), Aborted>> + Send + 'static,
     {
-        Body { source: Source::Stream { length: Some(length), produce: box_produce(write) } }
+        let produce: Produce = Box::new(move |writer| {
+            let writing = write(writer);
+            Box::pin(async move {
+                writing.await?;
+                Ok(Headers::new())
+            })
+        });
+        Body { source: Source::Stream { length: Some(length), produce } }
     }
-}
-
-fn box_produce<W, P>(write: W) -> Produce
-where
-    W: FnOnce(BodyWriter) -> P + Send + 'static,
-    P: Future<Output = Result<Headers, Aborted>> + Send + 'static,
-{
-    Box::new(move |writer| Box::pin(write(writer)))
 }
 
 impl From<Vec<u8>> for Body {

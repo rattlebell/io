@@ -7,8 +7,9 @@ use beasync::{race, Either};
 
 use super::link::{Link, Silence};
 use crate::body::{BodyFault, Piece};
-use crate::pace::Pace;
-use crate::protocol::{find_slow_head_fault, Decoder, Event, Fault, Head, Limits};
+use crate::pace::{HeadWait, Pace};
+use crate::protocol::{Decoder, Event, Fault, Head, Limits};
+use crate::settings::Deadlines;
 use crate::socket::Socket;
 
 /// The most bytes of one read.
@@ -34,8 +35,9 @@ impl<'a, S: Socket> Intake<'a, S> {
     /// peer is gone or sent nothing in time, or the server stops before a byte of the head came.
     #[unconfined]
     pub(super) async fn await_head(&mut self, stopping: &Semaphore, is_first: bool) -> Option<Result<Head, Fault>> {
-        let mut is_idle = !is_first;
-        let mut since = Instant::now();
+        let Deadlines { head, idle, .. } = self.link.deadlines;
+        let mut wait = if is_first { HeadWait::for_head(head) } else { HeadWait::for_next_head(idle, head) };
+        let mut waited = Duration::ZERO;
         loop {
             match self.decoder.next() {
                 Ok(Event::Head(head)) => return Some(Ok(head)),
@@ -45,26 +47,32 @@ impl<'a, S: Socket> Intake<'a, S> {
                 Err(fault) => return Some(Err(fault)),
             }
             let is_untouched = self.decoder.is_untouched();
-            if is_idle && !is_untouched {
-                is_idle = false;
-                since = Instant::now();
-            }
-            let deadline = if is_idle { self.link.deadlines.idle } else { self.link.deadlines.head };
-            let left = deadline.saturating_sub(since.elapsed());
-            let reading = self.link.read(&mut self.buffer, left);
+            wait.count(waited, !is_untouched);
+            // The turn comes before the race, in which its pause would make bytes that are there look missing.
+            self.link.take_turn().await;
+            let begun = Instant::now();
             let read = if is_untouched {
-                match race(stopping.acquire(), reading).await {
-                    Either::First(_) => return None,
-                    Either::Second(read) => read,
-                }
+                self.read_until_stop(stopping, wait.left()).await
             } else {
-                reading.await
+                self.link.read_at_once(&mut self.buffer, wait.left()).await
             };
+            waited = begun.elapsed();
             match read {
                 Ok(count) => self.decoder.feed(&self.buffer[..count]),
-                Err(Silence::TooSlow) => return find_slow_head_fault(is_untouched).map(Err),
-                Err(Silence::Gone) => return None,
+                Err(Silence::TooSlow) if !is_untouched => return Some(Err(Fault::SlowHead)),
+                Err(_) => return None,
             }
+        }
+    }
+
+    /// Reads within `most`, and once the server stops only what has come by then.
+    #[unconfined]
+    async fn read_until_stop(&mut self, stopping: &Semaphore, most: Duration) -> Result<usize, Silence> {
+        match race(self.link.read_at_once(&mut self.buffer, most), stopping.acquire()).await {
+            Either::First(read) => read,
+            // A read that waits learns of its bytes from the reactor, which may be behind the stop. A new one asks the
+            // kernel itself.
+            Either::Second(_) => self.link.read_at_once(&mut self.buffer, Duration::ZERO).await,
         }
     }
 
@@ -91,8 +99,23 @@ impl<'a, S: Socket> Intake<'a, S> {
                 Ok(())
             }
             Err(Silence::TooSlow) => Err(BodyFault::TooSlow),
-            Err(Silence::Gone) => Err(BodyFault::Gone),
+            Err(Silence::Ended | Silence::Broken) => Err(BodyFault::Gone),
         }
+    }
+
+    /// Whether bytes are there that no event has given yet.
+    pub(super) fn has_unread(&self) -> bool {
+        self.decoder.has_unread()
+    }
+
+    /// Reads bytes nobody has asked for yet, however long they take. They earn their part of `pace`, as they do when
+    /// the handler asks for them.
+    #[unconfined]
+    pub(super) async fn read_ahead(&mut self, pace: &mut Pace) -> Result<(), Silence> {
+        let count = self.link.read(&mut self.buffer, Duration::MAX).await?;
+        pace.count(Duration::ZERO, count);
+        self.decoder.feed(&self.buffer[..count]);
+        Ok(())
     }
 
     /// Reads and drops the rest of the body. `Err` where it is longer than `most` bytes, or breaks.
@@ -118,7 +141,13 @@ impl<'a, S: Socket> Intake<'a, S> {
             return;
         }
         let since = Instant::now();
-        while self.link.read(&mut self.buffer, linger.saturating_sub(since.elapsed())).await.is_ok() {}
+        // A read of bytes that are there succeeds with no time left too, so the time ends the loop by itself.
+        loop {
+            let left = linger.saturating_sub(since.elapsed());
+            if left.is_zero() || self.link.read(&mut self.buffer, left).await.is_err() {
+                return;
+            }
+        }
     }
 
     pub(super) fn into_unread(self) -> Vec<u8> {

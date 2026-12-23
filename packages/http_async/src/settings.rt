@@ -30,7 +30,8 @@ pub struct Deadlines {
     /// From the first byte of a head to its last, or for the first head from the start of the connection. A client that
     /// sent a part of it by then gets a 408.
     pub head: Duration,
-    /// Between two requests, until the first byte of the next one.
+    /// Between two requests, until the first byte of the next one. Also how long the function of a streamed body goes
+    /// on without a byte the client takes, once that has ended its side.
     pub idle: Duration,
     /// For the body of a request: how far a client may fall behind `slowest`.
     pub body: Duration,

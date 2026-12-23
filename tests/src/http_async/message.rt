@@ -1,7 +1,6 @@
-use rattlebell__http_async::{
-    Authority, Headers, MessageError, Method, OtherMethod, Request, Response, Status, Target, Version,
-};
+use rattlebell__http_async::{Headers, MessageError, Method, OtherMethod, Request, Response, Status, Version};
 
+use super::values::{authority, headers_of, path_target};
 use crate::lawful;
 
 // The characters of a token beside letters and digits, from RFC 9110, section 5.6.2.
@@ -19,20 +18,11 @@ pub fn run() {
     methods();
     refused_methods();
     status_range();
-    status_phrases();
-    status_constants();
+    known_statuses();
     requests();
     responses();
     errors();
     lawful_traits();
-}
-
-fn headers_of(fields: &[(&str, &str)]) -> Headers {
-    let mut headers = Headers::new();
-    for (name, value) in fields {
-        headers.append(name, value).unwrap();
-    }
-    headers
 }
 
 fn listed(headers: &Headers) -> Vec<(String, Vec<u8>)> {
@@ -256,111 +246,76 @@ fn status_range() {
     }
 }
 
-fn status_phrases() {
+fn known_statuses() {
     // Every status of RFC 9110, section 15, and of RFC 6585 that has a phrase. 306 and 418 are "(Unused)".
-    let phrases = [
-        (100, "Continue"),
-        (101, "Switching Protocols"),
-        (200, "OK"),
-        (201, "Created"),
-        (202, "Accepted"),
-        (203, "Non-Authoritative Information"),
-        (204, "No Content"),
-        (205, "Reset Content"),
-        (206, "Partial Content"),
-        (300, "Multiple Choices"),
-        (301, "Moved Permanently"),
-        (302, "Found"),
-        (303, "See Other"),
-        (304, "Not Modified"),
-        (305, "Use Proxy"),
-        (307, "Temporary Redirect"),
-        (308, "Permanent Redirect"),
-        (400, "Bad Request"),
-        (401, "Unauthorized"),
-        (402, "Payment Required"),
-        (403, "Forbidden"),
-        (404, "Not Found"),
-        (405, "Method Not Allowed"),
-        (406, "Not Acceptable"),
-        (407, "Proxy Authentication Required"),
-        (408, "Request Timeout"),
-        (409, "Conflict"),
-        (410, "Gone"),
-        (411, "Length Required"),
-        (412, "Precondition Failed"),
-        (413, "Content Too Large"),
-        (414, "URI Too Long"),
-        (415, "Unsupported Media Type"),
-        (416, "Range Not Satisfiable"),
-        (417, "Expectation Failed"),
-        (421, "Misdirected Request"),
-        (422, "Unprocessable Content"),
-        (426, "Upgrade Required"),
-        (428, "Precondition Required"),
-        (429, "Too Many Requests"),
-        (431, "Request Header Fields Too Large"),
-        (500, "Internal Server Error"),
-        (501, "Not Implemented"),
-        (502, "Bad Gateway"),
-        (503, "Service Unavailable"),
-        (504, "Gateway Timeout"),
-        (505, "HTTP Version Not Supported"),
-        (511, "Network Authentication Required"),
+    let known = [
+        (100, "Continue", None),
+        (101, "Switching Protocols", Some(Status::SWITCHING_PROTOCOLS)),
+        (200, "OK", Some(Status::OK)),
+        (201, "Created", Some(Status::CREATED)),
+        (202, "Accepted", Some(Status::ACCEPTED)),
+        (203, "Non-Authoritative Information", None),
+        (204, "No Content", Some(Status::NO_CONTENT)),
+        (205, "Reset Content", Some(Status::RESET_CONTENT)),
+        (206, "Partial Content", Some(Status::PARTIAL_CONTENT)),
+        (300, "Multiple Choices", None),
+        (301, "Moved Permanently", Some(Status::MOVED_PERMANENTLY)),
+        (302, "Found", Some(Status::FOUND)),
+        (303, "See Other", Some(Status::SEE_OTHER)),
+        (304, "Not Modified", Some(Status::NOT_MODIFIED)),
+        (305, "Use Proxy", None),
+        (307, "Temporary Redirect", Some(Status::TEMPORARY_REDIRECT)),
+        (308, "Permanent Redirect", Some(Status::PERMANENT_REDIRECT)),
+        (400, "Bad Request", Some(Status::BAD_REQUEST)),
+        (401, "Unauthorized", Some(Status::UNAUTHORIZED)),
+        (402, "Payment Required", None),
+        (403, "Forbidden", Some(Status::FORBIDDEN)),
+        (404, "Not Found", Some(Status::NOT_FOUND)),
+        (405, "Method Not Allowed", Some(Status::METHOD_NOT_ALLOWED)),
+        (406, "Not Acceptable", None),
+        (407, "Proxy Authentication Required", None),
+        (408, "Request Timeout", Some(Status::REQUEST_TIMEOUT)),
+        (409, "Conflict", Some(Status::CONFLICT)),
+        (410, "Gone", None),
+        (411, "Length Required", None),
+        (412, "Precondition Failed", None),
+        (413, "Content Too Large", Some(Status::CONTENT_TOO_LARGE)),
+        (414, "URI Too Long", Some(Status::URI_TOO_LONG)),
+        (415, "Unsupported Media Type", Some(Status::UNSUPPORTED_MEDIA_TYPE)),
+        (416, "Range Not Satisfiable", None),
+        (417, "Expectation Failed", Some(Status::EXPECTATION_FAILED)),
+        (421, "Misdirected Request", None),
+        (422, "Unprocessable Content", Some(Status::UNPROCESSABLE_CONTENT)),
+        (426, "Upgrade Required", None),
+        (428, "Precondition Required", None),
+        (429, "Too Many Requests", Some(Status::TOO_MANY_REQUESTS)),
+        (431, "Request Header Fields Too Large", Some(Status::HEADERS_TOO_LARGE)),
+        (500, "Internal Server Error", Some(Status::INTERNAL_SERVER_ERROR)),
+        (501, "Not Implemented", Some(Status::NOT_IMPLEMENTED)),
+        (502, "Bad Gateway", Some(Status::BAD_GATEWAY)),
+        (503, "Service Unavailable", Some(Status::SERVICE_UNAVAILABLE)),
+        (504, "Gateway Timeout", None),
+        (505, "HTTP Version Not Supported", Some(Status::VERSION_NOT_SUPPORTED)),
+        (511, "Network Authentication Required", None),
     ];
     for code in 100..=599 {
-        let phrase = phrases.iter().find(|(named, _)| *named == code).map(|(_, phrase)| *phrase);
-        let reason = Status::new(code).unwrap().reason();
-        assert!(reason == phrase.unwrap_or(""), "{} has the reason {:?}", code, reason);
+        let status = Status::new(code).unwrap();
+        let (phrase, constant) = known
+            .iter()
+            .find(|(named, _, _)| *named == code)
+            .map_or(("", None), |(_, phrase, constant)| (*phrase, *constant));
+        assert!(status.reason() == phrase, "{} has the reason {:?}", code, status.reason());
+        assert!(constant.is_none_or(|constant| constant == status), "{:?} is not {}", constant, code);
     }
     assert_eq!(Status::NOT_FOUND.to_string(), "404 Not Found");
     assert_eq!(Status::new(299).unwrap().to_string(), "299");
 }
 
-fn status_constants() {
-    for (status, code) in [
-        (Status::SWITCHING_PROTOCOLS, 101),
-        (Status::OK, 200),
-        (Status::CREATED, 201),
-        (Status::ACCEPTED, 202),
-        (Status::NO_CONTENT, 204),
-        (Status::RESET_CONTENT, 205),
-        (Status::PARTIAL_CONTENT, 206),
-        (Status::MOVED_PERMANENTLY, 301),
-        (Status::FOUND, 302),
-        (Status::SEE_OTHER, 303),
-        (Status::NOT_MODIFIED, 304),
-        (Status::TEMPORARY_REDIRECT, 307),
-        (Status::PERMANENT_REDIRECT, 308),
-        (Status::BAD_REQUEST, 400),
-        (Status::UNAUTHORIZED, 401),
-        (Status::FORBIDDEN, 403),
-        (Status::NOT_FOUND, 404),
-        (Status::METHOD_NOT_ALLOWED, 405),
-        (Status::REQUEST_TIMEOUT, 408),
-        (Status::CONFLICT, 409),
-        (Status::CONTENT_TOO_LARGE, 413),
-        (Status::URI_TOO_LONG, 414),
-        (Status::UNSUPPORTED_MEDIA_TYPE, 415),
-        (Status::EXPECTATION_FAILED, 417),
-        (Status::UNPROCESSABLE_CONTENT, 422),
-        (Status::TOO_MANY_REQUESTS, 429),
-        (Status::HEADERS_TOO_LARGE, 431),
-        (Status::INTERNAL_SERVER_ERROR, 500),
-        (Status::NOT_IMPLEMENTED, 501),
-        (Status::BAD_GATEWAY, 502),
-        (Status::SERVICE_UNAVAILABLE, 503),
-        (Status::VERSION_NOT_SUPPORTED, 505),
-    ] {
-        assert_eq!(Status::new(code), Ok(status));
-    }
-}
-
 fn request_with<B>(body: B) -> Request<B> {
     Request {
         method: Method::Put,
-        target: Target::Path { path: "/a%20b/../c".to_string(), query: Some("d=e?f".to_string()) },
-        authority: Some(Authority { host: "example.com".to_string(), port: Some(8080) }),
+        target: path_target("/a%20b/../c", Some("d=e?f")),
+        authority: authority("example.com", Some(8080)),
         version: Version::Http10,
         headers: headers_of(&[("b", "1"), ("a", "2")]),
         body,
@@ -406,11 +361,11 @@ fn lawful_traits() {
     assert!(lawful::holds_laws(&Method::Get, &Method::Get, &Method::Head));
     assert!(lawful::holds_laws(&other_method("LINK"), &other_method("LINK"), &other_method("LOCK")));
     assert!(lawful::holds_laws(&Status::OK, &Status::OK, &Status::CREATED));
-    let path = |path: &str| Target::Path { path: path.to_string(), query: None };
-    assert!(lawful::holds_laws(&path("/a"), &path("/a"), &path("/b")));
+    let target = |path: &str| path_target(path, None);
+    assert!(lawful::holds_laws(&target("/a"), &target("/a"), &target("/b")));
     assert!(lawful::holds_laws(&Version::Http10, &Version::Http10, &Version::Http11));
-    let authority = |port: u16| Authority { host: "a".to_string(), port: Some(port) };
-    assert!(lawful::holds_laws(&authority(1), &authority(1), &authority(2)));
+    let host = |port: u16| authority("a", Some(port)).unwrap();
+    assert!(lawful::holds_laws(&host(1), &host(1), &host(2)));
     assert!(lawful::holds_laws(&request_with(1), &request_with(1), &request_with(2)));
     let response = |body: i32| Response::new(Status::OK, body);
     assert!(lawful::holds_laws(&response(1), &response(1), &response(2)));

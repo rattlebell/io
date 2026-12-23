@@ -11,7 +11,7 @@ use beasync::{race, yield_now, Either, Handle, JoinHandle};
 
 use crate::accepting::{judge_accept_error, Retry};
 use crate::body::Incoming;
-use crate::connection::{run_connection, Answer};
+use crate::connection::{run_connection, Answer, Handler};
 use crate::message::Request;
 use crate::settings::Settings;
 use crate::socket::{Listener, Socket};
@@ -52,8 +52,9 @@ where
         Either::First(_) => Ok(()),
         Either::Second(error) => Err(error),
     };
-    drop(listener);
+    // In this order a client whose connection is refused knows that every later answer says `Connection: close`.
     stopping.close();
+    drop(listener);
     if timeout(handle, settings.deadlines.stop, connections.join()).await.is_err() {
         connections.cancel();
         connections.join().await;
@@ -63,20 +64,14 @@ where
 
 /// Accepts until the listener breaks, and gives its error.
 #[unconfined]
-async fn accept_all<L, H, F>(
+async fn accept_all<L: Listener, H: Handler<L::Socket>>(
     handle: &Handle,
     settings: Settings,
     listener: &L,
     handler: Arc<H>,
     stopping: &Arc<Semaphore>,
     connections: &mut Connections,
-) -> io::Error
-where
-    L: Listener,
-    H: Fn(Request<Incoming>) -> F + Send + Sync + 'static,
-    F: Future + Send + 'static,
-    F::Output: Into<Answer<L::Socket>>,
-{
+) -> io::Error {
     let seats = Arc::new(Semaphore::new(settings.connections));
     loop {
         let seat = Seat::take(&seats).await;
@@ -98,19 +93,14 @@ where
 
 /// The seat comes first, so it is free only once the socket is closed.
 #[unconfined]
-async fn run_seated<S, H, F>(
+async fn run_seated<S: Socket, H: Handler<S>>(
     _seat: Seat,
     handle: Handle,
     settings: Settings,
     stopping: Arc<Semaphore>,
     socket: S,
     handler: Arc<H>,
-) where
-    S: Socket,
-    H: Fn(Request<Incoming>) -> F + Send + Sync + 'static,
-    F: Future + Send + 'static,
-    F::Output: Into<Answer<S>>,
-{
+) {
     run_connection(&handle, settings, &stopping, socket, &*handler).await
 }
 

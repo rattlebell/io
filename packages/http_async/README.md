@@ -82,14 +82,14 @@ upgrade. The calls of one connection come one after another, those of several at
 | `header_count` | 100     | 431, for the headers, and for trailers                          |
 | `body`         | 16 MiB  | 413, at the head where that tells the length                    |
 
-| `Deadlines` | Default | What it holds                                                                                  |
-| ----------- | ------- | ---------------------------------------------------------------------------------------------- |
-| `head`      | 10 s    | from the first byte of a head to its last; for the first head from the start of the connection |
-| `idle`      | 60 s    | between two requests, until the first byte of the next                                         |
-| `body`      | 30 s    | how far a client may fall behind `slowest` in sending a body                                   |
-| `write`     | 30 s    | how far a client may fall behind `slowest` in taking a response                                |
-| `slowest`   | 1024    | the slowest rate of a body and a response in bytes per second; with 0, a byte starts it anew   |
-| `stop`      | 30 s    | from the stop until the handlers that still run are cancelled                                  |
+| `Deadlines` | Default | What it holds                                                                                |
+| ----------- | ------- | -------------------------------------------------------------------------------------------- |
+| `head`      | 10 s    | from the first byte of a head to its last; for the first from the start of the connection    |
+| `idle`      | 60 s    | between two requests; in a streamed body, while a client that ended its side takes no byte   |
+| `body`      | 30 s    | how far a client may fall behind `slowest` in sending a body                                 |
+| `write`     | 30 s    | how far a client may fall behind `slowest` in taking a response                              |
+| `slowest`   | 1024    | the slowest rate of a body and a response in bytes per second; with 0, a byte starts it anew |
+| `stop`      | 30 s    | from the stop until the handlers that still run are cancelled                                |
 
 ### The message
 
@@ -115,9 +115,10 @@ upgrade. The calls of one connection come one after another, those of several at
 
 - `Incoming`, the body of a request: `chunk() -> Result<Option<Vec<u8>>, BodyFault>`, the next bytes or `None` at the
   end; `bytes(limit) -> Result<Vec<u8>, BodyFault>`, the rest in one; `trailers() -> Option<&Headers>`, once it ended.
+  After an `Err`, such as that of a body over `limit`, `chunk` and `bytes` give the same one for good.
 - `Body`, the body of a response: `Body::empty()`; `Body::from` a `Vec<u8>`, `String`, or `&str`; `Body::stream(write)`
-  of a length nobody knows; `Body::sized(length, write)`. Here `write` is a function from a `BodyWriter` to a future of
-  `Result<Headers, Aborted>`, the trailers.
+  of a length nobody knows; `Body::sized(length, write)`. Here `write` is a function from a `BodyWriter` to a future: of
+  `Result<Headers, Aborted>`, the trailers, for `stream`, and of `Result<(), Aborted>` for `sized`, which has none.
 - `BodyWriter::write(bytes: Vec<u8>) -> Result<(), Aborted>`: waits while the client has not taken what came before.
 - `Aborted`: the body broke off. A `write` that gives it cuts the connection, so the body does not look whole.
 - `BodyFault`: `Refused(Fault)`, `TooSlow`, and `Gone`; `status()` is that of a response for it.
@@ -136,7 +137,8 @@ Body::stream(|mut writer| async move {
 - `Answer::upgrade(protocol: &str, headers: Headers, take) -> Result<Answer<S>, MessageError>`: answers with a 101 and
   calls `take(upgraded)`. The client gets a 500 where it did not offer the protocol.
 - `Upgraded<S>`: `socket: S`, and `unread: Vec<u8>`, the bytes the client sent behind its request, which come first.
-- `Answer<S>`: `Reply(Response<Body>)`, into which a `Response<Body>` turns by `into`, or `Upgrade`.
+- `Answer<S>`: `Reply(Response<Body>)`, into which a `Response<Body>` turns by `into`, or `Upgrade(Upgrade<S>)`.
+- `Upgrade<S>`: the switch and its `take`, which only `Answer::upgrade` makes.
 
 The connection keeps its place under `Settings::connections` until `take` ends. No deadline of the server holds it but
 `Deadlines::stop`.
@@ -145,24 +147,28 @@ The connection keeps its place under `Settings::connections` until `take` ends. 
 
 The module `protocol` is the server side of HTTP/1.1 as values, for another runtime or for a test:
 
-- `Decoder`: `new(limits)`, `feed(&[u8])`, `next() -> Result<Event, Fault>`, `is_untouched`, and `into_unread`.
+- `Decoder`: `new(limits)`, `feed(&[u8])`, `next() -> Result<Event, Fault>`, `is_untouched`, `has_unread`, and
+  `into_unread`.
 - `Event`: `NeedMore`, `Head(Head)`, `Data(Vec<u8>)`, and `End(Headers)`. Each request gives a head, its data, an end.
 - `Head`: `request: Request<()>`, `body: BodyLength`, `keeps_alive`, `expects_continue`, and `upgrades`, the protocols
-  the client offers. `BodyLength`: `None`, `Sized(u64)`, `Chunked`.
+  the client offers. `BodyLength`: `Sized(u64)`, which is `Sized(0)` for a request without a body, and `Chunked`.
 - `Fault`: why a request is refused, with `status()`.
 - `Encoder`: `Encoder::begin(&Opening) -> (Encoder, Vec<u8>)`, `has_body`, `stays`, `data`, and `end`. `Opening` holds
   what the head follows from. `LengthError`: `TooLong` and `TooShort { missing }`.
-- `encode_switch(headers, now)`, the head of a 101, and `CONTINUE`, the bytes of a 100.
-- `next`, `admit`, and `find_slow_head_fault`: what follows an exchange, whether an answer may go out, and what a head
-  that came too slowly gets, with their types `Next`, `RequestBody`, and `Proposal`.
+- `Switch::new(protocol, headers) -> Result<Switch, MessageError>`, with `protocol()`; `encode_switch(&switch, now)`,
+  the head of its 101; and `CONTINUE`, the bytes of a 100.
+- `decide_next(keeps_alive, body, is_stopping) -> Next`: what follows an exchange, by what became of the `RequestBody`.
+- `is_offered(protocol, upgrades) -> bool`: whether the client offers the protocol.
 - `format_http_date(time) -> Option<String>`: the form of `Date` and `Last-Modified`.
 - `Limits`, as above.
 
-Beside it stand `pace::Pace`, the count behind `body`, `write`, and `slowest`, and `accepting::judge_accept_error`,
-which says by a `Retry` whether the server goes on after a failed accept.
+Beside it stand `pace::Pace`, the count behind `body`, `write`, and `slowest`; `pace::HeadWait`, the one behind `head`
+and `idle`; and `accepting::judge_accept_error`, which says by a `Retry` whether the server goes on after a failed
+accept.
 
-Every type of the message, of `protocol`, and of the settings, and every error has the lawful `Eq`, `Ord`, and `Hash`.
-`Body`, `BodyWriter`, `Incoming`, `Answer`, and `Upgraded` hold a task, a closure, or a socket, so they have none.
+Every type of the message, of `protocol`, of `pace`, and of the settings, and every error has the lawful `Eq`, `Ord`,
+and `Hash`. `Body`, `BodyWriter`, `Incoming`, `Answer`, `Upgrade`, and `Upgraded` hold a task, a closure, or a socket,
+so they have none.
 
 ## What the server does on its own
 
@@ -170,18 +176,26 @@ Every type of the message, of `protocol`, and of the settings, and every error h
   handler sets of these last three is dropped.
 - An answer to `HEAD`, a 204, a 205, and a 304 go out without their body, and the function of a streamed one is not
   called. A body of unknown length is chunked, or for HTTP/1.0 ends with the connection.
-- `100 Continue` goes out when the handler first asks for the body. A handler that answers without it closes the
-  connection.
+- `100 Continue` goes out when the handler first asks for the body, or before the head of the answer where something
+  still holds the `Incoming`, such as the function of a streamed body. A handler that drops it unread and answers gets
+  no 100 sent, and the connection closes.
 - A body that a handler leaves unread is read and dropped after the answer, up to 256 KiB. With more, the connection
-  closes.
-- Before it closes a connection that got an answer, the server ends its side and reads for up to 2 seconds, so that the
-  client still gets that answer.
-- A client that takes a response too slowly, or leaves in the middle of it, has the function that writes the body
-  dropped at its next `await`. The connection then closes without a word, as do one that is idle for too long and one
-  whose client never sent a byte.
+  closes. The answer says so with `Connection: close` where the request tells the length and nothing holds the
+  `Incoming` any more.
+- Before it closes a connection that got an answer, the server ends its side and reads for at most 2 seconds, so that
+  the client still gets that answer.
+- A client that takes a response too slowly has the function that writes the body dropped, also while that function
+  waits for something else. The connection then closes without a word, as do one that is idle for too long and one whose
+  client never sent a byte.
+- So it is with a client that leaves in the middle of a streamed body. A connection that breaks drops the function at
+  once. A client that only ends its own side may still read, so the function goes on, and is dropped once the client has
+  taken no byte for `Deadlines::idle`. The server sees neither while bytes the client sent lie unread, such as a next
+  request; the next write that fails then ends the function. A handler that has not answered yet is never cancelled by
+  its client.
 - A handler that gives a 1xx has a 500 sent in its place.
-- At the stop, a connection finishes the request that runs or of which a part has come, says `Connection: close`, and
-  answers none behind it. One that waits for a request closes at once.
+- At the stop, a connection finishes the request that runs or of which a part has reached the server, says
+  `Connection: close`, and answers none behind it. One that waits for a request closes at once. Once a client sees a
+  connection refused, every later answer says `Connection: close`.
 
 ## What it refuses
 

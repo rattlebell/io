@@ -5,10 +5,10 @@
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use super::buffer::Buffer;
-use super::decoder::Event;
 use super::fault::Fault;
 use super::limits::Limits;
 use super::section::Section;
+use crate::message::Headers;
 
 /// The digits of the largest size a `u64` holds.
 const SIZE_DIGITS_MAX: usize = 16;
@@ -35,19 +35,28 @@ enum Phase {
     Trailers(Section),
 }
 
+/// What a chunked body brings next.
+pub(super) enum ChunkedPart {
+    /// The bytes so far end in the middle.
+    NeedMore,
+    /// The next bytes, at least one.
+    Data(Vec<u8>),
+    /// The end, with the trailers.
+    End(Headers),
+}
+
 impl ChunkedBody {
     pub(super) fn new() -> ChunkedBody {
         ChunkedBody { phase: Phase::SizeLine, length: 0, extensions: 0 }
     }
 
-    /// `Event::Data`, `Event::End` with the trailers, or `Event::NeedMore`.
-    pub(super) fn read(&mut self, buffer: &mut Buffer, limits: &Limits) -> Result<Event, Fault> {
+    pub(super) fn read(&mut self, buffer: &mut Buffer, limits: &Limits) -> Result<ChunkedPart, Fault> {
         loop {
             match &mut self.phase {
                 Phase::SizeLine => {
                     let most = SIZE_DIGITS_MAX + EXTENSIONS_MAX - self.extensions;
                     let Some(line) = buffer.take_line(most, Fault::Chunk)? else {
-                        return Ok(Event::NeedMore);
+                        return Ok(ChunkedPart::NeedMore);
                     };
                     let (size, extension) = parse_size_line(line)?;
                     self.extensions += extension;
@@ -60,23 +69,15 @@ impl ChunkedBody {
                 }
                 Phase::Data(0) => {
                     if buffer.take_line(0, Fault::Chunk)?.is_none() {
-                        return Ok(Event::NeedMore);
+                        return Ok(ChunkedPart::NeedMore);
                     }
                     self.phase = Phase::SizeLine;
                 }
                 Phase::Data(left) => {
-                    let data = buffer.take(*left);
-                    if data.is_empty() {
-                        return Ok(Event::NeedMore);
-                    }
-                    *left -= data.len() as u64;
-                    return Ok(Event::Data(data));
+                    return Ok(buffer.take_data(left).map_or(ChunkedPart::NeedMore, ChunkedPart::Data));
                 }
                 Phase::Trailers(section) => {
-                    return match section.read(buffer, limits)? {
-                        Some(trailers) => Ok(Event::End(trailers)),
-                        None => Ok(Event::NeedMore),
-                    };
+                    return Ok(section.read(buffer, limits)?.map_or(ChunkedPart::NeedMore, ChunkedPart::End));
                 }
             }
         }

@@ -26,7 +26,8 @@ pub trait Socket: Send + Sync + 'static {
     #[unconfined]
     fn read(&self, buffer: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
 
-    /// Writes some of `bytes`, at least one, and gives the count.
+    /// Writes some of `bytes`, at least one, and gives the count. A call that is dropped before it is ready has written
+    /// nothing.
     #[unconfined]
     fn write(&self, bytes: &[u8]) -> impl Future<Output = io::Result<usize>> + Send;
 
@@ -46,9 +47,17 @@ pub trait Socket: Send + Sync + 'static {
 #[macro_export]
 macro_rules! beasync_sockets {
     ($listener:ident, $stream:ident) => {
-        pub struct $listener(pub ::beasync::net::TcpListener);
+        /// The TCP listener that the HTTP server accepts its connections from.
+        pub struct $listener(
+            /// The listener of `beasync`.
+            pub ::beasync::net::TcpListener,
+        );
 
-        pub struct $stream(pub ::beasync::net::TcpStream);
+        /// A TCP connection of the HTTP server.
+        pub struct $stream(
+            /// The stream of `beasync`.
+            pub ::beasync::net::TcpStream,
+        );
 
         impl $crate::Listener for $listener {
             type Socket = $stream;

@@ -3,7 +3,7 @@
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use super::buffer::Buffer;
-use super::chunked::ChunkedBody;
+use super::chunked::{ChunkedBody, ChunkedPart};
 use super::fault::Fault;
 use super::framing::{BodyLength, Head};
 use super::head::PartialHead;
@@ -72,7 +72,6 @@ impl Decoder {
                     return Ok(Event::NeedMore);
                 };
                 self.state = match head.body {
-                    BodyLength::None => State::Sized(0),
                     BodyLength::Sized(length) => State::Sized(length),
                     BodyLength::Chunked => State::Chunked(ChunkedBody::new()),
                 };
@@ -82,21 +81,15 @@ impl Decoder {
                 self.state = State::Head(PartialHead::new());
                 Ok(Event::End(Headers::new()))
             }
-            State::Sized(left) => {
-                let data = self.buffer.take(*left);
-                if data.is_empty() {
-                    return Ok(Event::NeedMore);
-                }
-                *left -= data.len() as u64;
-                Ok(Event::Data(data))
-            }
-            State::Chunked(body) => {
-                let event = body.read(&mut self.buffer, &self.limits)?;
-                if matches!(event, Event::End(_)) {
+            State::Sized(left) => Ok(self.buffer.take_data(left).map_or(Event::NeedMore, Event::Data)),
+            State::Chunked(body) => match body.read(&mut self.buffer, &self.limits)? {
+                ChunkedPart::NeedMore => Ok(Event::NeedMore),
+                ChunkedPart::Data(data) => Ok(Event::Data(data)),
+                ChunkedPart::End(trailers) => {
                     self.state = State::Head(PartialHead::new());
+                    Ok(Event::End(trailers))
                 }
-                Ok(event)
-            }
+            },
             State::Broken(fault) => Err(*fault),
         }
     }
@@ -104,6 +97,11 @@ impl Decoder {
     /// Whether the decoder stands between two requests with no byte of the next one.
     pub fn is_untouched(&self) -> bool {
         self.buffer.is_empty() && matches!(&self.state, State::Head(partial) if partial.is_untouched())
+    }
+
+    /// Whether the decoder holds bytes that no event has given yet.
+    pub fn has_unread(&self) -> bool {
+        !self.buffer.is_empty()
     }
 
     /// The bytes that no request has taken, which belong to the next protocol after an upgrade.

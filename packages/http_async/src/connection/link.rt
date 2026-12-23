@@ -1,9 +1,10 @@
 #![dialect(Rust)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use beasync::time::timeout;
+use beasync::time::{sleep, timeout};
 use beasync::{yield_now, Handle};
 
 use crate::pace::Pace;
@@ -20,12 +21,21 @@ pub(super) struct Link<S> {
     pub(super) deadlines: Deadlines,
     socket: S,
     calls: AtomicUsize,
+    /// When the peer last took a byte, or the start of the connection.
+    taken_at: Mutex<Instant>,
 }
+
+/// The longest wait for room to write. Linux tells of room only once a third of its buffer is free, which a slow but
+/// honest peer may put off beyond the deadline where the buffer is large. A new call takes the room there is.
+const WRITE_SLICE_MILLIS: u64 = 500;
 
 /// Why a read gave no byte.
 pub(super) enum Silence {
     TooSlow,
-    Gone,
+    /// The peer has ended its side, and may still read.
+    Ended,
+    /// The connection is broken, such as by a reset.
+    Broken,
 }
 
 /// The connection can not go on, nor end in an orderly way: the peer is gone or takes no bytes, or the body of a
@@ -35,7 +45,8 @@ pub(super) struct Cut;
 impl<S: Socket> Link<S> {
     #[unconfined]
     pub(super) fn new(handle: &Handle, deadlines: Deadlines, socket: S) -> Link<S> {
-        Link { handle: handle.clone(), deadlines, socket, calls: AtomicUsize::new(0) }
+        let taken_at = Mutex::new(Instant::now());
+        Link { handle: handle.clone(), deadlines, socket, calls: AtomicUsize::new(0), taken_at }
     }
 
     /// Reads at least one byte within `most`. A call that is dropped before it is ready loses none.
@@ -43,9 +54,16 @@ impl<S: Socket> Link<S> {
     pub(super) async fn read(&self, buffer: &mut [u8], most: Duration) -> Result<usize, Silence> {
         // The turn comes before the read, since a call dropped after it would lose the bytes.
         self.take_turn().await;
+        self.read_at_once(buffer, most).await
+    }
+
+    /// The same without a turn for the others, for a caller that has to see at the first poll whether bytes are there.
+    #[unconfined]
+    pub(super) async fn read_at_once(&self, buffer: &mut [u8], most: Duration) -> Result<usize, Silence> {
         match timeout(&self.handle, most, self.socket.read(buffer)).await {
-            Ok(Ok(0) | Err(_)) => Err(Silence::Gone),
+            Ok(Ok(0)) => Err(Silence::Ended),
             Ok(Ok(count)) => Ok(count),
+            Ok(Err(_)) => Err(Silence::Broken),
             Err(_) => Err(Silence::TooSlow),
         }
     }
@@ -55,15 +73,35 @@ impl<S: Socket> Link<S> {
         let mut written = 0;
         while written < bytes.len() {
             self.take_turn().await;
+            let most = pace.left().min(Duration::from_millis(WRITE_SLICE_MILLIS));
             let begun = Instant::now();
-            let count = match timeout(&self.handle, pace.left(), self.socket.write(&bytes[written..])).await {
-                Ok(Ok(count)) if count > 0 => count,
-                _ => return Err(Cut),
+            let count = match timeout(&self.handle, most, self.socket.write(&bytes[written..])).await {
+                Ok(Ok(count)) if count > 0 => {
+                    *self.taken_at.lock().unwrap() = Instant::now();
+                    count
+                }
+                Ok(_) => return Err(Cut),
+                Err(_) => 0,
             };
+            // The last call comes with no time left, so it still takes the room that came during the wait before it.
+            if count == 0 && most.is_zero() {
+                return Err(Cut);
+            }
             pace.count(begun.elapsed(), count);
             written += count;
         }
         Ok(())
+    }
+
+    /// When the peer last took a byte, or the start of the connection.
+    #[unconfined]
+    pub(super) fn taken_at(&self) -> Instant {
+        *self.taken_at.lock().unwrap()
+    }
+
+    #[unconfined]
+    pub(super) async fn sleep(&self, duration: Duration) {
+        sleep(&self.handle, duration).await
     }
 
     #[unconfined]
@@ -74,8 +112,9 @@ impl<S: Socket> Link<S> {
         }
     }
 
+    /// Lets the other tasks have a turn now and then. A caller of `read_at_once` awaits it before.
     #[unconfined]
-    async fn take_turn(&self) {
+    pub(super) async fn take_turn(&self) {
         if self.calls.fetch_add(1, Ordering::Relaxed) % CALLS_PER_TURN == CALLS_PER_TURN - 1 {
             yield_now().await;
         }

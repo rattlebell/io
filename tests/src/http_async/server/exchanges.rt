@@ -2,18 +2,21 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
-use beasync::sync::{channel, oneshot, Semaphore};
+use beasync::sync::channel;
 use beasync::time::{sleep, timeout};
 use beasync::{race, yield_now, Either, Handle};
 use rattlebell__http_async::protocol::{Fault, Limits};
 use rattlebell__http_async::{
-    Aborted, Answer, Authority, Body, BodyFault, BodyWriter, Headers, Incoming, Method, Request, Response, Settings,
-    Status, Target, Version,
+    Aborted, Answer, Body, BodyFault, BodyWriter, Headers, Incoming, Method, Request, Response, Settings, Status,
+    Target, Version,
 };
 
-use super::harness::{path_of, run_on_runtime, within_patience, Client, Running, Stream};
+use super::harness::{
+    a_while, get, path_of, post, post_chunked, run_on_runtime, with_state, within_patience, Client, Running, Stream,
+    Work,
+};
+use crate::http_async::values::{authority, path_target};
 
 /// More than the buffers of the kernel hold for one connection, and far less than what a test offers.
 const MOST_HELD: usize = 64 << 20;
@@ -35,6 +38,7 @@ pub fn run() {
     run_on_runtime(http_1_0);
     run_on_runtime(connection_close);
     run_on_runtime(expected_continue);
+    run_on_runtime(continue_before_a_streamed_answer);
     run_on_runtime(continue_nobody_asks_for);
     run_on_runtime(unread_bodies);
     run_on_runtime(body_dropped_in_the_middle);
@@ -46,20 +50,6 @@ pub fn run() {
     run_on_runtime(upgrades);
     run_on_runtime(upgrades_not_offered);
     run_on_runtime(many_connections);
-}
-
-/// How long nothing has to happen before it counts as held back.
-fn a_while() -> Duration {
-    Duration::from_millis(100)
-}
-
-fn get(path: &str) -> Vec<u8> {
-    format!("GET {} HTTP/1.1\r\nHost: a\r\n\r\n", path).into_bytes()
-}
-
-fn post(path: &str, body: &[u8]) -> Vec<u8> {
-    let head = format!("POST {} HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n", path, body.len());
-    [head.as_bytes(), body].concat()
 }
 
 fn ok(body: impl Into<Body>) -> Response<Body> {
@@ -78,11 +68,15 @@ async fn name_path(request: Request<Incoming>) -> Response<Body> {
     ok(path_of(&request))
 }
 
-/// Asks for `path` and expects `body`, so the connection goes on and stands at the start of a request.
-async fn expect_answer(client: &mut Client, path: &str, body: &str) {
-    client.send(&get(path)).await;
-    let reply = client.read_reply(false).await;
-    assert_eq!((reply.code, reply.body), (200, body.as_bytes().to_vec()));
+/// Answers with the body and its trailers, each piece as it comes.
+async fn echo_stream(request: Request<Incoming>) -> Response<Body> {
+    let mut incoming = request.body;
+    ok(Body::stream(move |mut writer| async move {
+        while let Some(chunk) = incoming.chunk().await.map_err(|_| Aborted)? {
+            writer.write(chunk).await?;
+        }
+        Ok(incoming.trailers().unwrap().clone())
+    }))
 }
 
 async fn expect_end(client: &mut Client) {
@@ -102,27 +96,23 @@ async fn keep_alive(handle: Handle) {
 }
 
 async fn pipelined_requests(handle: Handle) {
-    let (started, starts) = channel::channel(1);
-    let (release, released) = channel::channel::<()>(1);
-    let running = Running::start(&handle, Settings::default(), move |request: Request<Incoming>| {
-        let (started, released) = (started.clone(), released.clone());
-        async move {
-            if path_of(&request) == "/first" {
-                started.send(()).await.unwrap();
-                released.recv().await.unwrap();
-            }
-            echo(request).await
+    let work = Work::new();
+    let running = Running::start(&handle, Settings::default(), with_state(work.clone(), |work, request| async move {
+        if path_of(&request) == "/first" {
+            work.reach_gate().await;
         }
-    });
+        echo(request).await
+    }));
     let mut client = running.connect().await;
-    let mut requests = post("/first", b"GET /inner HTTP/1.1\r\n\r\n");
-    requests.extend_from_slice(&get("/second"));
-    requests.extend_from_slice(b"POST /third HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n");
-    requests.extend_from_slice(b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n");
-    requests.extend_from_slice(&post("/fourth", b"four"));
-    client.send(&requests).await;
-    starts.recv().await.unwrap();
-    release.send(()).await.unwrap();
+    let requests = [
+        post("/first", b"GET /inner HTTP/1.1\r\n\r\n"),
+        get("/second"),
+        post_chunked("/third", "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"),
+        post("/fourth", b"four"),
+    ];
+    client.send(&requests.concat()).await;
+    work.wait_for_arrival(&handle).await;
+    work.gate.add_permits(1);
     for body in ["/first GET /inner HTTP/1.1\r\n\r\n", "/second ", "/third abcde", "/fourth four"] {
         assert_eq!(client.read_reply(false).await.body, body.as_bytes());
     }
@@ -132,10 +122,8 @@ async fn byte_by_byte(handle: Handle) {
     let running = Running::start(&handle, Settings::default(), echo);
     let mut client = running.connect().await;
     client.stream.set_nodelay(true).unwrap();
-    let mut requests = post("/sized", b"abc");
-    requests.extend_from_slice(b"POST /chunked HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n");
-    requests.extend_from_slice(b"a\r\n0123456789\r\n1;name=value\r\nX\r\n0\r\nSum: 1\r\n\r\n");
-    for byte in requests {
+    let coded = "a\r\n0123456789\r\n1;name=value\r\nX\r\n0\r\nSum: 1\r\n\r\n";
+    for byte in [post("/sized", b"abc"), post_chunked("/chunked", coded)].concat() {
         client.send(&[byte]).await;
         yield_now().await;
     }
@@ -145,25 +133,18 @@ async fn byte_by_byte(handle: Handle) {
 
 async fn what_the_handler_sees(handle: Handle) {
     let (seen, requests) = channel::channel(1);
-    let running = Running::start(&handle, Settings::default(), move |request: Request<Incoming>| {
-        let seen = seen.clone();
-        async move {
-            assert!(seen.send(request.with_body(())).await.is_ok());
-            ok("")
-        }
-    });
+    let running = Running::start(&handle, Settings::default(), with_state(seen, |seen, request| async move {
+        assert!(seen.send(request.with_body(())).await.is_ok());
+        ok("")
+    }));
+    let next_request = || async { within_patience(&handle, "a request", requests.recv()).await.unwrap() };
     let mut client = running.connect().await;
-    let path = |path: &str, query: Option<&str>| Target::Path {
-        path: path.to_string(),
-        query: query.map(|query| query.to_string()),
-    };
-    let authority = |host: &str, port: Option<u16>| Some(Authority { host: host.to_string(), port });
 
     client.send(b"GET /a%20b/../c?x=1&y=?2 HTTP/1.1\r\nHost: Example.COM:8080\r\nX-One: 1\r\n").await;
     client.send(b"x-two:\t two words \r\nX-ONE: again\r\nEmpty:\r\n\r\n").await;
-    let request = requests.recv().await.unwrap();
+    let request = next_request().await;
     assert_eq!(request.method, Method::Get);
-    assert_eq!(request.target, path("/a%20b/../c", Some("x=1&y=?2")));
+    assert_eq!(request.target, path_target("/a%20b/../c", Some("x=1&y=?2")));
     assert_eq!(request.authority, authority("example.com", Some(8080)));
     assert_eq!(request.version, Version::Http11);
     assert_eq!(request.headers.len(), 5);
@@ -177,20 +158,20 @@ async fn what_the_handler_sees(handle: Handle) {
     // over `Host` (RFC 9112, section 3.2.2).
     let other = Method::parse("BREW").unwrap();
     for (method, target, host, seen_target, seen_authority) in [
-        (Method::Put, "/?", "[::1]:80", path("/", Some("")), authority("[::1]", Some(80))),
+        (Method::Put, "/?", "[::1]:80", path_target("/", Some("")), authority("[::1]", Some(80))),
         (Method::Options, "*", "a", Target::Server, authority("a", None)),
-        (Method::Delete, "http://B:81/c?d", "a", path("/c", Some("d")), authority("b", Some(81))),
-        (other, "/pot", "", path("/pot", None), None),
+        (Method::Delete, "http://B:81/c?d", "a", path_target("/c", Some("d")), authority("b", Some(81))),
+        (other, "/pot", "", path_target("/pot", None), None),
     ] {
         client.send(format!("{} {} HTTP/1.1\r\nHost: {}\r\n\r\n", method.as_str(), target, host).as_bytes()).await;
-        let request = requests.recv().await.unwrap();
+        let request = next_request().await;
         assert_eq!((request.method, request.target), (method, seen_target));
         assert_eq!(request.authority, seen_authority);
         assert_eq!(client.read_reply(false).await.code, 200);
     }
 
     client.send(b"GET / HTTP/1.0\r\n\r\n").await;
-    let request = requests.recv().await.unwrap();
+    let request = next_request().await;
     assert_eq!((request.version, request.authority), (Version::Http10, None));
 }
 
@@ -247,6 +228,10 @@ async fn limit_of_bytes(handle: Handle) {
             Ok(body) => ok(body),
             Err(fault) => {
                 assert_eq!(fault, BodyFault::Refused(Fault::BodyTooLarge));
+                // The bytes before it are lost, so what is left must not look like a whole body.
+                assert_eq!(request.body.chunk().await, Err(fault));
+                assert_eq!(request.body.bytes(100).await, Err(fault));
+                assert!(request.body.trailers().is_none());
                 Response::new(fault.status(), Body::empty())
             }
         }
@@ -256,25 +241,20 @@ async fn limit_of_bytes(handle: Handle) {
         client.send(&post("/", body.as_bytes())).await;
         assert_eq!(client.read_reply(false).await.code, code);
         let mut client = running.connect().await;
-        client.send(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n").await;
-        client.send(format!("3\r\n123\r\n{}\r\n{}\r\n0\r\n\r\n", body.len() - 3, &body[3..]).as_bytes()).await;
+        let coded = format!("3\r\n123\r\n{}\r\n{}\r\n0\r\n\r\n", body.len() - 3, &body[3..]);
+        client.send(&post_chunked("/", &coded)).await;
         assert_eq!(client.read_reply(false).await.code, code);
     }
 }
 
 async fn streamed_echo(handle: Handle) {
-    let running = Running::start(&handle, Settings::default(), |request: Request<Incoming>| async move {
-        let mut incoming = request.body;
-        ok(Body::stream(move |mut writer| async move {
-            while let Some(chunk) = incoming.chunk().await.map_err(|_| Aborted)? {
-                writer.write(chunk).await?;
-            }
-            Ok(incoming.trailers().unwrap().clone())
-        }))
-    });
+    let running = Running::start(&handle, Settings::default(), echo_stream);
     let mut client = running.connect().await;
+    // The server drops no more than that of a body, but this one is read to its end, so the connection stays.
+    let large = vec![b'x'; MOST_DROPPED + 1];
+    client.expect_ok(&post("/", &large), &large).await;
     for _ in 0..2 {
-        client.send(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n").await;
+        client.send(&post_chunked("/", "")).await;
         assert!(client.read_until(b"\r\n\r\n").await.starts_with(b"HTTP/1.1 200 "));
         // Each piece comes back before the next one goes out.
         for piece in ["one", "two", "three"] {
@@ -302,8 +282,7 @@ async fn response_bodies(handle: Handle) {
             "/sized" => Body::sized(7, |mut writer| async move {
                 writer.write(b"one ".to_vec()).await?;
                 writer.write(Vec::new()).await?;
-                writer.write(b"two".to_vec()).await?;
-                Ok(Headers::new())
+                writer.write(b"two".to_vec()).await
             }),
             "/nothing" => Body::stream(|_| async move { Ok(Headers::new()) }),
             _ => Body::empty(),
@@ -329,31 +308,33 @@ async fn response_bodies(handle: Handle) {
 
 async fn answers_without_a_body(handle: Handle) {
     let is_called = Arc::new(AtomicBool::new(false));
-    let of_handler = is_called.clone();
-    let running = Running::start(&handle, Settings::default(), move |request: Request<Incoming>| {
-        let is_called = of_handler.clone();
-        async move {
-            let produce = move |_| async move {
-                is_called.store(true, Ordering::SeqCst);
-                Err(Aborted)
-            };
-            match path_of(&request) {
-                "/fixed" => ok("hello"),
-                "/streamed" => ok(Body::stream(produce)),
-                "/sized" => ok(Body::sized(9, produce)),
-                "/204" => Response::new(Status::NO_CONTENT, Body::stream(produce)),
-                "/205" => Response::new(Status::RESET_CONTENT, Body::from("hello")),
-                "/304" => Response::new(Status::NOT_MODIFIED, Body::sized(9, produce)),
-                _ => ok("next"),
-            }
+    let handler = with_state(is_called.clone(), |is_called, request| async move {
+        let of_sized = is_called.clone();
+        let stream = Body::stream(move |_| async move {
+            is_called.store(true, Ordering::SeqCst);
+            Err(Aborted)
+        });
+        let sized = Body::sized(9, move |_| async move {
+            of_sized.store(true, Ordering::SeqCst);
+            Err(Aborted)
+        });
+        match path_of(&request) {
+            "/fixed" => ok("hello"),
+            "/streamed" => ok(stream),
+            "/sized" => ok(sized),
+            "/204" => Response::new(Status::NO_CONTENT, stream),
+            "/205" => Response::new(Status::RESET_CONTENT, Body::from("hello")),
+            "/304" => Response::new(Status::NOT_MODIFIED, sized),
+            _ => ok("next"),
         }
     });
+    let running = Running::start(&handle, Settings::default(), handler);
     let mut client = running.connect().await;
     for (path, length) in [("/fixed", Some("5")), ("/streamed", None), ("/sized", Some("9"))] {
         client.send(format!("HEAD {} HTTP/1.1\r\nHost: a\r\n\r\n", path).as_bytes()).await;
         let reply = client.read_reply(true).await;
         assert_eq!((reply.code, reply.header("content-length")), (200, length));
-        expect_answer(&mut client, "/next", "next").await;
+        client.expect_ok(&get("/next"), b"next").await;
     }
     for (path, code) in [("/204", 204), ("/205", 205), ("/304", 304)] {
         client.send(&get(path)).await;
@@ -363,7 +344,7 @@ async fn answers_without_a_body(handle: Handle) {
             // RFC 9110, section 8.6, and RFC 9112, section 6.1.
             assert_eq!((reply.header("content-length"), reply.header("transfer-encoding")), (None, None));
         }
-        expect_answer(&mut client, "/next", "next").await;
+        client.expect_ok(&get("/next"), b"next").await;
     }
     assert!(!is_called.load(Ordering::SeqCst));
 }
@@ -439,33 +420,35 @@ async fn connection_close(handle: Handle) {
 }
 
 async fn expected_continue(handle: Handle) {
-    let (started, starts) = channel::channel(1);
-    let (release, released) = channel::channel::<()>(1);
-    let running = Running::start(&handle, Settings::default(), move |request: Request<Incoming>| {
-        let (started, released) = (started.clone(), released.clone());
-        async move {
-            started.send(()).await.unwrap();
-            released.recv().await.unwrap();
-            echo(request).await
-        }
-    });
+    let work = Work::new();
+    let running = Running::start(&handle, Settings::default(), with_state(work.clone(), |work, request| async move {
+        work.reach_gate().await;
+        echo(request).await
+    }));
     let mut client = running.connect().await;
     for _ in 0..2 {
         client.send(b"PUT /a HTTP/1.1\r\nHost: a\r\nExpect: 100-Continue\r\nContent-Length: 5\r\n\r\n").await;
-        starts.recv().await.unwrap();
+        work.wait_for_arrival(&handle).await;
         let mut buffer = [0; 1];
         assert!(timeout(&handle, a_while() / 4, client.stream.read(&mut buffer)).await.is_err());
-        release.send(()).await.unwrap();
+        work.gate.add_permits(1);
         assert_eq!(client.read_reply(false).await.code, 100);
-        client.send(b"hello").await;
-        let reply = client.read_reply(false).await;
-        assert_eq!((reply.code, reply.body.as_slice()), (200, b"/a hello".as_slice()));
+        client.expect_ok(b"hello", b"/a hello").await;
     }
     // RFC 9110, section 10.1.1: the server ignores the expectation in HTTP/1.0, so no 100 comes.
-    client.send(b"PUT /b HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello").await;
-    release.send(()).await.unwrap();
-    let reply = client.read_reply(false).await;
-    assert_eq!((reply.code, reply.body.as_slice()), (200, b"/b hello".as_slice()));
+    work.gate.add_permits(1);
+    let request = b"PUT /b HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello";
+    client.expect_ok(request, b"/b hello").await;
+}
+
+async fn continue_before_a_streamed_answer(handle: Handle) {
+    let running = Running::start(&handle, Settings::default(), echo_stream);
+    let mut client = running.connect().await;
+    for _ in 0..2 {
+        client.send(b"PUT / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n").await;
+        assert_eq!(client.read_reply(false).await.code, 100);
+        client.expect_ok(b"hello", b"hello").await;
+    }
 }
 
 async fn continue_nobody_asks_for(handle: Handle) {
@@ -489,11 +472,8 @@ async fn unread_bodies(handle: Handle) {
     // It looks like requests, so a server that lost its place would answer them.
     let body = |length: usize| get("/inner").into_iter().cycle().take(length).collect::<Vec<u8>>();
     let chunked = |length: usize| {
-        let head = "POST /a HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
-        let mut request = format!("{}{:x}\r\n", head, length).into_bytes();
-        request.extend_from_slice(&body(length));
-        request.extend_from_slice(b"\r\n0\r\n\r\n");
-        request
+        let text = String::from_utf8(body(length)).unwrap();
+        post_chunked("/a", &format!("{:x}\r\n{}\r\n0\r\n\r\n", length, text))
     };
 
     let mut client = running.connect().await;
@@ -505,16 +485,21 @@ async fn unread_bodies(handle: Handle) {
     ] {
         client.send(&request).await;
         let reply = client.read_reply(false).await;
-        assert_eq!((reply.code, reply.body.len()), (200, ANSWER));
-        expect_answer(&mut client, "/next", "next").await;
+        assert_eq!((reply.code, reply.header("connection"), reply.body.len()), (200, None, ANSWER));
+        client.expect_ok(&get("/next"), b"next").await;
     }
 
-    for request in [post("/a", &body(MOST_DROPPED + 1)), chunked(MOST_DROPPED + 1), post("/a", &body(1 << 20))] {
+    // Nothing tells the length of a chunked one before the head of the answer goes out.
+    for (request, connection) in [
+        (post("/a", &body(MOST_DROPPED + 1)), Some("close")),
+        (post("/a", &body(1 << 20)), Some("close")),
+        (chunked(MOST_DROPPED + 1), None),
+    ] {
         let mut client = running.connect().await;
         client.send(&request).await;
         client.send(&get("/next")).await;
         let reply = client.read_reply(false).await;
-        assert_eq!((reply.code, reply.body.len()), (200, ANSWER));
+        assert_eq!((reply.code, reply.header("connection"), reply.body.len()), (200, connection, ANSWER));
         expect_end(&mut client).await;
     }
 }
@@ -528,47 +513,43 @@ async fn body_dropped_in_the_middle(handle: Handle) {
     });
     let mut client = running.connect().await;
     for _ in 0..3 {
-        client.send(&post("/", &[b'\n'; 200_000])).await;
-        assert_eq!(client.read_reply(false).await.body, b"part");
-        client.send(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n").await;
-        client.send(b"1\r\na\r\n2\r\nbc\r\n0\r\n\r\n").await;
-        assert_eq!(client.read_reply(false).await.body, b"part");
-        expect_answer(&mut client, "/", "none").await;
+        client.expect_ok(&post("/", &[b'\n'; 200_000]), b"part").await;
+        client.expect_ok(&post_chunked("/", "1\r\na\r\n2\r\nbc\r\n0\r\n\r\n"), b"part").await;
+        client.expect_ok(&get("/"), b"none").await;
     }
 }
 
 async fn dropped_chunk_calls(handle: Handle) {
     const PIECES: usize = 100;
     let (dropped, drops) = channel::channel(1);
-    let running = Running::start(&handle, Settings::default(), move |mut request: Request<Incoming>| {
-        let dropped = dropped.clone();
-        async move {
-            let is_waiting = path_of(&request) == "/waiting";
-            let mut signals = 0;
-            let mut body = Vec::new();
-            loop {
-                match race(request.body.chunk(), yield_now()).await {
-                    Either::First(chunk) => match chunk.unwrap() {
-                        Some(chunk) => body.extend_from_slice(&chunk),
-                        None => return ok(body),
-                    },
-                    // The client of `/waiting` sends its next piece only after a call was dropped.
-                    Either::Second(()) if is_waiting && signals == body.len() && signals < PIECES => {
-                        signals += 1;
-                        dropped.send(()).await.unwrap();
-                    }
-                    Either::Second(()) => {}
+    let handler = with_state(dropped, |dropped, mut request| async move {
+        let is_waiting = path_of(&request) == "/waiting";
+        let mut signals = 0;
+        let mut body = Vec::new();
+        loop {
+            match race(request.body.chunk(), yield_now()).await {
+                Either::First(chunk) => match chunk.unwrap() {
+                    Some(chunk) => body.extend_from_slice(&chunk),
+                    None => return ok(body),
+                },
+                // The client of `/waiting` sends its next piece only after a call was dropped.
+                Either::Second(()) if is_waiting && signals == body.len() && signals < PIECES => {
+                    signals += 1;
+                    dropped.send(()).await.unwrap();
                 }
+                Either::Second(()) => {}
             }
         }
     });
+    let running = Running::start(&handle, Settings::default(), handler);
     let mut client = running.connect().await;
     let body: Vec<u8> = (0..PIECES).map(|number| number as u8).collect();
     for path in ["/waiting", "/busy"] {
-        client.send(&post(path, &body)[..post(path, &body).len() - PIECES]).await;
+        let request = post(path, &body);
+        client.send(&request[..request.len() - PIECES]).await;
         for byte in &body {
             if path == "/waiting" {
-                drops.recv().await.unwrap();
+                within_patience(&handle, "a dropped call", drops.recv()).await.unwrap();
             }
             client.send(&[*byte]).await;
         }
@@ -577,24 +558,22 @@ async fn dropped_chunk_calls(handle: Handle) {
 }
 
 async fn client_held_back(handle: Handle) {
-    let (release, released) = channel::channel::<()>(1);
+    let work = Work::new();
     let (counted, counts) = channel::channel(1);
     let settings = Settings { limits: Limits { body: u64::MAX, ..Limits::default() }, ..Settings::default() };
-    let running = Running::start(&handle, settings, move |mut request: Request<Incoming>| {
-        let (counted, released) = (counted.clone(), released.clone());
-        async move {
-            released.recv().await.unwrap();
-            let mut count = 0;
-            let fault = loop {
-                match request.body.chunk().await {
-                    Ok(chunk) => count += chunk.unwrap().len(),
-                    Err(fault) => break fault,
-                }
-            };
-            counted.send((count, fault)).await.unwrap();
-            ok("")
-        }
+    let handler = with_state((work.clone(), counted), |(work, counted), mut request| async move {
+        work.reach_gate().await;
+        let mut count = 0;
+        let fault = loop {
+            match request.body.chunk().await {
+                Ok(chunk) => count += chunk.unwrap().len(),
+                Err(fault) => break fault,
+            }
+        };
+        counted.send((count, fault)).await.unwrap();
+        ok("")
     });
+    let running = Running::start(&handle, settings, handler);
     let client = running.connect().await;
     client.send(format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n", 1u64 << 40).as_bytes()).await;
     let piece = vec![b'x'; 1 << 20];
@@ -605,24 +584,21 @@ async fn client_held_back(handle: Handle) {
     }
     // What was held back arrives whole once the handler reads.
     client.end_sending();
-    release.send(()).await.unwrap();
-    assert_eq!(counts.recv().await, Some((sent, BodyFault::Gone)));
+    work.gate.add_permits(1);
+    let counted = within_patience(&handle, "the count of the bytes", counts.recv()).await;
+    assert_eq!(counted, Some((sent, BodyFault::Gone)));
 }
 
 async fn writer_held_back(handle: Handle) {
     let written = Arc::new(AtomicUsize::new(0));
-    let of_handler = written.clone();
-    let running = Running::start(&handle, Settings::default(), move |_: Request<Incoming>| {
-        let written = of_handler.clone();
-        async move {
-            ok(Body::stream(move |mut writer| async move {
-                loop {
-                    writer.write(vec![b'x'; 1 << 16]).await?;
-                    written.fetch_add(1 << 16, Ordering::SeqCst);
-                }
-            }))
-        }
-    });
+    let running = Running::start(&handle, Settings::default(), with_state(written.clone(), |written, _| async move {
+        ok(Body::stream(move |mut writer| async move {
+            loop {
+                writer.write(vec![b'x'; 1 << 16]).await?;
+                written.fetch_add(1 << 16, Ordering::SeqCst);
+            }
+        }))
+    }));
     let mut client = running.connect().await;
     client.send(&get("/")).await;
     client.read_until(b"\r\n\r\n").await;
@@ -637,19 +613,16 @@ async fn writer_held_back(handle: Handle) {
 
 async fn deadline_beside_a_held_back_write(handle: Handle) {
     let (struck, strikes) = channel::channel(1);
-    let of_handler = handle.clone();
-    let running = Running::start(&handle, Settings::default(), move |_: Request<Incoming>| {
-        let (struck, handle) = (struck.clone(), of_handler.clone());
-        async move {
-            ok(Body::stream(move |mut writer| async move {
-                while let Ok(written) = timeout(&handle, a_while(), writer.write(vec![b'x'; 1 << 16])).await {
-                    written?;
-                }
-                struck.send(()).await.unwrap();
-                Err(Aborted)
-            }))
-        }
+    let handler = with_state((struck, handle.clone()), |(struck, handle), _| async move {
+        ok(Body::stream(move |mut writer| async move {
+            while let Ok(written) = timeout(&handle, a_while(), writer.write(vec![b'x'; 1 << 16])).await {
+                written?;
+            }
+            struck.send(()).await.unwrap();
+            Err(Aborted)
+        }))
     });
+    let running = Running::start(&handle, Settings::default(), handler);
     let client = running.connect().await;
     client.send(&get("/")).await;
     within_patience(&handle, "the deadline in the function", strikes.recv()).await.unwrap();
@@ -662,11 +635,11 @@ async fn large_response(handle: Handle) {
             for number in 0..PIECES {
                 writer.write(vec![number as u8; 50_000]).await?;
             }
-            Ok(Headers::new())
+            Ok(())
         };
         match path_of(&request) {
             "/sized" => ok(Body::sized(PIECES as u64 * 50_000, write)),
-            _ => ok(Body::stream(write)),
+            _ => ok(Body::stream(move |writer| async move { write(writer).await.map(|()| Headers::new()) })),
         }
     });
     let mut client = running.connect().await;
@@ -682,7 +655,8 @@ async fn large_response(handle: Handle) {
 async fn upgrade_to_echo(_request: Request<Incoming>) -> Answer<Stream> {
     let mut headers = Headers::new();
     headers.append("X-Own", "kept").unwrap();
-    let answer = Answer::upgrade("echo", headers, |upgraded| async move {
+    // The blanks are no part of the name, as in any header.
+    let answer = Answer::upgrade(" echo ", headers, |upgraded| async move {
         let socket: Stream = upgraded.socket;
         assert_eq!(upgraded.unread, b"early");
         socket.0.write_all(b"early, welcome.").await.unwrap();
@@ -737,17 +711,11 @@ async fn upgrades_not_offered(handle: Handle) {
 
 async fn many_connections(handle: Handle) {
     const CLIENTS: usize = 200;
-    let (arrived, arrivals) = channel::channel(CLIENTS);
-    let gate = Arc::new(Semaphore::new(0));
-    let of_handler = gate.clone();
-    let running = Running::start(&handle, Settings::default(), move |request: Request<Incoming>| {
-        let (arrived, gate) = (arrived.clone(), of_handler.clone());
-        async move {
-            arrived.send(()).await.unwrap();
-            gate.acquire().await.unwrap().forget();
-            echo(request).await
-        }
-    });
+    let work = Work::new();
+    let running = Running::start(&handle, Settings::default(), with_state(work.clone(), |work, request| async move {
+        work.reach_gate().await;
+        echo(request).await
+    }));
     let mut clients = Vec::new();
     for _ in 0..CLIENTS {
         clients.push(running.connect().await);
@@ -758,9 +726,9 @@ async fn many_connections(handle: Handle) {
         }
         // Every handler runs before the first one ends.
         for _ in 0..CLIENTS {
-            arrivals.recv().await.unwrap();
+            work.wait_for_arrival(&handle).await;
         }
-        gate.add_permits(CLIENTS);
+        work.gate.add_permits(CLIENTS);
         for (number, client) in clients.iter_mut().enumerate() {
             let reply = client.read_reply(false).await;
             assert_eq!(reply.body, format!("/ {} {}", round, number).into_bytes());

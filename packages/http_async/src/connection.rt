@@ -7,41 +7,33 @@ mod exchange;
 mod intake;
 mod link;
 
-use std::future::Future;
-
 use beasync::sync::Semaphore;
 use beasync::Handle;
 
-use crate::body::Incoming;
-use crate::message::Request;
 use crate::settings::Settings;
 use crate::socket::Socket;
 
-pub use answer::{Answer, Upgraded};
+pub(crate) use answer::Handler;
+pub use answer::{Answer, Upgrade, Upgraded};
 use exchange::{refuse, run_exchange, After};
 use intake::Intake;
-use link::Link;
+use link::{Cut, Link};
 
 /// Serves the connection until it ends, or hands it over after an upgrade and awaits the function that took it.
 ///
 /// Once `stopping` is closed, it finishes the request that runs or arrives, and takes none after it.
 #[unconfined]
-pub(crate) async fn run_connection<S, H, F>(
+pub(crate) async fn run_connection<S: Socket, H: Handler<S>>(
     handle: &Handle,
     settings: Settings,
     stopping: &Semaphore,
     socket: S,
     handler: &H,
-) where
-    S: Socket,
-    H: Fn(Request<Incoming>) -> F + Send + Sync + 'static,
-    F: Future + Send + 'static,
-    F::Output: Into<Answer<S>>,
-{
+) {
     let link = Link::new(handle, settings.deadlines, socket);
     let mut intake = Intake::new(&link, settings.limits);
     let mut is_first = true;
-    let after = loop {
+    loop {
         let after = match intake.await_head(stopping, is_first).await {
             Some(Ok(head)) => run_exchange(&link, &mut intake, stopping, head, handler).await,
             Some(Err(fault)) => refuse(&link, fault).await,
@@ -49,14 +41,12 @@ pub(crate) async fn run_connection<S, H, F>(
         };
         match after {
             Ok(After::Again) => is_first = false,
-            Ok(after) => break after,
-            Err(_) => return,
+            Ok(After::Close) => return intake.close().await,
+            Ok(After::Upgraded(take)) => {
+                let unread = intake.into_unread();
+                return take(Upgraded { socket: link.into_socket(), unread }).await;
+            }
+            Err(Cut) => return,
         }
-    };
-    if let After::Upgraded(take) = after {
-        let unread = intake.into_unread();
-        take(Upgraded { socket: link.into_socket(), unread }).await;
-    } else {
-        intake.close().await;
     }
 }

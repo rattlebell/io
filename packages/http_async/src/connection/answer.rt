@@ -3,9 +3,9 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use crate::body::Body;
-use crate::message::{Headers, MessageError, Response};
-use crate::protocol::Proposal;
+use crate::body::{Body, Incoming};
+use crate::message::{Headers, MessageError, Request, Response};
+use crate::protocol::Switch;
 
 /// What a handler gives back over the socket `S`. A handler that never upgrades gives a `Response<Body>`, which turns
 /// into it.
@@ -16,11 +16,9 @@ pub enum Answer<S> {
     Upgrade(Upgrade<S>),
 }
 
-/// The switch of a connection to another protocol.
+/// The switch of a connection to another protocol, which `Answer::upgrade` makes.
 pub struct Upgrade<S> {
-    protocol: String,
-    /// The headers of the 101, `upgrade` among them.
-    pub(super) headers: Headers,
+    pub(super) switch: Switch,
     pub(super) take: Take<S>,
 }
 
@@ -45,20 +43,41 @@ impl<S: Send + 'static> Answer<S> {
     ///
     /// The client gets a 500 instead where it did not offer the protocol. The connection counts as one of
     /// `Settings::connections` until `take` ends, and a stop of the server cancels it at its deadline.
-    pub fn upgrade<T, F>(protocol: &str, mut headers: Headers, take: T) -> Result<Answer<S>, MessageError>
+    pub fn upgrade<T, F>(protocol: &str, headers: Headers, take: T) -> Result<Answer<S>, MessageError>
     where
         T: FnOnce(Upgraded<S>) -> F + Send + 'static,
         F: Future<Output = ()> + Send + 'static,
     {
-        headers.set("upgrade", protocol)?;
+        let switch = Switch::new(protocol, headers)?;
         let take: Take<S> = Box::new(move |upgraded| Box::pin(take(upgraded)));
-        Ok(Answer::Upgrade(Upgrade { protocol: protocol.to_string(), headers, take }))
+        Ok(Answer::Upgrade(Upgrade { switch, take }))
     }
+}
 
-    pub(super) fn to_proposal(&self) -> Proposal<'_> {
-        match self {
-            Answer::Reply(response) => Proposal::Reply(response.status),
-            Answer::Upgrade(upgrade) => Proposal::Upgrade(&upgrade.protocol),
-        }
+/// The handler of `serve` over the socket `S`, which every function that `serve` takes is.
+pub(crate) trait Handler<S>: Send + Sync + 'static {
+    /// What the future of an answer gives.
+    type Output: Into<Answer<S>>;
+
+    /// The future of an answer.
+    type Answering: Future<Output = Self::Output> + Send + 'static;
+
+    /// Answers one request. It is no `async fn`, because the verified build refuses one behind an `Fn` bound.
+    #[unconfined]
+    fn answer(&self, request: Request<Incoming>) -> Self::Answering;
+}
+
+impl<S, H, F> Handler<S> for H
+where
+    H: Fn(Request<Incoming>) -> F + Send + Sync + 'static,
+    F: Future + Send + 'static,
+    F::Output: Into<Answer<S>>,
+{
+    type Output = F::Output;
+    type Answering = F;
+
+    #[unconfined]
+    fn answer(&self, request: Request<Incoming>) -> F {
+        self(request)
     }
 }

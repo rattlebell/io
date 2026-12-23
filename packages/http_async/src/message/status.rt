@@ -11,72 +11,78 @@ pub struct Status {
     code: u16,
 }
 
-impl Status {
-    /// 101, which `Answer::upgrade` sends.
-    pub const SWITCHING_PROTOCOLS: Status = Status { code: 101 };
-    /// 200.
-    pub const OK: Status = Status { code: 200 };
-    /// 201.
-    pub const CREATED: Status = Status { code: 201 };
-    /// 202.
-    pub const ACCEPTED: Status = Status { code: 202 };
-    /// 204. Its response has no body.
-    pub const NO_CONTENT: Status = Status { code: 204 };
-    /// 205. Its response has no body.
-    pub const RESET_CONTENT: Status = Status { code: 205 };
-    /// 206.
-    pub const PARTIAL_CONTENT: Status = Status { code: 206 };
-    /// 301.
-    pub const MOVED_PERMANENTLY: Status = Status { code: 301 };
-    /// 302.
-    pub const FOUND: Status = Status { code: 302 };
-    /// 303.
-    pub const SEE_OTHER: Status = Status { code: 303 };
-    /// 304. Its response has no body.
-    pub const NOT_MODIFIED: Status = Status { code: 304 };
-    /// 307.
-    pub const TEMPORARY_REDIRECT: Status = Status { code: 307 };
-    /// 308.
-    pub const PERMANENT_REDIRECT: Status = Status { code: 308 };
-    /// 400.
-    pub const BAD_REQUEST: Status = Status { code: 400 };
-    /// 401.
-    pub const UNAUTHORIZED: Status = Status { code: 401 };
-    /// 403.
-    pub const FORBIDDEN: Status = Status { code: 403 };
-    /// 404.
-    pub const NOT_FOUND: Status = Status { code: 404 };
-    /// 405.
-    pub const METHOD_NOT_ALLOWED: Status = Status { code: 405 };
-    /// 408.
-    pub const REQUEST_TIMEOUT: Status = Status { code: 408 };
-    /// 409.
-    pub const CONFLICT: Status = Status { code: 409 };
-    /// 413.
-    pub const CONTENT_TOO_LARGE: Status = Status { code: 413 };
-    /// 414.
-    pub const URI_TOO_LONG: Status = Status { code: 414 };
-    /// 415.
-    pub const UNSUPPORTED_MEDIA_TYPE: Status = Status { code: 415 };
-    /// 417.
-    pub const EXPECTATION_FAILED: Status = Status { code: 417 };
-    /// 422.
-    pub const UNPROCESSABLE_CONTENT: Status = Status { code: 422 };
-    /// 429.
-    pub const TOO_MANY_REQUESTS: Status = Status { code: 429 };
-    /// 431, of RFC 6585.
-    pub const HEADERS_TOO_LARGE: Status = Status { code: 431 };
-    /// 500.
-    pub const INTERNAL_SERVER_ERROR: Status = Status { code: 500 };
-    /// 501.
-    pub const NOT_IMPLEMENTED: Status = Status { code: 501 };
-    /// 502.
-    pub const BAD_GATEWAY: Status = Status { code: 502 };
-    /// 503.
-    pub const SERVICE_UNAVAILABLE: Status = Status { code: 503 };
-    /// 505.
-    pub const VERSION_NOT_SUPPORTED: Status = Status { code: 505 };
+/// Writes `Status::reason`, and a constant for each status that names one, with its doc comment.
+macro_rules! statuses {
+    ($($code:literal $phrase:literal $(=> $name:ident $doc:literal)?;)*) => {
+        impl Status {
+            $($(
+                #[doc = $doc]
+                pub const $name: Status = Status { code: $code };
+            )?)*
 
+            /// The phrase of RFC 9110 or RFC 6585 for the status, or an empty text for one they do not name.
+            pub fn reason(&self) -> &'static str {
+                match self.code {
+                    $($code => $phrase,)*
+                    _ => "",
+                }
+            }
+        }
+    };
+}
+
+statuses! {
+    100 "Continue";
+    101 "Switching Protocols" => SWITCHING_PROTOCOLS "101, which `Answer::upgrade` sends.";
+    200 "OK" => OK "200.";
+    201 "Created" => CREATED "201.";
+    202 "Accepted" => ACCEPTED "202.";
+    203 "Non-Authoritative Information";
+    204 "No Content" => NO_CONTENT "204. Its response has no body.";
+    205 "Reset Content" => RESET_CONTENT "205. Its response has no body.";
+    206 "Partial Content" => PARTIAL_CONTENT "206.";
+    300 "Multiple Choices";
+    301 "Moved Permanently" => MOVED_PERMANENTLY "301.";
+    302 "Found" => FOUND "302.";
+    303 "See Other" => SEE_OTHER "303.";
+    304 "Not Modified" => NOT_MODIFIED "304. Its response has no body.";
+    305 "Use Proxy";
+    307 "Temporary Redirect" => TEMPORARY_REDIRECT "307.";
+    308 "Permanent Redirect" => PERMANENT_REDIRECT "308.";
+    400 "Bad Request" => BAD_REQUEST "400.";
+    401 "Unauthorized" => UNAUTHORIZED "401.";
+    402 "Payment Required";
+    403 "Forbidden" => FORBIDDEN "403.";
+    404 "Not Found" => NOT_FOUND "404.";
+    405 "Method Not Allowed" => METHOD_NOT_ALLOWED "405.";
+    406 "Not Acceptable";
+    407 "Proxy Authentication Required";
+    408 "Request Timeout" => REQUEST_TIMEOUT "408.";
+    409 "Conflict" => CONFLICT "409.";
+    410 "Gone";
+    411 "Length Required";
+    412 "Precondition Failed";
+    413 "Content Too Large" => CONTENT_TOO_LARGE "413.";
+    414 "URI Too Long" => URI_TOO_LONG "414.";
+    415 "Unsupported Media Type" => UNSUPPORTED_MEDIA_TYPE "415.";
+    416 "Range Not Satisfiable";
+    417 "Expectation Failed" => EXPECTATION_FAILED "417.";
+    421 "Misdirected Request";
+    422 "Unprocessable Content" => UNPROCESSABLE_CONTENT "422.";
+    426 "Upgrade Required";
+    428 "Precondition Required";
+    429 "Too Many Requests" => TOO_MANY_REQUESTS "429.";
+    431 "Request Header Fields Too Large" => HEADERS_TOO_LARGE "431, of RFC 6585.";
+    500 "Internal Server Error" => INTERNAL_SERVER_ERROR "500.";
+    501 "Not Implemented" => NOT_IMPLEMENTED "501.";
+    502 "Bad Gateway" => BAD_GATEWAY "502.";
+    503 "Service Unavailable" => SERVICE_UNAVAILABLE "503.";
+    504 "Gateway Timeout";
+    505 "HTTP Version Not Supported" => VERSION_NOT_SUPPORTED "505.";
+    511 "Network Authentication Required";
+}
+
+impl Status {
     /// The status of the number, or `MessageError::InvalidStatus` for one below 100 or above 599.
     pub fn new(code: u16) -> Result<Status, MessageError> {
         if !(100..=599).contains(&code) {
@@ -88,61 +94,6 @@ impl Status {
     /// The number of the status.
     pub fn code(&self) -> u16 {
         self.code
-    }
-
-    /// The phrase of RFC 9110 or RFC 6585 for the status, or an empty text for one they do not name.
-    pub fn reason(&self) -> &'static str {
-        match self.code {
-            100 => "Continue",
-            101 => "Switching Protocols",
-            200 => "OK",
-            201 => "Created",
-            202 => "Accepted",
-            203 => "Non-Authoritative Information",
-            204 => "No Content",
-            205 => "Reset Content",
-            206 => "Partial Content",
-            300 => "Multiple Choices",
-            301 => "Moved Permanently",
-            302 => "Found",
-            303 => "See Other",
-            304 => "Not Modified",
-            305 => "Use Proxy",
-            307 => "Temporary Redirect",
-            308 => "Permanent Redirect",
-            400 => "Bad Request",
-            401 => "Unauthorized",
-            402 => "Payment Required",
-            403 => "Forbidden",
-            404 => "Not Found",
-            405 => "Method Not Allowed",
-            406 => "Not Acceptable",
-            407 => "Proxy Authentication Required",
-            408 => "Request Timeout",
-            409 => "Conflict",
-            410 => "Gone",
-            411 => "Length Required",
-            412 => "Precondition Failed",
-            413 => "Content Too Large",
-            414 => "URI Too Long",
-            415 => "Unsupported Media Type",
-            416 => "Range Not Satisfiable",
-            417 => "Expectation Failed",
-            421 => "Misdirected Request",
-            422 => "Unprocessable Content",
-            426 => "Upgrade Required",
-            428 => "Precondition Required",
-            429 => "Too Many Requests",
-            431 => "Request Header Fields Too Large",
-            500 => "Internal Server Error",
-            501 => "Not Implemented",
-            502 => "Bad Gateway",
-            503 => "Service Unavailable",
-            504 => "Gateway Timeout",
-            505 => "HTTP Version Not Supported",
-            511 => "Network Authentication Required",
-            _ => "",
-        }
     }
 
     /// Whether the status is a 1xx, which comes before the response and is none itself.
