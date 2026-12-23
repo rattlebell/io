@@ -1,0 +1,20 @@
+//! An HTTP/1.1 server on the async runtime `beasync`, by RFC 9110 and RFC 9112. `serve` runs it over a `Listener` and
+//! calls a handler, an async function from a `Request` to a `Response`, for each request.
+
+mod body;
+mod connection;
+mod message;
+mod server;
+mod settings;
+mod socket;
+
+pub mod accepting;
+pub mod pace;
+pub mod protocol;
+
+pub use body::{Aborted, Body, BodyFault, BodyWriter, Incoming};
+pub use connection::{Answer, Upgraded};
+pub use message::{Authority, Headers, MessageError, Method, OtherMethod, Request, Response, Status, Target, Version};
+pub use server::serve;
+pub use settings::{Deadlines, Settings};
+pub use socket::{Listener, Socket};

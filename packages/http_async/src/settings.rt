@@ -1,0 +1,57 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::time::Duration;
+
+use crate::protocol::Limits;
+
+/// What the server grants its peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Settings {
+    /// How large a request may be.
+    pub limits: Limits,
+    /// How long the server waits for a peer.
+    pub deadlines: Deadlines,
+    /// The most connections at one time, an upgraded one among them until its function ends. A further one waits in the
+    /// queue of the kernel.
+    pub connections: usize,
+}
+
+impl Default for Settings {
+    /// The defaults of `Limits` and `Deadlines`, and 1024 connections.
+    fn default() -> Settings {
+        Settings { limits: Limits::default(), deadlines: Deadlines::default(), connections: 1024 }
+    }
+}
+
+/// How long the server waits. `Duration::MAX` waits for ever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Deadlines {
+    /// From the first byte of a head to its last, or for the first head from the start of the connection. A client that
+    /// sent a part of it by then gets a 408.
+    pub head: Duration,
+    /// Between two requests, until the first byte of the next one.
+    pub idle: Duration,
+    /// For the body of a request: how far a client may fall behind `slowest`.
+    pub body: Duration,
+    /// For a response: how far a client may fall behind `slowest` in taking it.
+    pub write: Duration,
+    /// The slowest rate of a body or a response, in bytes per second. With 0, each byte starts its deadline anew.
+    pub slowest: u32,
+    /// From the stop of the server until it cancels the handlers that still run.
+    pub stop: Duration,
+}
+
+impl Default for Deadlines {
+    /// 10 seconds for a head, 60 between requests, 30 for a body, a response, and the stop, and 1024 bytes per second.
+    fn default() -> Deadlines {
+        Deadlines {
+            head: Duration::from_secs(10),
+            idle: Duration::from_secs(60),
+            body: Duration::from_secs(30),
+            write: Duration::from_secs(30),
+            slowest: 1024,
+            stop: Duration::from_secs(30),
+        }
+    }
+}

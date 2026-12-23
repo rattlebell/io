@@ -1,0 +1,113 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use super::buffer::Buffer;
+use super::chunked::ChunkedBody;
+use super::fault::Fault;
+use super::framing::{BodyLength, Head};
+use super::head::PartialHead;
+use super::limits::Limits;
+use crate::message::Headers;
+
+/// Reads the requests of one connection from the bytes of a peer, in any pieces.
+///
+/// Hand it bytes by `feed` when `next` gives `Event::NeedMore`, and not before, so that it holds no more than one piece
+/// beyond its limits.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Decoder {
+    limits: Limits,
+    buffer: Buffer,
+    state: State,
+}
+
+/// What a connection brings next: for each request its head, its data in pieces, and its end.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Event {
+    /// The bytes so far end in the middle.
+    NeedMore,
+    /// A request up to its body. Its end follows also where it has no body.
+    Head(Head),
+    /// The next bytes of the body, at least one.
+    Data(Vec<u8>),
+    /// The end of the request, with the trailers of a chunked body.
+    End(Headers),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum State {
+    Head(PartialHead),
+    /// So many bytes of the body are left.
+    Sized(u64),
+    Chunked(ChunkedBody),
+    Broken(Fault),
+}
+
+impl Decoder {
+    /// A decoder at the start of a connection.
+    pub fn new(limits: Limits) -> Decoder {
+        Decoder { limits, buffer: Buffer::new(), state: State::Head(PartialHead::new()) }
+    }
+
+    /// Adds the next bytes of the peer.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.buffer.feed(bytes);
+    }
+
+    /// The next event of the bytes so far.
+    ///
+    /// After an `Err` it gives the same one for good, since nothing tells where a next request would start.
+    pub fn next(&mut self) -> Result<Event, Fault> {
+        let event = self.read_event();
+        if let Err(fault) = &event {
+            self.state = State::Broken(*fault);
+        }
+        event
+    }
+
+    fn read_event(&mut self) -> Result<Event, Fault> {
+        match &mut self.state {
+            State::Head(partial) => {
+                let Some(head) = partial.read(&mut self.buffer, &self.limits)? else {
+                    return Ok(Event::NeedMore);
+                };
+                self.state = match head.body {
+                    BodyLength::None => State::Sized(0),
+                    BodyLength::Sized(length) => State::Sized(length),
+                    BodyLength::Chunked => State::Chunked(ChunkedBody::new()),
+                };
+                Ok(Event::Head(head))
+            }
+            State::Sized(0) => {
+                self.state = State::Head(PartialHead::new());
+                Ok(Event::End(Headers::new()))
+            }
+            State::Sized(left) => {
+                let data = self.buffer.take(*left);
+                if data.is_empty() {
+                    return Ok(Event::NeedMore);
+                }
+                *left -= data.len() as u64;
+                Ok(Event::Data(data))
+            }
+            State::Chunked(body) => {
+                let event = body.read(&mut self.buffer, &self.limits)?;
+                if matches!(event, Event::End(_)) {
+                    self.state = State::Head(PartialHead::new());
+                }
+                Ok(event)
+            }
+            State::Broken(fault) => Err(*fault),
+        }
+    }
+
+    /// Whether the decoder stands between two requests with no byte of the next one.
+    pub fn is_untouched(&self) -> bool {
+        self.buffer.is_empty() && matches!(&self.state, State::Head(partial) if partial.is_untouched())
+    }
+
+    /// The bytes that no request has taken, which belong to the next protocol after an upgrade.
+    pub fn into_unread(self) -> Vec<u8> {
+        self.buffer.into_unread()
+    }
+}

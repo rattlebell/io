@@ -1,0 +1,37 @@
+#![dialect(Rust)]
+
+//! The deadline of a body and of a response, as a decision without a clock. A fixed deadline would cut a large body of
+//! an honest client, and one per read would let a client send a byte every now and then for ever.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::time::Duration;
+
+/// How long a peer may still keep the server waiting: a grace that waiting uses up and bytes earn back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Pace {
+    grace: Duration,
+    slowest: u32,
+    left: Duration,
+}
+
+impl Pace {
+    /// A peer that may fall `grace` behind the rate of `slowest` bytes per second. With 0, each byte earns the whole
+    /// grace.
+    pub fn new(grace: Duration, slowest: u32) -> Pace {
+        Pace { grace, slowest, left: grace }
+    }
+
+    /// How long the next wait may take.
+    pub fn left(&self) -> Duration {
+        self.left
+    }
+
+    /// Counts a wait that brought `bytes`. Only a wait for the peer counts, not the time the server itself took.
+    pub fn count(&mut self, waited: Duration, bytes: usize) {
+        let earned = match bytes {
+            0 => Duration::ZERO,
+            _ => Duration::from_secs(bytes as u64).checked_div(self.slowest).unwrap_or(self.grace),
+        };
+        self.left = self.left.saturating_sub(waited).saturating_add(earned).min(self.grace);
+    }
+}

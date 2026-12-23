@@ -1,0 +1,123 @@
+//! What follows an exchange, which answers may go out, and that the two directions of the protocol fit together.
+
+use std::time::UNIX_EPOCH;
+
+use rattlebell__http_async::protocol::{
+    admit, find_slow_head_fault, next, Decoder, Encoder, Event, Fault, Limits, Next, Opening, Proposal, RequestBody,
+};
+use rattlebell__http_async::{Headers, Method, Status, Version};
+
+use crate::lawful;
+
+pub fn run() {
+    courses();
+    replies();
+    upgrades();
+    slow_heads();
+    round_trip();
+    lawful_traits();
+}
+
+fn courses() {
+    // The README names the 256 KiB. A body the peer was never asked for may come or not, so no next request is sure.
+    for (body, kept) in [
+        (RequestBody::Ended, Next::Again),
+        (RequestBody::Unread, Next::Drain(256 * 1024)),
+        (RequestBody::Uninvited, Next::Close),
+        (RequestBody::Broken, Next::Close),
+    ] {
+        assert_eq!(next(true, body, false), kept);
+        assert_eq!(next(true, body, true), Next::Close);
+        assert_eq!(next(false, body, false), Next::Close);
+        assert_eq!(next(false, body, true), Next::Close);
+    }
+}
+
+fn replies() {
+    let offered = [String::from("websocket")];
+    for upgrades in [&[][..], &offered[..]] {
+        for code in [100, 101, 103, 199] {
+            let status = Status::new(code).unwrap();
+            assert_eq!(admit(Proposal::Reply(status), upgrades), Err(Fault::Answer));
+        }
+        for code in [200, 204, 205, 299, 304, 404, 426, 500, 599] {
+            let status = Status::new(code).unwrap();
+            assert_eq!(admit(Proposal::Reply(status), upgrades), Ok(()));
+        }
+    }
+    assert_eq!(Fault::Answer.status(), Status::INTERNAL_SERVER_ERROR);
+}
+
+fn upgrades() {
+    let offered = [String::from("h2c"), String::from("WebSocket"), String::from("IRC/6.9")];
+    // RFC 9110, section 7.8: the names of protocols match in any case.
+    for protocol in ["h2c", "H2C", "WebSocket", "websocket", "WEBSOCKET", "IRC/6.9", "irc/6.9"] {
+        assert_eq!(admit(Proposal::Upgrade(protocol), &offered), Ok(()));
+        assert_eq!(admit(Proposal::Upgrade(protocol), &[]), Err(Fault::Answer));
+    }
+    for protocol in ["", "h2", "h2c ", "web", "websockets", "IRC/7", "h2c, WebSocket"] {
+        assert_eq!(admit(Proposal::Upgrade(protocol), &offered), Err(Fault::Answer));
+    }
+    assert_eq!(admit(Proposal::Upgrade(""), &[]), Err(Fault::Answer));
+}
+
+fn slow_heads() {
+    assert_eq!(find_slow_head_fault(true), None);
+    assert_eq!(find_slow_head_fault(false), Some(Fault::SlowHead));
+    assert_eq!(Fault::SlowHead.status(), Status::REQUEST_TIMEOUT);
+}
+
+fn round_trip() {
+    let mut trailers = Headers::new();
+    for (name, value) in [("x-sum", "1"), ("x-note", "a, b"), ("x-sum", "2")] {
+        trailers.append(name, value).unwrap();
+    }
+    let (mut encoder, _) = Encoder::begin(&Opening {
+        method: &Method::Get,
+        version: Version::Http11,
+        status: Status::OK,
+        headers: &Headers::new(),
+        length: None,
+        stays: true,
+        now: UNIX_EPOCH,
+    });
+    let mut sent = b"POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+    let mut data = Vec::new();
+    // Sizes of one to four digits, an empty piece in the middle, and every byte there is, line breaks among them.
+    for size in [1, 15, 16, 0, 255, 256, 5000] {
+        let piece: Vec<u8> = (0..size).map(|index| (index % 256) as u8).collect();
+        data.extend_from_slice(&piece);
+        sent.extend(encoder.data(piece).unwrap());
+    }
+    sent.extend(encoder.end(&trailers).unwrap());
+
+    // The pieces the bytes come in change nothing.
+    for size in [1, 7, sent.len()] {
+        let mut decoder = Decoder::new(Limits::default());
+        let mut pieces = sent.chunks(size);
+        let mut read = Vec::new();
+        let mut heads = 0;
+        let read_trailers = loop {
+            match decoder.next().unwrap() {
+                Event::NeedMore => decoder.feed(pieces.next().unwrap()),
+                Event::Head(_) => heads += 1,
+                Event::Data(bytes) => read.extend(bytes),
+                Event::End(trailers) => break trailers,
+            }
+        };
+        assert_eq!(heads, 1);
+        assert_eq!(read, data);
+        assert_eq!(read_trailers, trailers);
+        assert!(pieces.next().is_none());
+        assert!(decoder.is_untouched());
+    }
+}
+
+fn lawful_traits() {
+    assert!(lawful::holds_laws(&Next::Again, &Next::Again, &Next::Close));
+    assert!(lawful::holds_laws(&Next::Drain(1), &Next::Drain(1), &Next::Drain(2)));
+    assert!(lawful::holds_laws(&RequestBody::Ended, &RequestBody::Ended, &RequestBody::Broken));
+    let reply = Proposal::Reply(Status::OK);
+    assert!(lawful::holds_laws(&reply, &Proposal::Reply(Status::OK), &Proposal::Upgrade("a")));
+    assert!(lawful::holds_laws(&Proposal::Upgrade("a"), &Proposal::Upgrade("a"), &Proposal::Upgrade("b")));
+}

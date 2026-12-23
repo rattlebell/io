@@ -1,0 +1,11 @@
+mod message;
+mod pace;
+mod protocol;
+mod server;
+
+pub fn run() {
+    message::run();
+    pace::run();
+    protocol::run();
+    server::run();
+}

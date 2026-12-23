@@ -1,0 +1,163 @@
+use std::io;
+use std::time::Duration;
+
+use rattlebell__http_async::accepting::{judge_accept_error, Retry};
+use rattlebell__http_async::pace::Pace;
+use rattlebell__http_async::{Deadlines, Settings};
+
+use crate::lawful;
+
+pub fn run() {
+    waiting();
+    earning();
+    fractions();
+    rate_of_zero();
+    extremes();
+    errors_of_one_peer();
+    errors_that_pass();
+    errors_of_the_listener();
+    defaults();
+    lawful_traits();
+}
+
+/// What is left of `grace` after the waits, each with the bytes it brought.
+fn left_after(grace: Duration, slowest: u32, waits: &[(Duration, usize)]) -> Duration {
+    let mut pace = Pace::new(grace, slowest);
+    for (waited, bytes) in waits {
+        pace.count(*waited, *bytes);
+    }
+    pace.left()
+}
+
+/// The grace of most cases, in seconds.
+fn ten() -> Duration {
+    seconds(10)
+}
+
+fn seconds(count: u64) -> Duration {
+    Duration::from_secs(count)
+}
+
+fn waiting() {
+    assert_eq!(left_after(ten(), 100, &[]), ten());
+    assert_eq!(left_after(ten(), 100, &[(seconds(4), 0)]), seconds(6));
+    assert_eq!(left_after(ten(), 100, &[(seconds(4), 0), (seconds(5), 0)]), seconds(1));
+    assert_eq!(left_after(ten(), 100, &[(ten(), 0)]), Duration::ZERO);
+    assert_eq!(left_after(ten(), 100, &[(seconds(11), 0), (seconds(1), 0)]), Duration::ZERO);
+}
+
+fn earning() {
+    // 100 bytes per second, so 100 bytes earn one second.
+    assert_eq!(left_after(ten(), 100, &[(seconds(4), 100)]), seconds(7));
+    assert_eq!(left_after(ten(), 100, &[(seconds(9), 0), (Duration::ZERO, 300)]), seconds(4));
+    // At the rate itself a peer loses nothing, however long it takes.
+    assert_eq!(left_after(ten(), 100, &[(seconds(5), 500); 50]), ten());
+    // At half the rate it loses half the time.
+    assert_eq!(left_after(ten(), 100, &[(seconds(2), 100); 9]), seconds(1));
+    // A fast peer saves up no more than the grace.
+    assert_eq!(left_after(ten(), 100, &[(Duration::ZERO, 1_000_000)]), ten());
+    assert_eq!(left_after(ten(), 100, &[(seconds(1), 1_000_000), (seconds(4), 0)]), seconds(6));
+    // The grace used up is no debt: what comes later earns from zero.
+    assert_eq!(left_after(ten(), 100, &[(seconds(60), 0), (Duration::ZERO, 200)]), seconds(2));
+    assert_eq!(left_after(ten(), 100, &[(seconds(60), 200)]), seconds(2));
+}
+
+fn fractions() {
+    assert_eq!(left_after(ten(), 1024, &[(seconds(5), 512)]), Duration::from_millis(5500));
+    assert_eq!(left_after(ten(), 1000, &[(seconds(5), 1)]), Duration::from_millis(5001));
+    // Bytes one by one earn what they earn in one piece, but for the rounding of each to a nanosecond.
+    let byte = (Duration::ZERO, 1);
+    let one_by_one = left_after(ten(), 3, &[(seconds(5), 0), byte, byte, byte]);
+    assert!(one_by_one >= seconds(6) - Duration::from_nanos(3));
+    assert!(one_by_one <= seconds(6) + Duration::from_nanos(3));
+}
+
+fn rate_of_zero() {
+    assert_eq!(left_after(ten(), 0, &[(seconds(4), 0)]), seconds(6));
+    assert_eq!(left_after(ten(), 0, &[(seconds(4), 0), (seconds(1), 1)]), ten());
+    assert_eq!(left_after(ten(), 0, &[(seconds(60), 1)]), ten());
+    assert_eq!(left_after(ten(), 0, &[(seconds(60), 0)]), Duration::ZERO);
+}
+
+fn extremes() {
+    const MAX: Duration = Duration::MAX;
+
+    assert_eq!(left_after(MAX, 1024, &[]), MAX);
+    assert_eq!(left_after(MAX, 1024, &[(seconds(3600), 0)]), MAX - seconds(3600));
+    assert_eq!(left_after(MAX, 1, &[(seconds(1), usize::MAX)]), MAX);
+    assert_eq!(left_after(MAX, 0, &[(MAX, 1)]), MAX);
+    assert_eq!(left_after(MAX, 1024, &[(MAX, 0)]), Duration::ZERO);
+    assert_eq!(left_after(ten(), 1, &[(MAX, usize::MAX)]), ten());
+    // From zero, so that the whole of what the bytes earn shows: a second each, and at the fastest rate
+    // (2^64 - 1) / (2^32 - 1) = 2^32 + 1 seconds.
+    assert_eq!(left_after(MAX, 1, &[(MAX, 0), (Duration::ZERO, usize::MAX)]), seconds(u64::MAX));
+    assert_eq!(left_after(MAX, u32::MAX, &[(MAX, 0), (Duration::ZERO, usize::MAX)]), seconds((1 << 32) + 1));
+
+    assert_eq!(left_after(Duration::ZERO, 1, &[(seconds(1), 5)]), Duration::ZERO);
+    assert_eq!(left_after(Duration::ZERO, 0, &[(seconds(1), 5)]), Duration::ZERO);
+}
+
+fn judge(code: i32) -> Retry {
+    judge_accept_error(&io::Error::from_raw_os_error(code))
+}
+
+fn errors_of_one_peer() {
+    // EINTR, EPROTO, and ECONNABORTED.
+    for code in [4, 71, 103] {
+        assert!(judge(code) == Retry::AtOnce, "the error {}", code);
+    }
+}
+
+fn errors_that_pass() {
+    // EPERM, ENOMEM, ENFILE, EMFILE, and ENOBUFS.
+    for code in [1, 12, 23, 24, 105] {
+        assert!(judge(code) == Retry::AfterPause, "the error {}", code);
+    }
+    // The errors of the network that accept(2) says to retry: ENONET, ENOPROTOOPT, EOPNOTSUPP, ENETDOWN, ENETUNREACH,
+    // EHOSTDOWN, and EHOSTUNREACH.
+    for code in [64, 92, 95, 100, 101, 112, 113] {
+        assert!(judge(code) == Retry::AfterPause, "the error {}", code);
+    }
+}
+
+fn errors_of_the_listener() {
+    // EBADF, EFAULT, EINVAL, and ENOTSOCK.
+    for code in [9, 14, 22, 88] {
+        assert!(judge(code) == Retry::Never, "the error {}", code);
+    }
+    // Without a number, whatever its kind says.
+    for kind in [io::ErrorKind::Other, io::ErrorKind::Interrupted, io::ErrorKind::ConnectionAborted] {
+        assert_eq!(judge_accept_error(&io::Error::new(kind, "gone")), Retry::Never);
+        assert_eq!(judge_accept_error(&io::Error::from(kind)), Retry::Never);
+    }
+}
+
+fn defaults() {
+    let settings = Settings::default();
+    assert_eq!(settings.connections, 1024);
+    assert_eq!(settings.limits.request_line, 8 * 1024);
+    assert_eq!(settings.limits.headers, 32 * 1024);
+    assert_eq!(settings.limits.header_count, 100);
+    assert_eq!(settings.limits.body, 16 * 1024 * 1024);
+    assert_eq!(settings.deadlines, Deadlines::default());
+    assert_eq!(
+        Deadlines::default(),
+        Deadlines {
+            head: seconds(10),
+            idle: seconds(60),
+            body: seconds(30),
+            write: seconds(30),
+            slowest: 1024,
+            stop: seconds(30),
+        }
+    );
+}
+
+fn lawful_traits() {
+    assert!(lawful::holds_laws(&Pace::new(ten(), 1), &Pace::new(ten(), 1), &Pace::new(ten(), 2)));
+    assert!(lawful::holds_laws(&Retry::AtOnce, &Retry::AtOnce, &Retry::Never));
+    let settings = |connections: usize| Settings { connections, ..Settings::default() };
+    assert!(lawful::holds_laws(&settings(1), &settings(1), &settings(2)));
+    let deadlines = |slowest: u32| Deadlines { slowest, ..Deadlines::default() };
+    assert!(lawful::holds_laws(&deadlines(1), &deadlines(1), &deadlines(2)));
+}

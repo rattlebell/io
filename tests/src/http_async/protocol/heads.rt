@@ -1,0 +1,534 @@
+use rattlebell__http_async::protocol::{BodyLength, Decoder, Event, Fault, Head, Limits};
+use rattlebell__http_async::{Authority, Headers, Method, Request, Target, Version};
+
+use super::framing::read;
+use crate::lawful;
+
+pub fn run() {
+    origin_form();
+    absolute_form();
+    server_form_and_tunnel();
+    methods();
+    request_lines();
+    versions();
+    line_ends();
+    hosts();
+    header_lines();
+    limits_of_the_request_line();
+    limits_of_the_headers();
+    connection_options();
+    expectations();
+    upgrade_offers();
+    untouched();
+    lawful_traits();
+}
+
+/// The head of a request that is taken in every cut, whether or not its body is there.
+fn head_of(bytes: &[u8], limits: Limits) -> Head {
+    let (mut events, fault) = read(bytes, limits);
+    assert_eq!(fault, None, "{:?}", String::from_utf8_lossy(bytes));
+    match events.remove(0) {
+        Event::Head(head) => head,
+        event => panic!("{:?} came before the head", event),
+    }
+}
+
+/// The fault of a request that is refused in every cut before it gives a head.
+fn refusal_of(bytes: &[u8], limits: Limits) -> Fault {
+    let (events, fault) = read(bytes, limits);
+    assert_eq!(events, vec![], "{:?}", String::from_utf8_lossy(bytes));
+    fault.unwrap_or_else(|| panic!("{:?} is not refused", String::from_utf8_lossy(bytes)))
+}
+
+fn with_target(method: &str, target: &[u8]) -> Vec<u8> {
+    [method.as_bytes(), b" ", target, b" HTTP/1.1\r\nHost: a\r\n\r\n"].concat()
+}
+
+fn with_request_line(line: &str) -> Vec<u8> {
+    format!("{}\r\nHost: a\r\n\r\n", line).into_bytes()
+}
+
+/// A request whose lines behind the request line are `lines`, each with its line break.
+fn with_lines(version: &str, lines: &str) -> Vec<u8> {
+    format!("GET / {}\r\n{}\r\n", version, lines).into_bytes()
+}
+
+fn authority(host: &str, port: Option<u16>) -> Option<Authority> {
+    Some(Authority { host: host.to_string(), port })
+}
+
+fn headers(lines: &[(&str, &[u8])]) -> Headers {
+    let mut headers = Headers::new();
+    for (name, value) in lines {
+        headers.append(name, value).unwrap();
+    }
+    headers
+}
+
+/// The head of `GET <path>` of HTTP/1.1 with `Host: a` alone.
+fn plain_head(path: &str, query: Option<&str>) -> Head {
+    Head {
+        request: Request {
+            method: Method::Get,
+            target: Target::Path { path: path.to_string(), query: query.map(|query| query.to_string()) },
+            authority: authority("a", None),
+            version: Version::Http11,
+            headers: headers(&[("host", b"a")]),
+            body: (),
+        },
+        body: BodyLength::None,
+        keeps_alive: true,
+        expects_continue: false,
+        upgrades: vec![],
+    }
+}
+
+fn origin_form() {
+    for (target, path, query) in [
+        ("/", "/", None),
+        ("/a/b", "/a/b", None),
+        ("/a?b=1&c=/d", "/a", Some("b=1&c=/d")),
+        ("/a?b?c", "/a", Some("b?c")),
+        ("/?", "/", Some("")),
+        ("/%41%2f%2E/x?%20", "/%41%2f%2E/x", Some("%20")),
+        ("/../a/./b/..", "/../a/./b/..", None),
+        // Two slashes start no authority here.
+        ("//b/c", "//b/c", None),
+        ("/http://b/", "/http://b/", None),
+    ] {
+        let bytes = with_target("GET", target.as_bytes());
+        let events = vec![Event::Head(plain_head(path, query)), Event::End(Headers::new())];
+        assert_eq!(read(&bytes, Limits::default()), (events, None));
+    }
+
+    let refused: [&[u8]; 10] = [
+        b"/a#b",
+        b"/#",
+        b"/a?b#c",
+        b"/\xc3\xa9",
+        b"/a\x00b",
+        b"/a\x01",
+        b"/a\x7f",
+        b"a/b",
+        b"?a",
+        b"a:80",
+    ];
+    for target in refused {
+        assert_eq!(refusal_of(&with_target("GET", target), Limits::default()), Fault::Target, "{:?}", target);
+    }
+    // No text at all, so either fault describes it.
+    let fault = refusal_of(&with_target("GET", b"/?\xff"), Limits::default());
+    assert!(matches!(fault, Fault::RequestLine | Fault::Target));
+}
+
+fn absolute_form() {
+    for (target, path, query, host, port) in [
+        ("http://b/x?y=1", "/x", Some("y=1"), "b", None),
+        ("https://b/x", "/x", None, "b", None),
+        ("HTTP://B.Example:8080/X", "/X", None, "b.example", Some(8080)),
+        ("hTTpS://b/", "/", None, "b", None),
+        ("http://b", "/", None, "b", None),
+        ("http://b:81", "/", None, "b", Some(81)),
+        ("http://b:80/", "/", None, "b", Some(80)),
+        ("https://b:443/", "/", None, "b", Some(443)),
+        ("http://b?q", "/", Some("q"), "b", None),
+        ("http://b/%41/../c", "/%41/../c", None, "b", None),
+        ("http://[::1]:81/", "/", None, "[::1]", Some(81)),
+    ] {
+        let mut expected = plain_head(path, query);
+        expected.request.authority = authority(host, port);
+        assert_eq!(head_of(&with_target("GET", target.as_bytes()), Limits::default()), expected);
+    }
+
+    for target in [
+        "http://u@b/",
+        "http://u:p@b/",
+        "http://@b/",
+        "http://",
+        "http:///x",
+        "http://:80/",
+        "http://b:65536/",
+        "http://b/#c",
+        "http:/b",
+        "ftp://b/",
+        "ws://b/",
+        "file:///b",
+    ] {
+        assert_eq!(refusal_of(&with_target("GET", target.as_bytes()), Limits::default()), Fault::Target, "{}", target);
+    }
+
+    // The authority of the target does not stand in for `Host`, nor excuse a broken one (RFC 9112, section 3.2).
+    for lines in ["", "Host: a b\r\n", "Host: a\r\nHost: a\r\n"] {
+        let bytes = format!("GET http://b/ HTTP/1.1\r\n{}\r\n", lines);
+        assert_eq!(refusal_of(bytes.as_bytes(), Limits::default()), Fault::Host);
+    }
+    let head = head_of(b"GET http://b/ HTTP/1.0\r\n\r\n", Limits::default());
+    assert_eq!(head.request.authority, authority("b", None));
+}
+
+fn server_form_and_tunnel() {
+    let mut expected = plain_head("/", None);
+    expected.request.method = Method::Options;
+    assert_eq!(head_of(&with_target("OPTIONS", b"/"), Limits::default()), expected);
+    expected.request.target = Target::Server;
+    assert_eq!(head_of(&with_target("OPTIONS", b"*"), Limits::default()), expected);
+    // The absolute form of `*` is a URI without a path (RFC 9112, section 3.2.4).
+    expected.request.authority = authority("b", None);
+    assert_eq!(head_of(&with_target("OPTIONS", b"http://b"), Limits::default()), expected);
+    expected.request.target = Target::Path { path: "/".to_string(), query: None };
+    assert_eq!(head_of(&with_target("OPTIONS", b"http://b/"), Limits::default()), expected);
+
+    for (method, target) in [("GET", "*"), ("options", "*"), ("OPTIONS", "*?a"), ("OPTIONS", "**")] {
+        let bytes = with_target(method, target.as_bytes());
+        assert_eq!(refusal_of(&bytes, Limits::default()), Fault::Target, "{} {}", method, target);
+    }
+    assert_eq!(refusal_of(&with_target("CONNECT", b"a:443"), Limits::default()), Fault::Tunnel);
+}
+
+fn methods() {
+    for (name, method) in [
+        ("GET", Method::Get),
+        ("HEAD", Method::Head),
+        ("POST", Method::Post),
+        ("PUT", Method::Put),
+        ("DELETE", Method::Delete),
+        ("OPTIONS", Method::Options),
+        ("TRACE", Method::Trace),
+        ("PATCH", Method::Patch),
+        ("get", Method::parse("get").unwrap()),
+        ("M-SEARCH", Method::parse("M-SEARCH").unwrap()),
+        ("!#$%&'*+-.^_`|~9", Method::parse("!#$%&'*+-.^_`|~9").unwrap()),
+    ] {
+        let mut expected = plain_head("/", None);
+        expected.request.method = method;
+        assert_eq!(head_of(&with_target(name, b"/"), Limits::default()), expected);
+    }
+}
+
+fn request_lines() {
+    for line in [
+        "GET  / HTTP/1.1",
+        "GET /  HTTP/1.1",
+        "GET\t/ HTTP/1.1",
+        "GET /\tHTTP/1.1",
+        " GET / HTTP/1.1",
+        "GET / HTTP/1.1 ",
+        "GET / HTTP/1.1\t",
+        "GET /a b HTTP/1.1",
+        "GET / HTTP/1.1 HTTP/1.1",
+        "GET /",
+        "GET / ",
+        "GET",
+        "GET HTTP/1.1",
+        "/ HTTP/1.1",
+        " / HTTP/1.1",
+        "G@T / HTTP/1.1",
+        "G\u{e9}T / HTTP/1.1",
+        "GET:/ / HTTP/1.1",
+        "\0GET / HTTP/1.1",
+    ] {
+        assert_eq!(refusal_of(&with_request_line(line), Limits::default()), Fault::RequestLine, "{:?}", line);
+    }
+}
+
+fn versions() {
+    for (version, expected) in [
+        ("HTTP/1.0", Version::Http10),
+        ("HTTP/1.1", Version::Http11),
+        // RFC 9110, section 2.5: a higher minor version is taken as the highest known one.
+        ("HTTP/1.2", Version::Http11),
+        ("HTTP/1.9", Version::Http11),
+    ] {
+        let head = head_of(&with_request_line(&format!("GET / {}", version)), Limits::default());
+        assert_eq!(head.request.version, expected);
+        assert_eq!(head.keeps_alive, expected == Version::Http11);
+    }
+    for (version, fault) in [
+        ("HTTP/2.0", Fault::Version),
+        ("HTTP/0.9", Fault::Version),
+        ("HTTP/3.1", Fault::Version),
+        ("http/1.1", Fault::RequestLine),
+        ("Http/1.1", Fault::RequestLine),
+        ("HTTP/1.10", Fault::RequestLine),
+        ("HTTP/11", Fault::RequestLine),
+        ("HTTP/1", Fault::RequestLine),
+        ("HTTP/1.", Fault::RequestLine),
+        ("HTTP/.1", Fault::RequestLine),
+        ("HTTP/01.1", Fault::RequestLine),
+        ("HTTP/1.x", Fault::RequestLine),
+        ("HTTP/1,1", Fault::RequestLine),
+        ("HTTP 1.1", Fault::RequestLine),
+        ("HTTPS/1.1", Fault::RequestLine),
+    ] {
+        let bytes = with_request_line(&format!("GET / {}", version));
+        assert_eq!(refusal_of(&bytes, Limits::default()), fault, "{}", version);
+    }
+}
+
+fn line_ends() {
+    let refused: [(&[u8], Fault); 10] = [
+        (b"GET / HTTP/1.1\nHost: a\r\n\r\n", Fault::BareLineFeed),
+        (b"GET / HTTP/1.1\r\nHost: a\n\r\n", Fault::BareLineFeed),
+        (b"GET / HTTP/1.1\r\nHost: a\r\n\n", Fault::BareLineFeed),
+        (b"GET / HTTP/1.1\n\n", Fault::BareLineFeed),
+        (b"\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", Fault::BareLineFeed),
+        (b"GET / HTTP/1.1\r\r\nHost: a\r\n\r\n", Fault::RequestLine),
+        (b"GET / HTTP/1.1\r\nHost: a\r\r\n\r\n", Fault::HeaderLine),
+        (b"GET / HTTP/1.1\r\nHost: a\rX: b\r\n\r\n", Fault::HeaderLine),
+        (b"GET / HTTP/1.1\r\nHost: a\r\n\r\r\n", Fault::HeaderLine),
+        (b"\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", Fault::RequestLine),
+    ];
+    for (bytes, fault) in refused {
+        assert_eq!(refusal_of(bytes, Limits::default()), fault, "{:?}", String::from_utf8_lossy(bytes));
+    }
+    // A carriage return alone ends no line, so this is one request line.
+    let bytes = b"GET / HTTP/1.1\rHost: a\r\n\r\n";
+    assert_eq!(refusal_of(bytes, Limits::default()), Fault::RequestLine);
+
+    assert_eq!(head_of(b"\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n", Limits::default()), plain_head("/", None));
+}
+
+fn hosts() {
+    for (value, expected) in [
+        ("a", authority("a", None)),
+        ("  A.Example\t", authority("a.example", None)),
+        ("a:8080", authority("a", Some(8080))),
+        ("a:80", authority("a", Some(80))),
+        ("a:443", authority("a", Some(443))),
+        ("a:65535", authority("a", Some(65535))),
+        // The digits of a port may be none (RFC 3986, section 3.2.3).
+        ("a:", authority("a", None)),
+        ("127.0.0.1:81", authority("127.0.0.1", Some(81))),
+        ("a_b-c.d", authority("a_b-c.d", None)),
+        ("[::1]", authority("[::1]", None)),
+        ("[2001:DB8::1]:81", authority("[2001:db8::1]", Some(81))),
+        // What a client sends for a target without an authority (RFC 9112, section 3.2).
+        ("", None),
+    ] {
+        for version in ["HTTP/1.1", "HTTP/1.0"] {
+            let head = head_of(&with_lines(version, &format!("Host: {}\r\n", value)), Limits::default());
+            assert_eq!(head.request.authority, expected, "{:?}", value);
+        }
+    }
+    let head = head_of(&with_lines("HTTP/1.0", ""), Limits::default());
+    assert_eq!((head.request.authority, head.request.headers.len()), (None, 0));
+
+    for value in [
+        "a b", "a/", "a/b", "http://a", "u@a", "@a", "a?b", "a#b", "a\\b", "a:x", "a:-1", "a:+1", "a:65536",
+        "a:99999999999", "a:80:80",":80", ":", "::1", "[::1", "[::g]", "[]", "[::1]a", "a, b",
+    ] {
+        for version in ["HTTP/1.1", "HTTP/1.0"] {
+            let bytes = with_lines(version, &format!("Host: {}\r\n", value));
+            assert_eq!(refusal_of(&bytes, Limits::default()), Fault::Host, "{:?}", value);
+        }
+    }
+    for lines in ["", "X: a\r\n", "Host: a\r\nHost: a\r\n", "Host: a\r\nX: b\r\nhOST: b\r\n", "Host: a\r\nHost:\r\n"] {
+        assert_eq!(refusal_of(&with_lines("HTTP/1.1", lines), Limits::default()), Fault::Host, "{:?}", lines);
+    }
+    assert_eq!(refusal_of(&with_lines("HTTP/1.0", "Host: a\r\nHost: b\r\n"), Limits::default()), Fault::Host);
+}
+
+fn header_lines() {
+    let bytes = b"GET / HTTP/1.1\r\nHOST:a\r\nX-A: \t b, \"c:d\"\t e \t\r\nx-a:\r\n\
+        !#$%&'*+-.^_`|~9: \xe9\xff\r\nX-A:f\r\n\r\n";
+    let mut expected = plain_head("/", None);
+    expected.request.headers = headers(&[
+        ("host", b"a"),
+        ("x-a", b"b, \"c:d\"\t e"),
+        ("x-a", b""),
+        ("!#$%&'*+-.^_`|~9", b"\xe9\xff"),
+        ("x-a", b"f"),
+    ]);
+    assert_eq!(head_of(bytes, Limits::default()), expected);
+
+    let refused: [&[u8]; 19] = [
+        b"X : b",
+        b"X\t: b",
+        b" X: b",
+        b"\tb",
+        b" ",
+        b"X",
+        b"X b",
+        b":",
+        b": b",
+        b"X Y: b",
+        b"X(: b",
+        b"X\xe9: b",
+        b"X\0: b",
+        b"X: \0",
+        b"X: b\0c",
+        b"X: b\x01",
+        b"X: b\x1bc",
+        b"X: \x7f",
+        b"X: b\x0b",
+    ];
+    for line in refused {
+        // Behind another header, and right behind the request line.
+        for (before, after) in [("Host: a\r\n", ""), ("", "Host: a\r\n")] {
+            let start = format!("GET / HTTP/1.1\r\n{}", before);
+            let end = format!("\r\n{}\r\n", after);
+            let bytes = [start.as_bytes(), line, end.as_bytes()].concat();
+            assert_eq!(refusal_of(&bytes, Limits::default()), Fault::HeaderLine, "{:?}", line);
+        }
+    }
+}
+
+fn limits_of_the_request_line() {
+    let shortest = |request_line: usize| Limits { request_line, ..Limits::default() };
+    // `GET / HTTP/1.1` is 14 bytes, and an empty line before it is no part of it.
+    for bytes in ["GET / HTTP/1.1\r\nHost: a\r\n\r\n", "\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n"] {
+        assert_eq!(head_of(bytes.as_bytes(), shortest(14)), plain_head("/", None));
+        for request_line in [0, 1, 13] {
+            assert_eq!(refusal_of(bytes.as_bytes(), shortest(request_line)), Fault::RequestLineTooLong);
+        }
+    }
+
+    // `GET `, the path, and ` HTTP/1.1` are 8 KiB.
+    let path = format!("/{}", "a".repeat(8192 - 14));
+    let bytes = with_target("GET", path.as_bytes());
+    assert_eq!(head_of(&bytes, Limits::default()), plain_head(&path, None));
+    let bytes = with_target("GET", format!("{}a", path).as_bytes());
+    assert_eq!(refusal_of(&bytes, Limits::default()), Fault::RequestLineTooLong);
+
+    // No line end ever comes. Two bytes over it, not even a line break could still come in time.
+    let endless = format!("GET /{}", "a".repeat(8192 - 5));
+    assert_eq!(read(endless.as_bytes(), Limits::default()), (vec![], None));
+    assert_eq!(refusal_of(format!("{}aa", endless).as_bytes(), Limits::default()), Fault::RequestLineTooLong);
+    assert_eq!(refusal_of(&[b' '; 20_000], Limits::default()), Fault::RequestLineTooLong);
+}
+
+fn limits_of_the_headers() {
+    // `Host: a` with its line break is 9 bytes, and the empty line at the end is no header.
+    let bytes = with_lines("HTTP/1.1", "Host: a\r\n");
+    let sized = |headers: usize| Limits { headers, ..Limits::default() };
+    assert_eq!(head_of(&bytes, sized(9)), plain_head("/", None));
+    for headers in [0, 1, 8] {
+        assert_eq!(refusal_of(&bytes, sized(headers)), Fault::HeadersTooLarge);
+    }
+    let counted = |header_count: usize| Limits { header_count, ..Limits::default() };
+    assert_eq!(head_of(&bytes, counted(1)), plain_head("/", None));
+    assert_eq!(refusal_of(&bytes, counted(0)), Fault::HeadersTooLarge);
+
+    let none = Limits { request_line: 14, headers: 0, header_count: 0, body: 0 };
+    assert_eq!(head_of(&with_lines("HTTP/1.0", ""), none).request.headers, Headers::new());
+
+    for (count, fault) in [(99, None), (100, Some(Fault::HeadersTooLarge))] {
+        let bytes = with_lines("HTTP/1.1", &format!("Host: a\r\n{}", "X: b\r\n".repeat(count)));
+        assert_eq!(read(&bytes, Limits::default()).1, fault);
+    }
+
+    // `Host: a` and `X: ` with their line breaks are 14 bytes.
+    let value = "b".repeat(32 * 1024 - 14);
+    for (value, fault) in [(value.clone(), None), (format!("{}b", value), Some(Fault::HeadersTooLarge))] {
+        let bytes = with_lines("HTTP/1.1", &format!("Host: a\r\nX: {}\r\n", value));
+        assert_eq!(read(&bytes, Limits::default()).1, fault);
+    }
+
+    // Neither a line without an end nor lines without an end are read for ever.
+    let endless_line = format!("GET / HTTP/1.1\r\nHost: a\r\nX: {}", "b".repeat(33 * 1024));
+    let endless_lines = format!("GET / HTTP/1.1\r\n{}", "X: b\r\n".repeat(101));
+    let long_lines = format!("GET / HTTP/1.1\r\n{}", format!("X: {}\r\n", "b".repeat(1000)).repeat(33));
+    for bytes in [endless_line, endless_lines, long_lines] {
+        assert_eq!(refusal_of(bytes.as_bytes(), Limits::default()), Fault::HeadersTooLarge);
+    }
+}
+
+fn connection_options() {
+    for (version, lines, keeps_alive) in [
+        ("HTTP/1.1", "", true),
+        ("HTTP/1.1", "Connection: keep-alive\r\n", true),
+        ("HTTP/1.1", "Connection: close\r\n", false),
+        ("HTTP/1.1", "connection: CLOSE\r\n", false),
+        ("HTTP/1.1", "Connection: x,Close , y\r\n", false),
+        ("HTTP/1.1", "Connection: , ,close\r\n", false),
+        ("HTTP/1.1", "Connection: keep-alive\r\nX: b\r\nConnection: close\r\n", false),
+        ("HTTP/1.1", "Connection: close\r\nConnection: keep-alive\r\n", false),
+        ("HTTP/1.1", "Connection: closed, x-close, close x\r\n", true),
+        ("HTTP/1.1", "Connection:\r\n", true),
+        ("HTTP/1.1", "X: close\r\n", true),
+        ("HTTP/1.0", "", false),
+        ("HTTP/1.0", "Connection: Keep-Alive\r\n", true),
+        ("HTTP/1.0", "Connection: x\r\nConnection: y, KEEP-ALIVE\r\n", true),
+        ("HTTP/1.0", "Connection: keep-alive, close\r\n", false),
+        ("HTTP/1.0", "Connection: close\r\nConnection: keep-alive\r\n", false),
+        ("HTTP/1.0", "Connection: x\r\n", false),
+        ("HTTP/1.0", "Keep-Alive: timeout=5\r\n", false),
+    ] {
+        let head = head_of(&with_lines(version, &format!("Host: a\r\n{}", lines)), Limits::default());
+        assert_eq!(head.keeps_alive, keeps_alive, "{} {:?}", version, lines);
+    }
+}
+
+fn expectations() {
+    for (version, lines, expects_continue) in [
+        ("HTTP/1.1", "Expect: 100-continue\r\nContent-Length: 5\r\n", true),
+        ("HTTP/1.1", "Transfer-Encoding: chunked\r\nExpect: 100-Continue\r\n", true),
+        ("HTTP/1.1", "Content-Length: 5\r\n", false),
+        // Nothing is held back that a 100 could call for.
+        ("HTTP/1.1", "Expect: 100-continue\r\n", false),
+        ("HTTP/1.1", "Expect: 100-continue\r\nContent-Length: 0\r\n", false),
+        // RFC 9110, section 10.1.1: a server ignores it in HTTP/1.0.
+        ("HTTP/1.0", "Expect: 100-continue\r\nContent-Length: 5\r\n", false),
+    ] {
+        let head = head_of(&with_lines(version, &format!("Host: a\r\n{}", lines)), Limits::default());
+        assert_eq!(head.expects_continue, expects_continue, "{} {:?}", version, lines);
+    }
+    for value in ["200-ok", "100-continue, x", "x, 100-continue", "100-continue=1", "100", "100-continued"] {
+        for (version, length) in [("HTTP/1.1", ""), ("HTTP/1.1", "Content-Length: 5\r\n"), ("HTTP/1.0", "")] {
+            let bytes = with_lines(version, &format!("Host: a\r\nExpect: {}\r\n{}", value, length));
+            assert_eq!(refusal_of(&bytes, Limits::default()), Fault::Expectation, "{:?}", value);
+        }
+    }
+}
+
+fn upgrade_offers() {
+    for (version, lines, upgrades) in [
+        ("HTTP/1.1", "Connection: upgrade\r\nUpgrade: websocket\r\n", vec!["websocket"]),
+        ("HTTP/1.1", "Upgrade: a/1, b ,c\r\nConnection: keep-alive, Upgrade\r\n", vec!["a/1", "b", "c"]),
+        ("HTTP/1.1", "Connection: x\r\nConnection: UPGRADE\r\nUpgrade: b\r\nUpgrade: , a\r\n", vec!["b", "a"]),
+        ("HTTP/1.1", "Connection: upgrade\r\n", vec![]),
+        ("HTTP/1.1", "Upgrade: websocket\r\n", vec![]),
+        ("HTTP/1.1", "Connection: keep-alive, upgrades\r\nUpgrade: websocket\r\n", vec![]),
+        // RFC 9110, section 7.8: a server ignores it in HTTP/1.0.
+        ("HTTP/1.0", "Connection: upgrade\r\nUpgrade: websocket\r\n", vec![]),
+        ("HTTP/1.1", "Connection: upgrade\r\nUpgrade: websocket\r\nContent-Length: 5\r\n", vec![]),
+        ("HTTP/1.1", "Connection: upgrade\r\nUpgrade: websocket\r\nTransfer-Encoding: chunked\r\n", vec![]),
+    ] {
+        let head = head_of(&with_lines(version, &format!("Host: a\r\n{}", lines)), Limits::default());
+        assert_eq!(head.upgrades, upgrades, "{} {:?}", version, lines);
+    }
+}
+
+fn untouched() {
+    let mut decoder = Decoder::new(Limits::default());
+    assert!(decoder.is_untouched());
+    // What is fed, and whether the decoder is untouched once it has read it.
+    for (bytes, is_untouched) in [
+        ("", true),
+        ("\r", false),
+        ("\n", true),
+        ("G", false),
+        ("ET / HTTP/1.1\r\n", false),
+        ("Host: a\r\n", false),
+        ("Content-Length: 2\r\n\r\n", false),
+        ("b", false),
+        ("b", true),
+        ("\r\n", true),
+        ("GET / HTTP/1.1\r\nHost: a\r\n\r\n", true),
+        ("GET / HTTP/1.1\r\nHost: a\r\n\r\nG", false),
+    ] {
+        decoder.feed(bytes.as_bytes());
+        assert_eq!(decoder.is_untouched(), is_untouched && bytes.is_empty(), "{:?} is not read yet", bytes);
+        while decoder.next().unwrap() != Event::NeedMore {}
+        assert_eq!(decoder.is_untouched(), is_untouched, "{:?}", bytes);
+    }
+}
+
+fn lawful_traits() {
+    let limits = |body: u64| Limits { body, ..Limits::default() };
+    assert!(lawful::holds_laws(&limits(1), &limits(1), &limits(2)));
+    let decoder = |body: u64| Decoder::new(limits(body));
+    assert!(lawful::holds_laws(&decoder(1), &decoder(1), &decoder(2)));
+    let head = |path: &str| plain_head(path, None);
+    assert!(lawful::holds_laws(&head("/a"), &head("/a"), &head("/b")));
+}

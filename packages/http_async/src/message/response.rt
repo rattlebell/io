@@ -1,0 +1,31 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use super::error::MessageError;
+use super::headers::Headers;
+use super::status::Status;
+
+/// A response with a body of the type `B`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Response<B> {
+    /// How the request went.
+    pub status: Status,
+    /// The headers beside those the server writes itself.
+    pub headers: Headers,
+    /// The body.
+    pub body: B,
+}
+
+impl<B> Response<B> {
+    /// A response without headers.
+    pub fn new(status: Status, body: B) -> Response<B> {
+        Response { status, headers: Headers::new(), body }
+    }
+
+    /// The same response with one more header, as `Headers::append` adds it.
+    pub fn with_header(mut self, name: &str, value: impl AsRef<[u8]>) -> Result<Response<B>, MessageError> {
+        self.headers.append(name, value)?;
+        Ok(self)
+    }
+}
