@@ -1,0 +1,196 @@
+//! The other half of the exchange: RSA keys, and the decryption of a password by RFC 8017, section 7.1.2. It shares no
+//! code with the package.
+
+use rattlebell__base64::encode;
+use rattlebell__modular::Modulus;
+
+/// How many bytes a SHA-1 digest has.
+const DIGEST_BYTES: usize = 20;
+
+/// An RSA key pair with the exponent 65537. The two numbers are big-endian in hexadecimal digits.
+///
+/// All of them were made once with python3 `cryptography`: `rsa.generate_private_key(65537, bits)`, and `public_bytes`
+/// with `Encoding.PEM` and `PublicFormat.SubjectPublicKeyInfo`. They are public with this file and there for tests
+/// alone.
+pub struct PrivateKey {
+    pub pem: &'static str,
+    pub modulus: &'static str,
+    private_exponent: &'static str,
+}
+
+pub const KEY_2048: PrivateKey = PrivateKey {
+    pem: "\
+-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtUe9fAlN/e+loswYa77+
+EMXHDN+zYATKi7bDoQItxaTMHw73eB+Nar1NkDBdqeK9xhAJPCvseyrQTnyetBUv
+nLVa64mR7A0UacFKkALTIiFvvGtkFLbJtp/3aUr2kAJBuKaPhfXN6nTH05YdAYBX
+3NESfR+BWGEpmI/SetDnADyy8S5oI6VXndnXyIBXXguszk9qv963XWRqz1/PYw1S
+KnCmjngz8d4M+Hx7+iB8WuqFnzI0t0eUkGYUCfmrB0FydbUSoLiZ+adKt98uMMmG
+/3eW1bBLHfvuIVhT9Qqf3NGsA0+lnrQMKq8ukh5pti4sW3lbNI6tvREo3HQNuArC
+zQIDAQAB
+-----END PUBLIC KEY-----
+",
+    modulus: "b547bd7c094dfdefa5a2cc186bbefe10c5c70cdfb36004ca8bb6c3a1022dc5a4cc1f0ef7781f8d6abd4d90305da9e2bd\
+        c610093c2bec7b2ad04e7c9eb4152f9cb55aeb8991ec0d1469c14a9002d322216fbc6b6414b6c9b69ff7694af6900241\
+        b8a68f85f5cdea74c7d3961d018057dcd1127d1f81586129988fd27ad0e7003cb2f12e6823a5579dd9d7c880575e0bac\
+        ce4f6abfdeb75d646acf5fcf630d522a70a68e7833f1de0cf87c7bfa207c5aea859f3234b7479490661409f9ab074172\
+        75b512a0b899f9a74ab7df2e30c986ff7796d5b04b1dfbee215853f50a9fdcd1ac034fa59eb40c2aaf2e921e69b62e2c\
+        5b795b348eadbd1128dc740db80ac2cd",
+    private_exponent: "1bca6ebb183613aaec8aa39d4ecf4de5c65c389606cabe914a8fef37bcbcc5a2f903fde8644afa04161750f689356524\
+        50bbde9e91e144149130a71c31615a163d1b3e26adef312622fc55f0f3ede83a96059db50f13e2a293ad7b3fd9c2c405\
+        cd480392b6d7258d57a1114f4b0ea0e9a247a254f520566ce90d8b67f6a4a33d6811af9ca843e55201c2430df44952b5\
+        7b49aa9bf0debc34e34b07d73defecf13ae575cadd55f6ab9ad25a28ba0eee6b875dbf8a401093468caa393063cd6458\
+        00b795d55720222b56b298505a2d051f4d667465aa09d728de9a1f5f731ab20ce59054ae36fb710c512dfd4590d94fc3\
+        fff4d7d7c20c3f4660b13806ace57585",
+};
+
+pub const KEY_3072: PrivateKey = PrivateKey {
+    pem: "\
+-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEApv0fCZoEW4p+aQQpEZtf
+S7KYfp9KKPShVIP0BARORV4BTLgCSc7o7Dw/Kwf2LuzLJtJvJOUbf7TgO3a4wDeP
+aiTqVer07SomJu78YqkNfUM2ensJUd8Ndi8kW0pI0cG/7/OwMieuYWHmGvZ/WsNu
+xVhrqfmL4G9h9L9FWeaj7NeCsSo36XyaZsYbnhvWCirKhb+ne9TNLBnc2egGsVzw
+88RRaAo2kft2t226A6AFh7CUTcCl6HOIoKmW0Qp+EGew4OxGGLDtlpmxM1CebqB1
+cPKZNvPEjnQoVsuJqah607jvy87d7LUoaPOh8bH3hvcuh0FUzxHv7kuRMrKy8qur
+cE2woxSOJvlOT3+YrYJd5LYwsVn1nprXcoQQsMbAXaNx88B18u7ZqSuWbvMpHtma
+ihZ+ws7Q/BnQdpoGNwmuPewx6APATXbrSb4pTwMLZ3j+PrlDtaURSrzG/JG7wRfs
+jyN0q6oDZv80egWQmSoU5bTSsq+zqtOEWjzU6BXWcs+dAgMBAAE=
+-----END PUBLIC KEY-----
+",
+    modulus: "a6fd1f099a045b8a7e690429119b5f4bb2987e9f4a28f4a15483f404044e455e014cb80249cee8ec3c3f2b07f62eeccb\
+        26d26f24e51b7fb4e03b76b8c0378f6a24ea55eaf4ed2a2626eefc62a90d7d43367a7b0951df0d762f245b4a48d1c1bf\
+        eff3b03227ae6161e61af67f5ac36ec5586ba9f98be06f61f4bf4559e6a3ecd782b12a37e97c9a66c61b9e1bd60a2aca\
+        85bfa77bd4cd2c19dcd9e806b15cf0f3c451680a3691fb76b76dba03a00587b0944dc0a5e87388a0a996d10a7e1067b0\
+        e0ec4618b0ed9699b133509e6ea07570f29936f3c48e742856cb89a9a87ad3b8efcbceddecb52868f3a1f1b1f786f72e\
+        874154cf11efee4b9132b2b2f2abab704db0a3148e26f94e4f7f98ad825de4b630b159f59e9ad7728410b0c6c05da371\
+        f3c075f2eed9a92b966ef3291ed99a8a167ec2ced0fc19d0769a063709ae3dec31e803c04d76eb49be294f030b6778fe\
+        3eb943b5a5114abcc6fc91bbc117ec8f2374abaa0366ff347a0590992a14e5b4d2b2afb3aad3845a3cd4e815d672cf9d",
+    private_exponent: "0058984e1f40d78f02cffc1e54628c27c30abe1426ca3ade2170d0fef7d97588d804c6386c6c17bf454d685abe7a0c34\
+        83261edac69ceba7ba33ab0fa42c5704c8e74cfec87ba9c6178a1078324db5882460cc1ab1bbb5002f6178164037bda4\
+        0495c0e20c9580f83bef627109c5026af05b147ad9bd2eccc4c7308eed1a67a749afa885fda4109323985321064848e5\
+        c67ad40635914cdbc6b85c7646cd9c0af149d254a08441018dbab185ace6b0518d424622c1e31b1fb41db36f903cf689\
+        79c498f2a10adf027eab3d3b7c6f421f50e47db5027e133138648db9e8671efaedc61f3cf416f371464ab0cd3c223bcd\
+        14583181c4a14f3697c4523abfaa9d8327f3409d2ca8889fc3b7ee09e92efa71b2bd17ab172c559461e8ae60f0fd92ea\
+        872ba95f78e1d06adca158cb084f483cb07adac0cef4bc897f6d90de4fa81560087507a3c2ecc3e8a92a01f1d96a4743\
+        89fe97628d4047c1b105e2b5fc7948d35c0b35151d8b50143af0db2367d0afc217d4fdf8e552aca8dcbc69f08f059d69",
+};
+
+/// The public half of a key of 1024 bits, too short for a password.
+pub const PEM_1024: &str = "\
+-----BEGIN PUBLIC KEY-----
+MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDVBELogfsVla4OObkvrbqfZ2PB
+nlldqd9sTlsWCuLVADJi9jiIBcQAI6HkYIUCA+8fGByMLEH015GC6Ml/NhemEdmN
+E/fwhsNBY7F//dDUFv1YFcyRkRhgf6HLDmISjN8MMb6O7YQAq+6yDLcGtvmg/s+7
+EIk9+HV5FC2RpjiKgQIDAQAB
+-----END PUBLIC KEY-----
+";
+
+/// Names the modulus of a key.
+struct Key;
+
+impl PrivateKey {
+    /// The password a client encrypted under this key for a server that sent `nonce`, with the NUL behind it.
+    pub fn decrypt(&self, encrypted: &[u8], nonce: &[u8; 20]) -> Vec<u8> {
+        let modulus_bytes = from_hex(self.modulus);
+        assert_eq!(encrypted.len(), modulus_bytes.len());
+        let modulus = Modulus::<Key, 48>::from_be_bytes(&modulus_bytes).unwrap();
+        let number = modulus.residue(encrypted).unwrap();
+        let encoded = modulus.to_be_bytes(&modulus.power(&number, &from_hex(self.private_exponent)));
+        let (zeros, encoded) = encoded.split_at(encoded.len() - modulus_bytes.len());
+        assert!(zeros.iter().all(|byte| *byte == 0));
+
+        let (masked_seed, masked_block) = encoded[1..].split_at(DIGEST_BYTES);
+        let seed = masked(masked_seed, masked_block);
+        let block = masked(masked_block, &seed);
+        let (label_hash, rest) = block.split_at(DIGEST_BYTES);
+        assert_eq!((encoded[0], label_hash), (0, sha1(b"").as_slice()));
+        let one = rest.iter().position(|byte| *byte != 0).unwrap();
+        assert_eq!(rest[one], 1);
+        rest[one + 1..].iter().zip(nonce.iter().cycle()).map(|(byte, mask)| byte ^ mask).collect()
+    }
+}
+
+/// The PEM text of a key with the big-endian numbers `modulus` and `exponent`, whatever they are.
+pub fn pem_of(modulus: &[u8], exponent: &[u8]) -> String {
+    // rsaEncryption and NULL.
+    let algorithm = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00];
+    pem_with(&algorithm, modulus, exponent)
+}
+
+/// `pem_of` with the elements `algorithm` in place of those of RSA.
+pub fn pem_with(algorithm: &[u8], modulus: &[u8], exponent: &[u8]) -> String {
+    let key = element(0x30, &[integer(modulus), integer(exponent)].concat());
+    let info = [element(0x30, algorithm), element(0x03, &[&[0], key.as_slice()].concat())].concat();
+    in_pem(&element(0x30, &info))
+}
+
+/// `der` as a block of one long line.
+pub fn in_pem(der: &[u8]) -> String {
+    format!("-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n", encode(der))
+}
+
+pub fn from_hex(digits: &str) -> Vec<u8> {
+    let pairs = (0..digits.len()).step_by(2);
+    pairs.map(|start| u8::from_str_radix(&digits[start..start + 2], 16).unwrap()).collect()
+}
+
+fn integer(magnitude: &[u8]) -> Vec<u8> {
+    // A zero byte before a first bit that is set, which would make the number a negative one.
+    let sign: &[u8] = if magnitude[0] & 0x80 != 0 { &[0] } else { &[] };
+    element(0x02, &[sign, magnitude].concat())
+}
+
+fn element(tag: u8, contents: &[u8]) -> Vec<u8> {
+    let length = (contents.len() as u32).to_be_bytes();
+    let header = match contents.len() {
+        0..=0x7f => vec![tag, length[3]],
+        0x80..=0xff => vec![tag, 0x81, length[3]],
+        _ => vec![tag, 0x82, length[2], length[3]],
+    };
+    [header.as_slice(), contents].concat()
+}
+
+/// `bytes` XORed with the mask MGF1 makes of `seed`.
+fn masked(bytes: &[u8], seed: &[u8]) -> Vec<u8> {
+    let count = bytes.len().div_ceil(DIGEST_BYTES) as u32;
+    let mask = (0..count).flat_map(|counter| sha1(&[seed, &counter.to_be_bytes()].concat()));
+    bytes.iter().zip(mask).map(|(byte, mask)| byte ^ mask).collect()
+}
+
+/// The digest of `message` by FIPS 180-4, section 6.1.
+pub fn sha1(message: &[u8]) -> [u8; DIGEST_BYTES] {
+    let mut padded = message.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&(8 * message.len() as u64).to_be_bytes());
+    let mut state: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    for chunk in padded.chunks(64) {
+        let mut words: Vec<u32> = chunk.chunks(4).map(|word| u32::from_be_bytes(word.try_into().unwrap())).collect();
+        for index in 16..80 {
+            let mixed = words[index - 3] ^ words[index - 8] ^ words[index - 14] ^ words[index - 16];
+            words.push(mixed.rotate_left(1));
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = state;
+        for (index, word) in words.iter().enumerate() {
+            let (choice, constant): (u32, u32) = match index {
+                0..=19 => (b & c | !b & d, 0x5a827999),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                40..=59 => (b & c | b & d | c & d, 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let sum = [choice, e, constant, *word].iter().fold(a.rotate_left(5), |sum, part| sum.wrapping_add(*part));
+            (a, b, c, d, e) = (sum, a, b.rotate_left(30), c, d);
+        }
+        for (part, change) in state.iter_mut().zip([a, b, c, d, e]) {
+            *part = part.wrapping_add(change);
+        }
+    }
+    let mut digest = [0; DIGEST_BYTES];
+    for (place, part) in digest.chunks_mut(4).zip(state) {
+        place.copy_from_slice(&part.to_be_bytes());
+    }
+    digest
+}

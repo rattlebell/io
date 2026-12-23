@@ -1,3 +1,554 @@
 //! The login by the public key of the server, over a connection without TLS.
 
-pub fn run() {}
+mod private_key;
+
+use std::fs;
+use std::path::PathBuf;
+
+use beasync::Handle;
+use rattlebell__mysql_async::{
+    Client, ConnectError, Error, ProtocolError, ServerKey, ServerKeyError, Settings, SetupError, SslMode,
+};
+
+use super::server::{error, ok, switch, Server, NONCE};
+use crate::runtime::{run_on_runtime, within_patience};
+use private_key::{from_hex, in_pem, pem_of, pem_with, sha1, PrivateKey, KEY_2048, KEY_3072, PEM_1024};
+
+const PASSWORD: &str = "open sesame";
+
+/// The packet by which `caching_sha2_password` says that it knows the password.
+const FAST_PATH: [u8; 2] = [1, 3];
+/// The packet by which it asks for the password itself.
+const FULL_PATH: [u8; 2] = [1, 4];
+/// The packet by which the client asks for the key.
+const KEY_REQUEST: [u8; 1] = [2];
+
+/// A nonce other than that of the greeting.
+const OTHER_NONCE: &[u8; 20] = b"ZYXWVUTSRQponmlk/.,:";
+
+const METHOD: &str = "caching_sha2_password";
+const OTHER_METHOD: &str = "mysql_native_password";
+
+pub fn run() {
+    // The example of FIPS 180, by which the decryption here is held.
+    assert_eq!(sha1(b"abc").to_vec(), from_hex("a9993e364706816aba3e25717850c26c9cd0d89d"));
+    given_key();
+    asked_key();
+    key_of_a_file();
+    passwords_of_each_length();
+    zeros_at_the_head();
+    changes_of_the_method();
+    login_without_a_key();
+    packets_out_of_place();
+    packets_with_wrong_numbers();
+    keys_of_a_server_that_are_none();
+    refusal_in_place_of_a_key();
+    texts_of_keys();
+    numbers_of_keys();
+}
+
+fn given_key() {
+    run_on_runtime(|handle| async move {
+        for key in [&KEY_2048, &KEY_3072] {
+            let server = Server::plain();
+            server.takes_login(|before, _| vec![if before == 0 { FULL_PATH.to_vec() } else { ok(0) }]);
+            let client = server.client(&handle, settings(given(key)));
+            // Both logins stand, so their packets after the login have the right numbers too.
+            for _ in 0..2 {
+                let mut connection = within_patience(&handle, "a login", client.connect()).await.unwrap();
+                connection.ping().await.unwrap();
+            }
+            let sent = sent_to(&server);
+            assert_eq!(sent.len(), 4);
+            assert_eq!(key.decrypt(&sent[1], NONCE), b"open sesame\0");
+            assert_eq!(key.decrypt(&sent[3], NONCE), b"open sesame\0");
+            assert!(sent[1] != sent[3]);
+        }
+        // `Preferred` falls back to the same.
+        let server = Server::plain();
+        server.takes_login(|before, _| vec![if before == 0 { FULL_PATH.to_vec() } else { ok(0) }]);
+        let mut preferred = settings(given(&KEY_2048));
+        preferred.ssl_mode = SslMode::Preferred;
+        try_connect(&handle, &server, preferred).await.unwrap();
+        assert_eq!(KEY_2048.decrypt(&sent_to(&server)[1], NONCE), b"open sesame\0");
+    });
+}
+
+fn asked_key() {
+    run_on_runtime(|handle| async move {
+        for key in [&KEY_2048, &KEY_3072] {
+            let server = Server::plain();
+            server.takes_login(|before, _| {
+                vec![match before {
+                    0 => FULL_PATH.to_vec(),
+                    1 => key_packet(key.pem),
+                    _ => ok(0),
+                }]
+            });
+            let client = server.client(&handle, settings(ServerKey::Asked));
+            for _ in 0..2 {
+                let mut connection = within_patience(&handle, "a login", client.connect()).await.unwrap();
+                connection.ping().await.unwrap();
+            }
+            let sent = sent_to(&server);
+            assert_eq!(sent.len(), 6);
+            assert_eq!((sent[1].as_slice(), sent[4].as_slice()), (&KEY_REQUEST[..], &KEY_REQUEST[..]));
+            assert_eq!(key.decrypt(&sent[2], NONCE), b"open sesame\0");
+            assert_eq!(key.decrypt(&sent[5], NONCE), b"open sesame\0");
+            assert!(sent[2] != sent[5]);
+        }
+        // A server that knows the password is not asked.
+        let server = Server::plain();
+        server.takes_login(|_, _| vec![FAST_PATH.to_vec(), ok(0)]);
+        try_connect(&handle, &server, settings(ServerKey::Asked)).await.unwrap();
+        assert_eq!(sent_to(&server).len(), 1);
+    });
+}
+
+fn key_of_a_file() {
+    run_on_runtime(|handle| async move {
+        let file = Scratch::new("public_key.pem", KEY_2048.pem);
+        let server = Server::plain();
+        server.takes_login(|before, _| vec![if before == 0 { FULL_PATH.to_vec() } else { ok(0) }]);
+        try_connect(&handle, &server, settings(ServerKey::File(file.0.clone()))).await.unwrap();
+        assert_eq!(KEY_2048.decrypt(&sent_to(&server)[1], NONCE), b"open sesame\0");
+
+        let set_up = |key: ServerKey| Client::new(&handle, Server::plain(), settings(key)).err();
+        let missing = set_up(ServerKey::File(PathBuf::from("/nowhere/public_key.pem")));
+        assert!(matches!(missing, Some(SetupError::KeyFile(_))), "{:?}", missing);
+        let file = Scratch::new("no_key.pem", "no key");
+        let garbage = set_up(ServerKey::File(file.0.clone()));
+        assert!(matches!(garbage, Some(SetupError::ServerKey(ServerKeyError::Malformed))), "{:?}", garbage);
+    });
+}
+
+/// A password is as long as the modulus less 42 bytes, with its NUL, and no longer.
+fn passwords_of_each_length() {
+    run_on_runtime(|handle| async move {
+        for (key, most) in [(&KEY_2048, 256 - 42 - 1), (&KEY_3072, 384 - 42 - 1)] {
+            for length in [0, 1, 19, 20, 21, most] {
+                let password = "p".repeat(length);
+                let server = Server::plain();
+                server.takes_login(|before, _| vec![if before == 0 { FULL_PATH.to_vec() } else { ok(0) }]);
+                try_connect(&handle, &server, with_password(given(key), &password)).await.unwrap();
+                assert_eq!(key.decrypt(&server.logins()[1], NONCE), [password.as_bytes(), &[0]].concat());
+            }
+            let server = Server::plain();
+            server.takes_login(|_, _| vec![FULL_PATH.to_vec()]);
+            let result = try_connect(&handle, &server, with_password(given(key), &"p".repeat(most + 1))).await;
+            let is_too_long = matches!(result, Err(ConnectError::ServerKey(ServerKeyError::PasswordTooLong)));
+            assert!(is_too_long, "{:?}", result);
+            server.wait_for(&handle, "end").await;
+            assert_eq!(server.logins().len(), 1);
+        }
+    });
+}
+
+/// What is encrypted has the length of the modulus, also where it starts with zeros. The first byte of this modulus has
+/// one bit, so about every second login gives such a one.
+fn zeros_at_the_head() {
+    run_on_runtime(|handle| async move {
+        let modulus = [&[1][..], &[0xff; 256]].concat();
+        let server = Server::plain();
+        server.takes_login(|before, _| vec![if before == 0 { FULL_PATH.to_vec() } else { ok(0) }]);
+        let client = server.client(&handle, settings(ServerKey::Pem(pem_of(&modulus, &[1, 0, 1]))));
+        for _ in 0..100 {
+            within_patience(&handle, "a login", client.connect()).await.unwrap();
+        }
+        let sent = sent_to(&server);
+        let encrypted: Vec<&Vec<u8>> = sent.iter().skip(1).step_by(2).collect();
+        assert!(encrypted.iter().all(|packet| packet.len() == modulus.len()));
+        assert!(encrypted.iter().any(|packet| packet[0] == 0));
+    });
+}
+
+fn changes_of_the_method() {
+    run_on_runtime(|handle| async move {
+        // The nonce of the switch counts, and not that of the greeting.
+        for (key, before_password) in [(given(&KEY_2048), 2), (ServerKey::Asked, 3)] {
+            let server = Server::plain();
+            server.takes_login(|before, packet| {
+                vec![match (before, packet) {
+                    (0, _) => switch(METHOD, OTHER_NONCE),
+                    (1, _) => FULL_PATH.to_vec(),
+                    (_, [2]) => key_packet(KEY_2048.pem),
+                    _ => ok(0),
+                }]
+            });
+            try_connect(&handle, &server, settings(key)).await.unwrap();
+            let sent = sent_to(&server);
+            assert_eq!(sent.len(), before_password + 1);
+            assert_eq!(KEY_2048.decrypt(&sent[before_password], OTHER_NONCE), b"open sesame\0");
+        }
+        for key in [given(&KEY_2048), ServerKey::Asked] {
+            // Another method never asks for the password, not even after a switch back, which the machine refuses.
+            for second in [FULL_PATH.to_vec(), switch(METHOD, NONCE)] {
+                let server = Server::plain();
+                server.takes_login(move |before, _| {
+                    vec![match before {
+                        0 => switch(OTHER_METHOD, OTHER_NONCE),
+                        1 => second.clone(),
+                        _ => FULL_PATH.to_vec(),
+                    }]
+                });
+                let result = try_connect(&handle, &server, settings(key.clone())).await;
+                assert!(is_unexpected(&result), "{:?}", result);
+                server.wait_for(&handle, "end").await;
+                assert_eq!(sent_to(&server).len(), 2);
+            }
+            // And the login by it goes on as ever.
+            let server = Server::plain();
+            server.takes_login(|before, _| {
+                vec![if before == 0 { switch(OTHER_METHOD, OTHER_NONCE) } else { ok(0) }]
+            });
+            try_connect(&handle, &server, settings(key)).await.unwrap();
+            assert_eq!(sent_to(&server)[1].len(), 20);
+        }
+    });
+}
+
+fn login_without_a_key() {
+    run_on_runtime(|handle| async move {
+        let server = Server::plain();
+        server.takes_login(|_, _| vec![FULL_PATH.to_vec()]);
+        let result = try_connect(&handle, &server, settings(ServerKey::Unused)).await;
+        assert!(matches!(result, Err(ConnectError::PasswordNeedsTls)), "{:?}", result);
+        server.wait_for(&handle, "end").await;
+        assert_eq!(sent_to(&server).len(), 1);
+    });
+}
+
+/// What a server says next, and how many packets it got by then. None of them is a second password.
+fn packets_out_of_place() {
+    run_on_runtime(|handle| async move {
+        let key = || key_packet(KEY_3072.pem);
+        let switched = || switch(METHOD, OTHER_NONCE);
+        let given_key = given(&KEY_2048);
+        for (source, answers, expected) in [
+            // The password is asked for again, or a key comes that nobody asked for.
+            (given_key.clone(), vec![vec![FULL_PATH.to_vec()], vec![FULL_PATH.to_vec()]], 2),
+            (given_key.clone(), vec![vec![FULL_PATH.to_vec()], vec![key()]], 2),
+            (given_key.clone(), vec![vec![FULL_PATH.to_vec()], vec![FAST_PATH.to_vec()]], 2),
+            (given_key.clone(), vec![vec![FULL_PATH.to_vec()], vec![switched()]], 2),
+            // It is asked for although the server knows it.
+            (given_key.clone(), vec![vec![FAST_PATH.to_vec(), FULL_PATH.to_vec()]], 1),
+            (ServerKey::Asked, vec![vec![FAST_PATH.to_vec(), FULL_PATH.to_vec()]], 1),
+            // Something else than the key.
+            (ServerKey::Asked, vec![vec![FULL_PATH.to_vec()], vec![ok(0)]], 2),
+            (ServerKey::Asked, vec![vec![FULL_PATH.to_vec()], vec![switched()]], 2),
+            (ServerKey::Asked, vec![vec![FULL_PATH.to_vec()], vec![vec![]]], 2),
+            // The same after the password.
+            (ServerKey::Asked, vec![vec![FULL_PATH.to_vec()], vec![key()], vec![FULL_PATH.to_vec()]], 3),
+            (ServerKey::Asked, vec![vec![FULL_PATH.to_vec()], vec![key()], vec![key()]], 3),
+        ] {
+            let server = Server::plain();
+            let script = answers.clone();
+            server.takes_login(move |before, _| script[before].clone());
+            let result = try_connect(&handle, &server, settings(source)).await;
+            assert!(is_unexpected(&result), "{:?}: {:?}", answers, result);
+            server.wait_for(&handle, "end").await;
+            assert_eq!(sent_to(&server).len(), expected, "{:?}", answers);
+        }
+    });
+}
+
+fn packets_with_wrong_numbers() {
+    run_on_runtime(|handle| async move {
+        let request = |number| [&[2, 0, 0, number], &FULL_PATH[..]].concat();
+        for key in [given(&KEY_2048), ServerKey::Asked] {
+            // The right number, in the same write as the greeting. Nothing is said to the login packet then.
+            let server = Server::plain();
+            server.sends_behind_greeting(&request(2));
+            server.takes_login(|before, packet| match (before, packet) {
+                (0, _) => vec![],
+                (_, [2]) => vec![key_packet(KEY_2048.pem)],
+                _ => vec![ok(0)],
+            });
+            try_connect(&handle, &server, settings(key.clone())).await.unwrap();
+            assert_eq!(KEY_2048.decrypt(sent_to(&server).last().unwrap(), NONCE), b"open sesame\0");
+
+            for number in [0, 1, 3, 4, 255] {
+                let server = Server::plain();
+                server.sends_behind_greeting(&request(number));
+                server.takes_login(|_, _| vec![]);
+                let result = try_connect(&handle, &server, settings(key.clone())).await;
+                assert!(is_out_of_order(&result), "{}: {:?}", number, result);
+                server.wait_for(&handle, "end").await;
+                assert!(sent_to(&server).len() < 2);
+            }
+
+            // A packet that comes before the client has said its own takes the number of that one.
+            for behind in [ok(0), key_packet(KEY_2048.pem)] {
+                let server = Server::plain();
+                let answers = vec![FULL_PATH.to_vec(), behind];
+                server.takes_login(move |before, _| if before == 0 { answers.clone() } else { vec![] });
+                let result = try_connect(&handle, &server, settings(key.clone())).await;
+                assert!(is_out_of_order(&result), "{:?}", result);
+                server.wait_for(&handle, "end").await;
+                // At most the answer to the request itself, which may have left before.
+                assert!(sent_to(&server).len() <= 2);
+            }
+
+            // One packet too many before the OK.
+            let server = Server::plain();
+            server.takes_login(|before, packet| match (before, packet) {
+                (0, _) => vec![FULL_PATH.to_vec()],
+                (_, [2]) => vec![key_packet(KEY_2048.pem)],
+                _ => vec![ok(0), ok(0)],
+            });
+            let result = try_connect(&handle, &server, settings(key)).await;
+            assert!(matches!(result, Err(ConnectError::Failed(Error::Protocol(_)))), "{:?}", result);
+        }
+    });
+}
+
+fn keys_of_a_server_that_are_none() {
+    run_on_runtime(|handle| async move {
+        let modulus = from_hex(KEY_2048.modulus);
+        for (pem, expected) in [
+            (String::new(), ServerKeyError::Malformed),
+            (String::from("\u{4}"), ServerKeyError::Malformed),
+            ("A".repeat(65_000), ServerKeyError::Malformed),
+            (KEY_2048.pem.replace("PUBLIC", "PRIVATE"), ServerKeyError::Malformed),
+            ([KEY_2048.pem, KEY_3072.pem].concat(), ServerKeyError::Malformed),
+            (String::from(PEM_1024), ServerKeyError::UnsupportedLength),
+            (pem_of(&modulus, &[1]), ServerKeyError::UnsupportedExponent),
+        ] {
+            let server = Server::plain();
+            let answer = key_packet(&pem);
+            server.takes_login(move |before, _| vec![if before == 0 { FULL_PATH.to_vec() } else { answer.clone() }]);
+            match try_connect(&handle, &server, settings(ServerKey::Asked)).await {
+                Err(ConnectError::ServerKey(error)) => assert_eq!(error, expected),
+                other => panic!("{:?}", other),
+            }
+            server.wait_for(&handle, "end").await;
+            assert_eq!(sent_to(&server).len(), 2);
+        }
+        // One that is longer than any key.
+        let server = Server::plain();
+        server.takes_login(|before, _| {
+            vec![if before == 0 { FULL_PATH.to_vec() } else { key_packet(&"A".repeat(65_536)) }]
+        });
+        let result = try_connect(&handle, &server, settings(ServerKey::Asked)).await;
+        assert!(is_protocol(&result, ProtocolError::PacketTooLarge { limit: 65_536 }), "{:?}", result);
+    });
+}
+
+/// The error of a server is told as it is, also where a key is due, and after the password.
+fn refusal_in_place_of_a_key() {
+    run_on_runtime(|handle| async move {
+        for (key, refused) in [(ServerKey::Asked, 1), (ServerKey::Asked, 2), (given(&KEY_2048), 1)] {
+            let server = Server::plain();
+            server.takes_login(move |before, packet| {
+                vec![match (before, packet) {
+                    (0, _) => FULL_PATH.to_vec(),
+                    _ if before == refused => error(1045, "28000", "Access denied for user 'app'"),
+                    _ => key_packet(KEY_2048.pem),
+                }]
+            });
+            match try_connect(&handle, &server, settings(key)).await {
+                Err(ConnectError::Refused(error)) => assert_eq!(error.code, 1045),
+                other => panic!("{:?}", other),
+            }
+        }
+    });
+}
+
+/// Which texts hold a key.
+fn texts_of_keys() {
+    run_on_runtime(|handle| async move {
+        let read = |text: &str| read_key(&handle, text);
+        let pem = KEY_2048.pem;
+        let lines: Vec<&str> = pem.lines().collect();
+        let (first, last) = (lines[0], lines[lines.len() - 1]);
+        let other_block = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        for text in [
+            String::from(pem),
+            String::from(pem.trim_end()),
+            pem.replace('\n', "\r\n"),
+            pem.replace('\n', " \t\n"),
+            format!("a key\n\n{}\nthe end", pem),
+            [other_block, pem, other_block].concat(),
+            in_pem(&der_of(pem)),
+        ] {
+            assert_eq!(read(&text), Ok(()), "{:?}", text);
+        }
+        let body = lines[1..lines.len() - 1].join("\n");
+        for text in [
+            String::from("no key"),
+            // Two blocks, and the rest of one.
+            [pem, pem].concat(),
+            format!("{}{}\n", pem, first),
+            format!("{}{}\n", pem, last),
+            format!("{}\n{}", last, pem),
+            format!("{}\n{}", first, pem),
+            // Without a line.
+            format!("{}\n{}", body, last),
+            format!("{}\n{}\n", first, body),
+            first.to_string(),
+            [first, last].join("\n"),
+            // Other lines.
+            format!(" {}", pem),
+            pem.replace("BEGIN PUBLIC", "BEGIN RSA PUBLIC"),
+            pem.replace("PUBLIC", "RSA PUBLIC"),
+            pem.replace("END PUBLIC", "END PRIVATE"),
+            pem.replace('\n', "\r"),
+            pem.replace(last, &format!("{}\n{}", other_block, last)),
+            // Base64 that is not strict.
+            pem.replace("AQAB", "AQ=AB"),
+            pem.replace("AQAB", "AQ AB"),
+            pem.replace("AQAB", "AQAB="),
+            pem.replace("AQAB", "AQA"),
+            pem.replace("AQAB", "AQ-B"),
+        ] {
+            assert_eq!(read(&text), Err(ServerKeyError::Malformed), "{:?}", text);
+        }
+        // No start of the text holds a key, up to its last line.
+        for end in 0..pem.len() - 1 {
+            assert_eq!(read(&pem[..end]), Err(ServerKeyError::Malformed), "{}", end);
+        }
+    });
+}
+
+/// Which numbers make a key, and which encodings of them.
+fn numbers_of_keys() {
+    run_on_runtime(|handle| async move {
+        let read = |text: &str| read_key(&handle, text);
+        let modulus = from_hex(KEY_2048.modulus);
+        let of_bits = |bits: usize| {
+            let mut number = vec![0xff; bits.div_ceil(8)];
+            number[0] = 0xff >> (8 * number.len() - bits);
+            number
+        };
+        assert_eq!(pem_of(&modulus, &[1, 0, 1]), in_pem(&der_of(KEY_2048.pem)));
+        for (bits, expected) in [
+            (2047, Err(ServerKeyError::UnsupportedLength)),
+            (2048, Ok(())),
+            (2049, Ok(())),
+            (8192, Ok(())),
+            (8193, Err(ServerKeyError::UnsupportedLength)),
+            (300_000, Err(ServerKeyError::UnsupportedLength)),
+        ] {
+            assert_eq!(read(&pem_of(&of_bits(bits), &[1, 0, 1])), expected, "{}", bits);
+        }
+        assert_eq!(read(PEM_1024), Err(ServerKeyError::UnsupportedLength));
+        assert_eq!(read(&pem_of(&[0], &[1, 0, 1])), Err(ServerKeyError::UnsupportedLength));
+        let mut even = modulus.clone();
+        *even.last_mut().unwrap() &= 0xfe;
+        assert_eq!(read(&pem_of(&even, &[1, 0, 1])), Err(ServerKeyError::Malformed));
+
+        for exponent in [&[3][..], &[1, 0, 1], &[0xff, 0xff, 0xff, 0xff]] {
+            assert_eq!(read(&pem_of(&modulus, exponent)), Ok(()), "{:?}", exponent);
+        }
+        for exponent in [&[0][..], &[1], &[2], &[1, 0, 0], &[1, 0, 0, 0, 1], &[0x80, 0, 0, 0, 1]] {
+            let expected = Err(ServerKeyError::UnsupportedExponent);
+            assert_eq!(read(&pem_of(&modulus, exponent)), expected, "{:?}", exponent);
+        }
+
+        // The algorithm of another key, one without its NULL, one with more, and none.
+        let rsa: [u8; 11] = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+        let mut pss = rsa;
+        pss[10] = 0x0a;
+        let with = |identifier: &[u8], parameters: &[u8]| [identifier, parameters].concat();
+        for algorithm in [with(&pss, &[5, 0]), with(&rsa, &[]), with(&rsa, &[5, 0, 5, 0]), vec![]] {
+            let text = pem_with(&algorithm, &modulus, &[1, 0, 1]);
+            assert_eq!(read(&text), Err(ServerKeyError::Malformed), "{:?}", algorithm);
+        }
+        // A byte behind the end, and any byte changed but those of the modulus, before which 33 bytes stand and behind
+        // which 5: it is a key or none, and nothing panics.
+        let der = der_of(KEY_2048.pem);
+        assert_eq!(read(&in_pem(&[&der[..], &[0]].concat())), Err(ServerKeyError::Malformed));
+        for index in (0..33).chain(der.len() - 5..der.len()) {
+            for change in [0x01, 0x80, 0xff] {
+                let mut changed = der.clone();
+                changed[index] ^= change;
+                let _ = read(&in_pem(&changed));
+            }
+        }
+    });
+}
+
+/// A file of the test, which goes with it.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str, text: &str) -> Scratch {
+        let path = std::env::temp_dir().join(format!("mysql_async-{}-{}", std::process::id(), name));
+        fs::write(&path, text).unwrap();
+        Scratch(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn given(key: &PrivateKey) -> ServerKey {
+    ServerKey::Pem(String::from(key.pem))
+}
+
+/// Those of a login without TLS by `PASSWORD`.
+fn settings(key: ServerKey) -> Settings {
+    with_password(key, PASSWORD)
+}
+
+fn with_password(key: ServerKey, password: &str) -> Settings {
+    let mut settings = Server::settings();
+    settings.ssl_mode = SslMode::Disabled;
+    settings.password = password.into();
+    settings.server_key = key;
+    settings
+}
+
+/// The packet by which a server gives its key.
+fn key_packet(pem: &str) -> Vec<u8> {
+    [&[1], pem.as_bytes()].concat()
+}
+
+/// The bytes in the block of `pem`.
+fn der_of(pem: &str) -> Vec<u8> {
+    let body: String = pem.lines().filter(|line| !line.starts_with('-')).collect();
+    rattlebell__base64::decode(&body).unwrap()
+}
+
+/// Whether a client takes `text` as the key of its server.
+fn read_key(handle: &Handle, text: &str) -> Result<(), ServerKeyError> {
+    match Client::new(handle, Server::plain(), settings(ServerKey::Pem(String::from(text)))) {
+        Ok(_) => Ok(()),
+        Err(SetupError::ServerKey(error)) => Err(error),
+        Err(other) => panic!("{:?}", other),
+    }
+}
+
+/// The packets of the logins at `server`, none of which holds `PASSWORD`, or that XORed with a nonce.
+fn sent_to(server: &Server) -> Vec<Vec<u8>> {
+    let sent = server.logins();
+    let part = &PASSWORD.as_bytes()[5..];
+    for packet in &sent {
+        assert!(!packet.windows(part.len()).any(|window| window == part));
+        for nonce in [NONCE, OTHER_NONCE] {
+            let masked: Vec<u8> = PASSWORD.bytes().zip(nonce).map(|(byte, mask)| byte ^ mask).collect();
+            assert!(!packet.windows(masked.len()).any(|window| window == masked));
+        }
+    }
+    sent
+}
+
+async fn try_connect(handle: &Handle, server: &Server, settings: Settings) -> Result<(), ConnectError> {
+    let client = server.client(handle, settings);
+    within_patience(handle, "the end of a login", client.connect()).await.map(|_| ())
+}
+
+fn is_protocol(result: &Result<(), ConnectError>, expected: ProtocolError) -> bool {
+    matches!(result, Err(ConnectError::Failed(Error::Protocol(error))) if *error == expected)
+}
+
+fn is_unexpected(result: &Result<(), ConnectError>) -> bool {
+    is_protocol(result, ProtocolError::UnexpectedPacket)
+}
+
+fn is_out_of_order(result: &Result<(), ConnectError>) -> bool {
+    matches!(result, Err(ConnectError::Failed(Error::Protocol(ProtocolError::OutOfOrder { .. }))))
+}
