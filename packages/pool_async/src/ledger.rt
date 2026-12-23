@@ -1,0 +1,170 @@
+#![dialect(Rust)]
+
+//! Who gets a connection, when, and when one is too old, as decisions over values: `Ledger` is told what happened and
+//! answers with the `Moves` that follow. It asks no clock, so a time is the `Duration` since some fixed start, such as
+//! that of the pool.
+
+use std::collections::VecDeque;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::time::Duration;
+
+use crate::limits::Limits;
+
+/// A connection and the time it was opened at, which it keeps from one holder to the next.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Aged<C> {
+    /// The connection.
+    pub connection: C,
+    /// When it was opened.
+    pub opened_at: Duration,
+}
+
+/// What a waiter gets, each with a place under `Limits::connections`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Grant<C> {
+    /// A connection that lay idle or just came back.
+    Idle(Aged<C>),
+    /// The leave to open one.
+    Place,
+}
+
+/// What follows from a change of the ledger. Whoever made the change carries it out.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Moves<W, C> {
+    /// Who is served, in the order of the line. Each owes the ledger one `give_back` or one `free_place`.
+    pub grants: Vec<(W, Grant<C>)>,
+    /// What has to be closed. Each owes the ledger one `free_place` once it is closed.
+    pub closing: Vec<C>,
+    /// Who gets nothing, since the pool is closed.
+    pub refused: Vec<W>,
+}
+
+/// The places, the idle connections, and the line of a pool. `W` is what waits, and `C` what is pooled.
+///
+/// Every change ends in one rule, `settle`, so between two changes nobody waits while a connection lies idle or a place
+/// is free.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ledger<W, C> {
+    limits: Limits,
+    /// The places in use: connections that are lent out, idle, being opened, or being closed.
+    taken: usize,
+    /// In the order they came back, the latest at the end.
+    idle: VecDeque<Idle<C>>,
+    /// In the order they came, so sorted by the ticket.
+    line: VecDeque<(u64, W)>,
+    next_ticket: u64,
+    is_closed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Idle<C> {
+    aged: Aged<C>,
+    since: Duration,
+}
+
+impl<W, C> Ledger<W, C> {
+    /// The ledger of a pool that has no connection yet.
+    pub fn new(limits: Limits) -> Ledger<W, C> {
+        Ledger {
+            limits,
+            taken: 0,
+            idle: VecDeque::new(),
+            line: VecDeque::new(),
+            next_ticket: 0,
+            is_closed: false,
+        }
+    }
+
+    /// Puts `waiter` at the end of the line, and gives the ticket it can leave with.
+    pub fn join(&mut self, waiter: W, now: Duration) -> (u64, Moves<W, C>) {
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.line.push_back((ticket, waiter));
+        (ticket, self.settle(now))
+    }
+
+    /// Takes the waiter with `ticket` out of the line, or gives `None` where it was served or refused before.
+    pub fn leave(&mut self, ticket: u64) -> Option<W> {
+        let index = self.line.binary_search_by_key(&ticket, |(other, _)| *other).ok()?;
+        self.line.remove(index).map(|(_, waiter)| waiter)
+    }
+
+    /// Takes a lent connection back, to be closed where it is not good any more.
+    pub fn give_back(&mut self, aged: Aged<C>, is_good: bool, now: Duration) -> Moves<W, C> {
+        if is_good {
+            self.idle.push_back(Idle { aged, since: now });
+            return self.settle(now);
+        }
+        let mut moves = self.settle(now);
+        moves.closing.push(aged.connection);
+        moves
+    }
+
+    /// Takes back a place without a connection: one was closed, or none was opened.
+    pub fn free_place(&mut self, now: Duration) -> Moves<W, C> {
+        self.taken = self.taken.saturating_sub(1);
+        self.settle(now)
+    }
+
+    /// The one rule. Idle connections past their life or their idle time are closed. Then the line is served from its
+    /// front, by the connection that came back last, else by a free place. Then idle connections over the limit are
+    /// closed, those that have lain longest first. In a closed ledger every idle connection is closed and every waiter
+    /// refused.
+    pub fn settle(&mut self, now: Duration) -> Moves<W, C> {
+        let mut moves = Moves { grants: Vec::new(), closing: Vec::new(), refused: Vec::new() };
+        if self.is_closed {
+            moves.closing.extend(self.idle.drain(..).map(|idle| idle.aged.connection));
+            moves.refused.extend(self.line.drain(..).map(|(_, waiter)| waiter));
+            return moves;
+        }
+        let mut index = 0;
+        while index < self.idle.len() {
+            if self.ends_at(&self.idle[index]) <= now {
+                moves.closing.extend(self.idle.remove(index).map(|idle| idle.aged.connection));
+            } else {
+                index += 1;
+            }
+        }
+        while !self.line.is_empty() {
+            let Some(grant) = self.next_grant() else { break };
+            moves.grants.extend(self.line.pop_front().map(|(_, waiter)| (waiter, grant)));
+        }
+        while self.idle.len() > self.limits.idle {
+            moves.closing.extend(self.idle.pop_front().map(|idle| idle.aged.connection));
+        }
+        moves
+    }
+
+    /// Closes the ledger for good. A connection that is lent out then is closed when it comes back.
+    pub fn close(&mut self, now: Duration) -> Moves<W, C> {
+        self.is_closed = true;
+        self.settle(now)
+    }
+
+    /// Whether the ledger is closed and the last connection gone.
+    pub fn is_over(&self) -> bool {
+        self.is_closed && self.taken == 0
+    }
+
+    /// When the next idle connection is to be closed, so when to call `settle` at the latest. `None` where none lies
+    /// idle, and `Duration::MAX` where none ever ends.
+    pub fn next_end(&self) -> Option<Duration> {
+        self.idle.iter().map(|idle| self.ends_at(idle)).min()
+    }
+
+    fn next_grant(&mut self) -> Option<Grant<C>> {
+        if let Some(idle) = self.idle.pop_back() {
+            return Some(Grant::Idle(idle.aged));
+        }
+        if self.taken >= self.limits.connections {
+            return None;
+        }
+        self.taken += 1;
+        Some(Grant::Place)
+    }
+
+    fn ends_at(&self, idle: &Idle<C>) -> Duration {
+        let end_of_life = idle.aged.opened_at.saturating_add(self.limits.life);
+        idle.since.saturating_add(self.limits.idle_time).min(end_of_life)
+    }
+}

@@ -15,6 +15,9 @@
     "rattlebell__net_async": {
       "path": "../packages/net_async"
     },
+    "rattlebell__pool_async": {
+      "path": "../packages/pool_async"
+    },
     "rattlebell__rand": "^0.1.0",
     "rattlebell__secure_random": {
       "path": "../packages/secure_random"
