@@ -9,15 +9,23 @@
   "minimumReleaseAgeExclude": ["rattlebell__*", "beasync"],
   "dependencies": {
     "beasync": "0.1.0",
+    "rattlebell__base64": "^0.1.0",
     "rattlebell__http_async": {
       "path": "../packages/http_async"
     },
+    "rattlebell__modular": "^0.1.0",
     "rattlebell__net_async": {
       "path": "../packages/net_async"
     },
     "rattlebell__rand": "^0.1.0",
     "rattlebell__secure_random": {
       "path": "../packages/secure_random"
-    }
+    },
+    "rattlebell__sha2": "^0.1.0",
+    "rattlebell__tls_async": {
+      "path": "../packages/tls_async"
+    },
+    "rattlebell__tls_keys": "^0.1.0",
+    "rattlebell__x25519": "^0.1.0"
   }
 }

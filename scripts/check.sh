@@ -3,8 +3,9 @@
 # argument: the tests of the release scripts in scripts/release pass; every package is wired into the
 # test program, depends on nothing but packages of the scope rattlebell and beasync at its one version,
 # carries the root LICENSE and proofs/Lib.antt, and passes the local rules of a publish; then each example
-# pins the toolchain of the test program and builds, and the test program builds and runs. Exit 0 is a
-# pass. scripts/check-verified-build.sh is the other check.
+# pins the toolchain of the test program and builds, and the test program builds and runs, on x86-64 Linux
+# beside the server of scripts/with-tls-peer.sh. Exit 0 is a pass. scripts/check-verified-build.sh is the
+# other check.
 set -eu
 
 # Without the CDPATH of the caller, under which cd may find another folder and print it.
@@ -104,11 +105,12 @@ for dir in "$root"/examples/*/ "$root"/tests/; do
   "$bell" build
 done
 
-# The tests reach no host but the loopback interface, which stands without a network too.
+# The tests reach no host but the loopback interface, which stands without a network too. The image of the container has
+# no openssl, so there the test program says that it leaves that server out.
 step="run the test program"
 build="$root/tests/.rattlebell/build"
 if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
-  "$build/io_tests"
+  "$root/scripts/with-tls-peer.sh" "$build/io_tests"
 else
   docker run --rm --platform linux/amd64 --network none \
     --volume "$build:/build:ro" "$runner_image" /build/io_tests

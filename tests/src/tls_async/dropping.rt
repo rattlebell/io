@@ -1,0 +1,153 @@
+//! Calls that are dropped before they are ready. Every pipe here holds a few bytes, so a record takes many polls, and
+//! each poll that is not ready ends its call: whatever a call keeps to itself is lost, and the other side sees it.
+
+use beasync::{join, Handle};
+use rattlebell__net_async::{is_quiet, Socket};
+
+use super::harness::{connected, poll_once, run_test, sample, until_one_is_ready, ROOMY};
+use super::server::ALERT;
+
+const CAPACITIES: [usize; 4] = [1, 3, 21, 100];
+
+pub fn run() {
+    run_test(dropped_reads);
+    run_test(dropped_writes_and_flushes);
+    run_test(dropped_writes_have_written_nothing);
+    run_test(dropped_shutdowns);
+    run_test(both_ways_at_once);
+    run_test(quiet_connections);
+}
+
+async fn dropped_reads(handle: Handle) {
+    for capacity in CAPACITIES {
+        let (stream, mut server) = connected(&handle, capacity).await;
+        let sent = sample(3000);
+        let sending = async {
+            // Records of many lengths, and some between them that bring no data.
+            for part in sent.chunks(170) {
+                server.writer.send_data(part).await;
+                let update = server.writer.seal_key_update(false);
+                server.writer.send_raw(&update).await;
+                let ticket = server.writer.seal_ticket();
+                server.writer.send_raw(&ticket).await;
+            }
+            server.writer.close_notify().await;
+        };
+        let reading = async {
+            let mut received = Vec::new();
+            loop {
+                let mut buffer = [0; 50];
+                match poll_once(stream.read(&mut buffer)).await {
+                    Some(Ok(0)) => return received,
+                    Some(count) => received.extend_from_slice(&buffer[..count.unwrap()]),
+                    None => beasync::yield_now().await,
+                }
+            }
+        };
+        let (received, _) = join(reading, sending).await;
+        assert!(received == sent, "through {} bytes", capacity);
+    }
+}
+
+async fn dropped_writes_and_flushes(handle: Handle) {
+    for capacity in CAPACITIES {
+        let (stream, mut server) = connected(&handle, capacity).await;
+        let sent = sample(3000);
+        let writing = async {
+            for (index, part) in sent.chunks(170).enumerate() {
+                assert_eq!(until_one_is_ready(|| stream.write(part)).await.unwrap(), part.len());
+                // The next write sends the record too, where no flush stands between the two.
+                if index % 3 == 0 {
+                    until_one_is_ready(|| stream.flush()).await.unwrap();
+                }
+            }
+            until_one_is_ready(|| stream.flush()).await.unwrap();
+        };
+        // The server opens each record under the next number, so it takes none twice and none in parts.
+        let (_, received) = join(writing, server.reader.data(sent.len())).await;
+        assert!(received == sent, "through {} bytes", capacity);
+    }
+}
+
+async fn dropped_writes_have_written_nothing(handle: Handle) {
+    let (stream, mut server) = connected(&handle, 1).await;
+    stream.write(b"kept").await.unwrap();
+    for _ in 0..10 {
+        // The record of the first call is still on its way.
+        assert!(poll_once(stream.write(b"lost")).await.is_none());
+    }
+    let taking = async { (server.reader.data(4).await, server.reader.next().await) };
+    let (result, taken) = join(stream.shutdown(), taking).await;
+    result.unwrap();
+    assert_eq!(taken, (b"kept".to_vec(), Some((ALERT, vec![1, 0]))));
+}
+
+/// The call is dropped within the record that is left and within the close_notify.
+async fn dropped_shutdowns(handle: Handle) {
+    for capacity in CAPACITIES {
+        let (stream, mut server) = connected(&handle, capacity).await;
+        stream.write(b"last").await.unwrap();
+        let shutting = until_one_is_ready(|| stream.shutdown());
+        let taking = async {
+            let last = server.reader.data(4).await;
+            (last, server.reader.next().await, server.reader.next().await)
+        };
+        let (result, taken) = join(shutting, taking).await;
+        result.unwrap();
+        assert_eq!(taken, (b"last".to_vec(), Some((ALERT, vec![1, 0])), None));
+    }
+}
+
+async fn both_ways_at_once(handle: Handle) {
+    let (stream, mut server) = connected(&handle, 5).await;
+    let (up, down) = (sample(2000), sample(1500));
+    let client = async {
+        let mut left = &up[..];
+        let mut received = Vec::new();
+        while !left.is_empty() || received.len() < down.len() {
+            // One poll of each call, which both start anew each time.
+            if let Some(count) = poll_once(stream.write(&left[..left.len().min(70)])).await {
+                left = &left[count.unwrap()..];
+            }
+            if left.is_empty() {
+                if let Some(result) = poll_once(stream.flush()).await {
+                    result.unwrap();
+                }
+            }
+            let mut buffer = [0; 50];
+            if let Some(count) = poll_once(stream.read(&mut buffer)).await {
+                received.extend_from_slice(&buffer[..count.unwrap()]);
+            }
+            beasync::yield_now().await;
+        }
+        until_one_is_ready(|| stream.flush()).await.unwrap();
+        received
+    };
+    let (reader, writer) = (&mut server.reader, &mut server.writer);
+    let peer = join(reader.data(up.len()), writer.send_data(&down));
+    let (received, (taken, _)) = join(client, peer).await;
+    assert!(received == down && taken == up);
+}
+
+/// `is_quiet` drops a read after one poll. It sees through tickets, which bring no data, to what stands behind them.
+async fn quiet_connections(handle: Handle) {
+    let (stream, mut server) = connected(&handle, ROOMY).await;
+    assert!(is_quiet(&stream));
+    let ticket = server.writer.seal_ticket();
+    server.writer.send_raw(&ticket).await;
+    assert!(is_quiet(&stream));
+    server.writer.send_data(b"unasked").await;
+    assert!(!is_quiet(&stream));
+
+    for says_so in [true, false] {
+        let (stream, mut server) = connected(&handle, ROOMY).await;
+        let ticket = server.writer.seal_ticket();
+        server.writer.send_raw(&ticket).await;
+        if says_so {
+            server.writer.close_notify().await;
+        } else {
+            server.writer.shutdown().await;
+        }
+        assert!(!is_quiet(&stream));
+    }
+}

@@ -1,0 +1,68 @@
+//! The certificates of both test servers, the one in memory and the one of `openssl`, as PEM texts.
+//!
+//! They were made once with python3 `cryptography`: two roots, and two certificates of the first root for one server
+//! key, all of Ed25519, with a subjectAltName and the use serverAuth in those of the server. They are valid from
+//! 2025-01-01 to 2125-01-01, but for `EXPIRED`, which ended on 2025-07-01. A year past 2049 stands there as a
+//! GeneralizedTime. The keys of the roots were thrown away.
+//!
+//! `KEY` is public with this file and signs for tests alone, so nothing may ever trust `ROOT` but a test.
+//!
+//! `scripts/with-tls-peer.sh` takes the texts out of this file: each constant starts at `pub const <NAME>:` and ends at
+//! a line of `";`, with the lines of the PEM text between them.
+
+/// The root of `SERVER` and `EXPIRED`.
+pub const ROOT: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBDjCBwaADAgECAhRRc3pZ1/1Y2UmmpIKbGmJcStjoYjAFBgMrZXAwFDESMBAG
+A1UEAwwJVGVzdCBSb290MCAXDTI1MDEwMTAwMDAwMFoYDzIxMjUwMTAxMDAwMDAw
+WjAUMRIwEAYDVQQDDAlUZXN0IFJvb3QwKjAFBgMrZXADIQCP4ZKghiVElinToV9r
+iuRdhu2o57pNC8Ynv5GR6BC4cKMjMCEwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8B
+Af8EBAMCAgQwBQYDK2VwA0EAR32B63YmIZnFwGX+kGreXInkqvOXfVMnITavnvOj
+mRV9J8hzlVPRBiavQfy3gXyHrC8WK+86JuohuvNwcH0BAQ==
+-----END CERTIFICATE-----
+";
+
+/// A root that issued no certificate here.
+pub const STRANGER: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBFjCByaADAgECAhQqkEYQ82DsEymZ7cLrH+1FF/rBzTAFBgMrZXAwGDEWMBQG
+A1UEAwwNU3RyYW5nZXIgUm9vdDAgFw0yNTAxMDEwMDAwMDBaGA8yMTI1MDEwMTAw
+MDAwMFowGDEWMBQGA1UEAwwNU3RyYW5nZXIgUm9vdDAqMAUGAytlcAMhAIvzg8i+
+pZ8k3LVPXuY+AO2KZ6IXo14LM5XN1BYTxeNwoyMwITAPBgNVHRMBAf8EBTADAQH/
+MA4GA1UdDwEB/wQEAwICBDAFBgMrZXADQQCyPEnDT8aZRG3UIvGTdvPyWcCBmCF9
+X9QJNeZhGJ8nsfAHUDujVRnSbyeDH/hKwUWZR97Ez/xRhmCJ2PZ1HUUM
+-----END CERTIFICATE-----
+";
+
+/// The certificate for `server.example`.
+pub const SERVER: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBIjCB1aADAgECAhQfOS5Lxgcfn6HZ7M4WlxXEiOW5YzAFBgMrZXAwFDESMBAG
+A1UEAwwJVGVzdCBSb290MCAXDTI1MDEwMTAwMDAwMFoYDzIxMjUwMTAxMDAwMDAw
+WjAZMRcwFQYDVQQDDA5zZXJ2ZXIuZXhhbXBsZTAqMAUGAytlcAMhAC7UtUEqKsIz
+x/8s6GGoGCHb2CVZQhMerWnPG/7pSehAozIwMDAZBgNVHREEEjAQgg5zZXJ2ZXIu
+ZXhhbXBsZTATBgNVHSUEDDAKBggrBgEFBQcDATAFBgMrZXADQQBVYjbjksm5on3k
+QEgk8U1nLNyNP/27p1ntnC3Nhqtqc7t4VGhsHr920YfZHnA29NFzD5EQ5o78d0br
+BSzqPtsB
+-----END CERTIFICATE-----
+";
+
+/// The certificate for `expired.example`, which is past its time.
+pub const EXPIRED: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBIjCB1aADAgECAhR3qpLBZMssy8yv6U17H7mG+rmb7jAFBgMrZXAwFDESMBAG
+A1UEAwwJVGVzdCBSb290MB4XDTI1MDEwMTAwMDAwMFoXDTI1MDcwMTAwMDAwMFow
+GjEYMBYGA1UEAwwPZXhwaXJlZC5leGFtcGxlMCowBQYDK2VwAyEALtS1QSoqwjPH
+/yzoYagYIdvYJVlCEx6tac8b/ulJ6ECjMzAxMBoGA1UdEQQTMBGCD2V4cGlyZWQu
+ZXhhbXBsZTATBgNVHSUEDDAKBggrBgEFBQcDATAFBgMrZXADQQDQuW8MDH0Aeghh
+1SflQDUP8LaABQPNqA/0GridsmJ5CSBe3qOU88an1KWqIl7sjhnpDDwpSkt9KAv4
+5/bELhsA
+-----END CERTIFICATE-----
+";
+
+/// The private key of both certificates of the server.
+pub const KEY: &str = "\
+-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIOJt8OpMZVbGRU8C+YAmzFHatRVDxpm2K/tIXsxJTLKb
+-----END PRIVATE KEY-----
+";

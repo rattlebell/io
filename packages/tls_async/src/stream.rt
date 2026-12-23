@@ -1,0 +1,262 @@
+#![dialect(Rust)]
+
+//! The shell around `Session`: it moves bytes between the machine and the socket.
+
+use std::future::{poll_fn, Future};
+use std::io;
+use std::pin::{pin, Pin};
+use std::sync::{Mutex, MutexGuard};
+use std::task::Poll;
+use std::time::{Duration, SystemTime};
+
+use beasync::time::timeout;
+use beasync::{sync, yield_now, Handle};
+use rattlebell__datetime::DateTime;
+use rattlebell__net_async::Socket;
+use rattlebell__secure_random::array;
+use rattlebell__tls::{Client, ClientConfig, ClientRandom, SendError, TlsError};
+use rattlebell__x509::ServerName;
+
+use crate::error::HandshakeError;
+use crate::session::Session;
+
+/// How many bytes one read of the socket takes at most.
+const READ_MAX: usize = 16 * 1024;
+
+/// How many bytes may wait for the socket before a read sends them itself. A server makes them grow by asking for new
+/// keys, 27 bytes each time.
+const OWED_MAX: usize = 64 * 1024;
+
+/// How many reads of the socket may bring no data before the other tasks have a turn. More than one, so that a single
+/// poll, such as the one of `is_quiet`, sees an end that stands behind the tickets of the server.
+const READS_PER_TURN: usize = 8;
+
+/// A TLS 1.3 connection over the socket `S`, made by `connect`. It is a `Socket` itself.
+///
+/// - `read` gives 0 after the close_notify of the server. An end of the stream without one is an error of the kind
+///   `UnexpectedEof`, since whoever cut the stream may have taken data off its end, and any other fault of the protocol
+///   one of the kind `InvalidData`. The data before a fault comes first, and each later read gives the fault again.
+/// - `write` protects at most 16 KiB and gives their count. They go out with the next call of `write`, `flush`, or
+///   `shutdown`, so flush once you wait for an answer, as `write_all` of `rattlebell__net_async` does.
+/// - `flush` sends what is protected and flushes `S`.
+/// - `shutdown` sends all that was written and close_notify, and ends the side of `S`. Reading goes on, and from the
+///   first poll on a `write` is an error of the kind `BrokenPipe`.
+/// - A call that is dropped before it is ready loses nothing: the next one goes on at the byte where it stopped, also
+///   within a record.
+///
+/// Dropping it closes nothing by itself: a server sees the end of `S` without a close_notify.
+///
+/// It holds a socket and secrets, so it has no `Debug`, no comparison, and no `Hash`.
+pub struct TlsStream<S> {
+    socket: S,
+    /// Locked for no longer than a call of the machine, never across an await.
+    session: Mutex<Session>,
+    /// Whoever calls `write`, `flush`, or `shutdown` of the socket holds it until that call ends. So the records keep
+    /// their order, and a read that sends never has such a call beside one of the writing side, which the contract of
+    /// `Socket` forbids.
+    outgoing: sync::Mutex<Outgoing>,
+    alpn_protocol: Option<Vec<u8>>,
+}
+
+/// What is on its way to the socket. A send that is dropped leaves it to the next one.
+struct Outgoing {
+    bytes: Vec<u8>,
+    /// How many of `bytes` the socket has.
+    sent: usize,
+    is_ended: bool,
+}
+
+/// Shakes hands with the server `name` over `socket`, a connection that has carried nothing yet, within `most`.
+///
+/// It gives a stream only once the server proved that it is `name`: its certificate is for that name and valid now, a
+/// path leads from it to an anchor of `config`, and the server holds its key. There is no switch that turns any of this
+/// off. To reach a server with a certificate of your own, make its CA an anchor by `read_roots`.
+///
+/// The time comes from the clock of the system, and the secrets of each connection are new, from
+/// `rattlebell__secure_random`. A call that is dropped before it is ready gives the connection up.
+#[unconfined]
+pub async fn connect<S: Socket>(
+    handle: &Handle,
+    config: &ClientConfig,
+    name: ServerName,
+    socket: S,
+    most: Duration,
+) -> Result<TlsStream<S>, HandshakeError> {
+    let time = DateTime::from_system_time(SystemTime::now()).map_err(HandshakeError::Clock)?;
+    let client = Client::new(config, name, time, new_random()?).map_err(HandshakeError::Config)?;
+    let mut stream = TlsStream {
+        socket,
+        session: Mutex::new(Session::new(client)),
+        outgoing: sync::Mutex::new(Outgoing { bytes: Vec::new(), sent: 0, is_ended: false }),
+        alpn_protocol: None,
+    };
+    match timeout(handle, most, stream.shake_hands()).await {
+        Ok(result) => result?,
+        Err(_) => return Err(HandshakeError::TimedOut),
+    }
+    let protocol = stream.session().alpn_protocol();
+    stream.alpn_protocol = protocol;
+    Ok(stream)
+}
+
+#[unconfined]
+fn new_random() -> Result<ClientRandom, HandshakeError> {
+    Ok(ClientRandom {
+        hello: array().map_err(HandshakeError::Random)?,
+        session_id: array().map_err(HandshakeError::Random)?,
+        key_share: array().map_err(HandshakeError::Random)?,
+    })
+}
+
+impl<S> TlsStream<S> {
+    /// The protocol the server selected by ALPN, such as `b"h2"`. `None` when it selected none, which a server may do
+    /// although `ClientConfig::with_alpn_protocols` offered some.
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.alpn_protocol.as_deref()
+    }
+
+    fn session(&self) -> MutexGuard<'_, Session> {
+        self.session.lock().unwrap()
+    }
+}
+
+impl<S: Socket> TlsStream<S> {
+    #[unconfined]
+    async fn shake_hands(&self) -> Result<(), HandshakeError> {
+        let mut received = vec![0; READ_MAX];
+        loop {
+            self.send().await.map_err(HandshakeError::Socket)?;
+            if !self.session().is_handshaking() {
+                return Ok(());
+            }
+            let count = self.socket.read(&mut received).await.map_err(HandshakeError::Socket)?;
+            let result = self.session().receive(&received[..count]);
+            if let Err(error) = result {
+                self.send_at_once().await;
+                return Err(HandshakeError::Tls(error));
+            }
+            // A server that always has the next byte ready must not hold the deadline up.
+            yield_now().await;
+        }
+    }
+
+    /// Sends what waited when its turn came, and flushes the socket. Answers that a server asks for meanwhile wait for
+    /// the next call, so a server that asks without an end holds up no caller.
+    #[unconfined]
+    async fn send(&self) -> io::Result<()> {
+        let mut outgoing = self.outgoing.lock().await;
+        self.send_records(&mut outgoing).await?;
+        self.socket.flush().await
+    }
+
+    /// Hands the socket what the last send left and what the machine has for it now, without a flush.
+    #[unconfined]
+    async fn send_records(&self, outgoing: &mut Outgoing) -> io::Result<()> {
+        self.send_rest(outgoing).await?;
+        outgoing.bytes = self.session().take_output();
+        outgoing.sent = 0;
+        self.send_rest(outgoing).await
+    }
+
+    #[unconfined]
+    async fn send_rest(&self, outgoing: &mut Outgoing) -> io::Result<()> {
+        while outgoing.sent < outgoing.bytes.len() {
+            let count = self.socket.write(&outgoing.bytes[outgoing.sent..]).await?;
+            if count == 0 {
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            }
+            outgoing.sent += count;
+        }
+        Ok(())
+    }
+
+    /// Sends as much as the socket takes without waiting. It tells the server of a fault, which is a courtesy: the
+    /// caller learns of the fault in any case, so an error of the socket is left out.
+    #[unconfined]
+    async fn send_at_once(&self) {
+        let mut sending = pin!(self.send());
+        poll_fn(|context| {
+            let _ = sending.as_mut().poll(context);
+            Poll::Ready(())
+        })
+        .await
+    }
+}
+
+impl<S: Socket> Socket for TlsStream<S> {
+    #[unconfined]
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let mut received = Vec::new();
+        let mut reads = 0;
+        loop {
+            let taken = self.session().take(buffer);
+            if let Some(result) = taken {
+                return result.map_err(to_io_error);
+            }
+            if reads == READS_PER_TURN {
+                reads = 0;
+                yield_now().await;
+            }
+            let owed = self.session().output_len();
+            if owed > OWED_MAX {
+                self.send().await?;
+            }
+            // Only a read that waits needs the memory.
+            received.resize(READ_MAX, 0);
+            let count = self.socket.read(&mut received).await?;
+            // No await stands between the two, so a call that is dropped has lost nothing.
+            let result = self.session().receive(&received[..count]);
+            if result.is_err() {
+                self.send_at_once().await;
+            }
+            reads += 1;
+        }
+    }
+
+    #[unconfined]
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        let refusal = self.session().refusal();
+        if let Some(refusal) = refusal {
+            return Err(to_refused_write(refusal));
+        }
+        let mut outgoing = self.outgoing.lock().await;
+        self.send_records(&mut outgoing).await?;
+        // Nothing waits from here on, so a call that is dropped has sealed nothing.
+        self.session().seal(bytes).map_err(to_refused_write)
+    }
+
+    #[unconfined]
+    async fn shutdown(&self) -> io::Result<()> {
+        self.session().shut_down();
+        let sent = self.send().await;
+        let mut outgoing = self.outgoing.lock().await;
+        if !outgoing.is_ended {
+            self.socket.shutdown().await?;
+            outgoing.is_ended = true;
+        }
+        sent
+    }
+
+    #[unconfined]
+    fn flush(&self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(self.send())
+    }
+}
+
+fn to_refused_write(error: SendError) -> io::Error {
+    match error {
+        SendError::Aborted(error) => to_io_error(error),
+        SendError::NotConnected | SendError::Closed => io::Error::from(io::ErrorKind::BrokenPipe),
+    }
+}
+
+fn to_io_error(error: TlsError) -> io::Error {
+    let kind = match error {
+        TlsError::Truncated => io::ErrorKind::UnexpectedEof,
+        _ => io::ErrorKind::InvalidData,
+    };
+    io::Error::new(kind, error)
+}

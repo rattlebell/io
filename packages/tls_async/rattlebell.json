@@ -1,0 +1,17 @@
+{
+  "name": "rattlebell__tls_async",
+  "version": "0.1.0",
+  "description": "TLS 1.3 for async clients over any socket of rattlebell__net_async: a handshake under one deadline, a stream that is a socket again, and the roots of the system or of a file. The check of the certificate is always on.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/rattlebell/io",
+  "keywords": ["tls", "ssl", "https", "async", "client", "beasync", "certificate"],
+  "dependencies": {
+    "beasync": "0.1.0",
+    "rattlebell__base64": "^0.1.0",
+    "rattlebell__datetime": "^0.1.0",
+    "rattlebell__net_async": { "path": "../net_async", "version": "^0.1.0" },
+    "rattlebell__secure_random": { "path": "../secure_random", "version": "^0.1.0" },
+    "rattlebell__tls": "^0.1.0",
+    "rattlebell__x509": "^0.1.0"
+  }
+}

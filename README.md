@@ -52,6 +52,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `examples/<name>`                 | a private program that shows a package at work                                            |
 | `proofs/Lib.antt`                 | the default tactic of the verified build, which each package carries a copy of            |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
+| `scripts/with-tls-peer.sh`        | runs the test program beside a TLS server of `openssl`, which `scripts/check.sh` does     |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI    |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
 | `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI               |
@@ -74,6 +75,10 @@ pnpm run check
 
 `pnpm run check` is `scripts/check.sh`, whose header says what it holds. bell runs no `#[test]` functions, so the tests
 are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone.
+
+On x86-64 Linux the test program also talks to the TLS server of the `openssl` on your machine, 1.1.1 or newer, which
+`scripts/with-tls-peer.sh` starts and ends. Where there is none, and in the container, it says that it left that server
+out.
 
 The verified build is a second check:
 
