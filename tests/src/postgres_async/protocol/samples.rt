@@ -1,0 +1,50 @@
+//! What a server says, as the tests write it.
+
+use rattlebell__postgres_async::{Column, DataType, Diagnostic, ServerError, Severity, SqlState};
+
+/// A column whose format nobody has chosen.
+pub fn column(name: &str, data_type: DataType) -> Column {
+    Column {
+        name: name.to_string(),
+        table_oid: 0,
+        table_column: 0,
+        data_type,
+        type_length: -1,
+        type_modifier: -1,
+        format: None,
+    }
+}
+
+/// An error that says nothing but its SQLSTATE and a message.
+pub fn server_error(code: &str) -> ServerError {
+    let diagnostic = Diagnostic {
+        severity: Severity::Error,
+        code: SqlState::new(code).unwrap(),
+        message: String::from("no"),
+        detail: None,
+        hint: None,
+        position: None,
+        internal_position: None,
+        internal_query: None,
+        context: None,
+        schema: None,
+        table: None,
+        column: None,
+        data_type: None,
+        constraint: None,
+        file: None,
+        line: None,
+        routine: None,
+    };
+    ServerError { diagnostic: Box::new(diagnostic) }
+}
+
+/// A message of either side with its tag and its length.
+pub fn message(tag: u8, body: &[u8]) -> Vec<u8> {
+    message_claiming(tag, body.len() as u32 + 4, body)
+}
+
+/// A message that says its length is `length`, whatever follows.
+pub fn message_claiming(tag: u8, length: u32, body: &[u8]) -> Vec<u8> {
+    [&[tag], length.to_be_bytes().as_slice(), body].concat()
+}

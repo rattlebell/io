@@ -1,0 +1,96 @@
+use std::io;
+use std::time::Duration;
+
+use rattlebell__postgres_async::config::{choose_failure, Way};
+use rattlebell__postgres_async::{
+    Config, ConnectError, ConnectionError, Deadlines, HandshakeError, MessageError, OptionsError, ReachError,
+    ResponseLimits, RootsError, RootsSource, ServerNameError, TlsMode,
+};
+
+use super::samples::server_error;
+
+pub fn run() {
+    defaults();
+    first_ways();
+    second_ways();
+    failures_to_tell();
+}
+
+fn defaults() {
+    let config = Config::new("db.example", "app");
+    assert_eq!((config.host.as_str(), config.user.as_str(), config.port), ("db.example", "app", 5432));
+    assert_eq!((config.address, config.password, config.database), (None, None, None));
+    assert!(config.parameters.is_empty() && !config.is_clear_text_password_allowed);
+    assert_eq!((config.tls_mode, config.roots), (TlsMode::Prefer, RootsSource::System));
+    let seconds = Duration::from_secs;
+    assert_eq!(config.deadlines, Deadlines { connect: seconds(10), call: seconds(30), silence: seconds(30) });
+    assert_eq!(config.limits, ResponseLimits { message: 16 << 20, result: 64 << 20 });
+    assert_eq!(config.cached_statements, 100);
+}
+
+fn first_ways() {
+    for (mode, way) in [
+        (TlsMode::Disable, Way::Plain),
+        (TlsMode::Allow, Way::Plain),
+        (TlsMode::Prefer, Way::Tls),
+        (TlsMode::Require, Way::Tls),
+    ] {
+        assert_eq!(mode.first_way(), way, "{:?}", mode);
+    }
+}
+
+/// The server refused the login with the SQLSTATE `code`.
+fn refused(code: &str) -> ConnectError {
+    ConnectError::Refused(server_error(code))
+}
+
+fn broken_socket() -> io::Error {
+    io::Error::from(io::ErrorKind::ConnectionReset)
+}
+
+fn second_ways() {
+    // A failure, and the second way of `Allow` and of `Prefer` behind it.
+    for (failure, of_allow, of_prefer) in [
+        (refused("28000"), Some(Way::Tls), None),
+        // No other way makes a wrong password right.
+        (refused("28P01"), None, None),
+        // The server refuses for another reason, such as a missing database or too many clients.
+        (refused("3D000"), None, None),
+        (refused("53300"), None, None),
+        (ConnectError::NoTls, None, Some(Way::Plain)),
+        (ConnectError::ServerName(ServerNameError::InvalidCharacter), None, Some(Way::Plain)),
+        (ConnectError::Roots(RootsError::NoStore), None, Some(Way::Plain)),
+        (ConnectError::Tls(HandshakeError::TimedOut), None, Some(Way::Plain)),
+        (ConnectError::Tls(HandshakeError::Socket(broken_socket())), None, Some(Way::Plain)),
+        (ConnectError::TimedOut, None, None),
+        (ConnectError::Unreachable(ReachError::TimedOut), None, None),
+        (ConnectError::Socket(broken_socket()), None, None),
+        (ConnectError::Ended(ConnectionError::Closed), None, None),
+        (ConnectError::Options(OptionsError::Message(MessageError::ZeroByte)), None, None),
+    ] {
+        assert_eq!(TlsMode::Allow.second_way(&failure), of_allow, "{}", failure);
+        assert_eq!(TlsMode::Prefer.second_way(&failure), of_prefer, "{}", failure);
+        // The one never takes TLS, and the other never goes without it.
+        assert_eq!(TlsMode::Disable.second_way(&failure), None, "{}", failure);
+        assert_eq!(TlsMode::Require.second_way(&failure), None, "{}", failure);
+    }
+}
+
+fn failures_to_tell() {
+    let no_tls = "the server speaks no TLS";
+    for (first, second, told) in [
+        // The second way got further.
+        (ConnectError::NoTls, refused("28P01"), "28P01"),
+        (ConnectError::NoTls, refused("3D000"), "3D000"),
+        (ConnectError::NoTls, ConnectError::TimedOut, "the server was not reached in time"),
+        (refused("28000"), refused("28P01"), "28P01"),
+        // The server takes no login by the second way, so the first one is what has to work.
+        (ConnectError::NoTls, refused("28000"), no_tls),
+        (ConnectError::Tls(HandshakeError::TimedOut), refused("28000"), "handshake did not end in time"),
+        // The server wants another login, and has no TLS that would change it.
+        (refused("28000"), ConnectError::NoTls, "28000"),
+    ] {
+        let chosen = choose_failure(first, second).to_string();
+        assert!(chosen.contains(told), "{:?} in the place of {:?}", chosen, told);
+    }
+}

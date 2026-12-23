@@ -1,3 +1,22 @@
 //! What holds without IO: the modules that decide over values and bytes alone.
 
-pub fn run() {}
+mod config;
+mod copy_protocol;
+mod listening;
+mod row;
+mod samples;
+mod session;
+mod statements;
+mod url;
+mod values;
+
+pub fn run() {
+    values::run();
+    row::run();
+    statements::run();
+    copy_protocol::run();
+    listening::run();
+    session::run();
+    config::run();
+    url::run();
+}

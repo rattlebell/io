@@ -25,6 +25,7 @@
     "rattlebell__pool_async": {
       "path": "../packages/pool_async"
     },
+    "rattlebell__postgres": "^0.1.0",
     "rattlebell__postgres_async": {
       "path": "../packages/postgres_async"
     },
