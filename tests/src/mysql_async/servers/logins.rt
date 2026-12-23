@@ -1,0 +1,102 @@
+//! The login at a real server: each method with TLS and without, and what is refused.
+
+use rattlebell__mysql_async::{ConnectError, Settings, SslMode, Trust, Value};
+use rattlebell__tls_async::pem::parse_roots;
+
+use super::{Server, MODES, PASSWORD};
+use crate::certificates::STRANGER;
+
+pub async fn run(server: Server) {
+    without_password(&server).await;
+    full_authentication_and_fast_path(&server).await;
+    native_password(&server).await;
+    wrong_password(&server).await;
+    wrong_root(&server).await;
+}
+
+async fn without_password(server: &Server) {
+    for (mode, protocol) in [
+        (SslMode::Verified, "TLSv1.3"),
+        (SslMode::Preferred, "TLSv1.3"),
+        (SslMode::Disabled, ""),
+    ] {
+        let mut connection = server.connect(mode).await;
+        let (program, version) = server.known.name.split_once('-').unwrap();
+        assert!(connection.server_version().contains(&format!("{}.", version)), "{}", connection.server_version());
+        assert_eq!(connection.server_version().contains("MariaDB"), program == "mariadb");
+        let id = connection.fetch_first("SELECT CONNECTION_ID()", &[]).await.unwrap().unwrap().into_values();
+        let expected = i64::from(connection.connection_id());
+        assert!(id == [Value::Int(expected)] || id == [Value::UInt(expected as u64)], "{:?}", id);
+        let status = connection.run_text("SHOW SESSION STATUS LIKE 'Ssl_version'").await.unwrap();
+        assert_eq!(status[0].rows[0].values()[1], Value::from(protocol), "{}", server.known.name);
+        connection.close().await;
+    }
+}
+
+/// The server asks for the password itself, which only TLS may carry here. From then on MySQL knows the account, so a
+/// login without TLS tells that it took the fast path. MariaDB remembers nobody and asks at each login.
+async fn full_authentication_and_fast_path(server: &Server) {
+    if !server.known.accounts.contains(&"sha2") {
+        return;
+    }
+    // It forgets who logged in since its start, such as in a run before this one.
+    server.connect(SslMode::Disabled).await.run_text("FLUSH PRIVILEGES").await.unwrap();
+    let first = try_connect(server, with_account(server, "sha2", SslMode::Disabled)).await;
+    assert!(matches!(first, Err(ConnectError::PasswordNeedsTls)), "{}: {:?}", server.known.name, first);
+    for mode in [SslMode::Verified, SslMode::Disabled, SslMode::Verified] {
+        match try_connect(server, with_account(server, "sha2", mode)).await {
+            Ok(()) => assert!(mode == SslMode::Verified || !server.is_mariadb(), "{}", server.known.name),
+            Err(ConnectError::PasswordNeedsTls) if mode == SslMode::Disabled && server.is_mariadb() => {}
+            Err(error) => panic!("{} {:?}: {:?}", server.known.name, mode, error),
+        }
+    }
+}
+
+async fn native_password(server: &Server) {
+    if !server.known.accounts.contains(&"native") {
+        return;
+    }
+    for mode in MODES {
+        let result = try_connect(server, with_account(server, "native", mode)).await;
+        assert!(result.is_ok(), "{} {:?}: {:?}", server.known.name, mode, result);
+    }
+}
+
+async fn wrong_password(server: &Server) {
+    for account in server.known.accounts {
+        for mode in MODES {
+            let mut settings = with_account(server, account, mode);
+            settings.password = "close sesame".into();
+            match try_connect(server, settings).await {
+                Err(ConnectError::Refused(error)) => {
+                    assert_eq!((error.code, error.sql_state.as_str()), (1045, "28000"));
+                    assert!(error.message().contains(account));
+                }
+                // A digest that does not fit makes the server ask for the password itself, before it refuses it.
+                Err(ConnectError::PasswordNeedsTls) if *account == "sha2" && mode == SslMode::Disabled => {}
+                other => panic!("{} {} {:?}: {:?}", server.known.name, account, mode, other),
+            }
+        }
+    }
+}
+
+async fn wrong_root(server: &Server) {
+    for mode in [SslMode::Verified, SslMode::Preferred] {
+        let mut settings = server.settings(mode);
+        settings.trust = Trust::Anchors(parse_roots(STRANGER.as_bytes()).anchors);
+        assert!(matches!(try_connect(server, settings).await, Err(ConnectError::Tls(_))));
+    }
+}
+
+fn with_account(server: &Server, account: &str, mode: SslMode) -> Settings {
+    let mut settings = server.settings(mode);
+    settings.user = String::from(account);
+    settings.password = PASSWORD.into();
+    settings
+}
+
+async fn try_connect(server: &Server, settings: Settings) -> Result<(), ConnectError> {
+    let connection = server.client(settings).connect().await?;
+    connection.close().await;
+    Ok(())
+}

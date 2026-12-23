@@ -15,7 +15,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     # The servers redis_async and postgres_async are held against, each image pinned by its digest.
     # scripts/with-redis-peers.sh and scripts/with-postgres-peers.sh switch TLS on, and find the ports of this machine
     # that the containers are published at.
@@ -58,6 +58,9 @@ jobs:
           POSTGRES_PEER_CONTAINERS: ${{ job.services.postgres-oldest.id }} ${{ job.services.postgres-newest.id }}
           POSTGRES_TLS_PEER_CONTAINERS: >-
             ${{ job.services.postgres-oldest-tls.id }} ${{ job.services.postgres-newest-tls.id }}
+      # Behind the check, which has built the program. The servers are no `services:` of this job: MariaDB takes its
+      # certificate at its start alone, and a service starts before the checkout, which holds the one of the tests.
+      - run: scripts/with-mysql-servers.sh tests/.rattlebell/build/io_tests
 
   # In a job of its own, so that a registry out of reach fails this one and says nothing of the packages.
   autobahn:

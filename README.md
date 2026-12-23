@@ -56,6 +56,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/with-tls-peer.sh`        | runs the test program beside a TLS server of `openssl`, which `scripts/check.sh` does     |
 | `scripts/with-redis-peers.sh`     | runs it beside servers of Redis and Valkey in containers, which `scripts/check.sh` does   |
 | `scripts/with-postgres-peers.sh`  | runs it beside servers of PostgreSQL in containers, which `scripts/check.sh` does         |
+| `scripts/with-mysql-servers.sh`   | runs it beside servers of MySQL and MariaDB, whose containers it starts, a step of CI     |
 | `scripts/check-autobahn.sh`       | holds `websocket_async` against the Autobahn test suite, the same on a machine and in CI  |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI    |
 | `scripts/common.sh`, `peer.sh`    | what the scripts beside them share                                                        |
@@ -96,6 +97,13 @@ docker run --detach --name io-postgres --publish 127.0.0.1::5432 --env POSTGRES_
 docker run --detach --name io-postgres-tls --publish 127.0.0.1::5432 --env POSTGRES_PASSWORD=secret postgres:19
 REDIS_PEER_CONTAINERS="io-redis io-valkey" POSTGRES_PEER_CONTAINERS=io-postgres \
   POSTGRES_TLS_PEER_CONTAINERS=io-postgres-tls pnpm run check
+```
+
+With MySQL and MariaDB it talks in a step of its own, once the check has built it on x86-64 Linux. The script starts the
+servers in containers and ends them:
+
+```sh
+scripts/with-mysql-servers.sh tests/.rattlebell/build/io_tests
 ```
 
 Both sides of `websocket_async` are held against the Autobahn test suite, which plays the cases of RFC 6455. That needs

@@ -1,0 +1,97 @@
+//! The state of a session at a real server, and its end.
+
+use beasync::join;
+use rattlebell__mysql_async::{Error, Value};
+
+use super::{Connection, Server, MODES};
+
+pub async fn run(server: Server) {
+    for mode in MODES {
+        known_state(&server, &mut server.connect(mode).await).await;
+        killed_while_idle(&server, server.connect(mode).await, server.connect(mode).await).await;
+        killed_while_it_runs(&server, server.connect(mode).await, server.connect(mode).await).await;
+        changed_database(server.connect(mode).await).await;
+    }
+}
+
+/// The script gives each server another time zone and another character set, and MariaDB has other modes by itself.
+async fn known_state(server: &Server, connection: &mut Connection) {
+    check_state(server, connection).await;
+    let change = "SET NAMES latin1, time_zone = '+09:00', sql_mode = 'ANSI_QUOTES', autocommit = 0, @mine = 1";
+    connection.run_text(change).await.unwrap();
+    connection.run_text("CREATE TEMPORARY TABLE mine (id INT)").await.unwrap();
+    connection.run_text("START TRANSACTION").await.unwrap();
+    connection.execute("DO ?", &[Value::Int(1)]).await.unwrap();
+    connection.reset().await.unwrap();
+    check_state(server, connection).await;
+    let mine = connection.fetch_first("SELECT @mine", &[]).await.unwrap().unwrap();
+    assert_eq!(mine.values(), [Value::Null]);
+    let gone = connection.execute("SELECT * FROM mine", &[]).await;
+    assert!(matches!(&gone, Err(Error::Server(error)) if error.code == 1146), "{:?}", gone);
+    connection.execute("DO ?", &[Value::Int(1)]).await.unwrap();
+}
+
+async fn check_state(server: &Server, connection: &mut Connection) {
+    let sql = "SELECT @@time_zone, @@character_set_client, @@collation_connection, @@sql_mode, @@autocommit";
+    let row = connection.fetch_first(sql, &[]).await.unwrap().unwrap();
+    let [zone, characters, collation, modes, autocommit] = row.values() else { panic!("{:?}", row) };
+    assert_eq!([zone, characters], [&Value::from("+00:00"), &Value::from("utf8mb4")]);
+    assert_eq!(collation, &Value::from(server.known.collation), "{}", server.known.name);
+    let Value::Text(modes) = modes else { panic!("{:?}", modes) };
+    let mut modes: Vec<_> = modes.split(',').collect();
+    modes.sort();
+    let expected = [
+        "ERROR_FOR_DIVISION_BY_ZERO",
+        "NO_ENGINE_SUBSTITUTION",
+        "NO_ZERO_DATE",
+        "NO_ZERO_IN_DATE",
+        "ONLY_FULL_GROUP_BY",
+        "STRICT_TRANS_TABLES",
+    ];
+    assert_eq!(modes, expected, "{}", server.known.name);
+    assert_eq!(autocommit, &Value::Int(1));
+}
+
+/// MariaDB says why it ends the connection, and MySQL only closes it.
+async fn killed_while_idle(server: &Server, mut victim: Connection, mut other: Connection) {
+    kill(&victim, &mut other).await;
+    let result = victim.execute("DO 1", &[]).await;
+    let is_end = matches!(&result, Err(Error::EndedByServer(_) | Error::Socket(_)));
+    assert!(is_end, "{}: {:?}", server.known.name, result);
+    assert!(matches!(victim.execute("DO 1", &[]).await, Err(Error::Closed)));
+}
+
+async fn killed_while_it_runs(server: &Server, mut victim: Connection, mut other: Connection) {
+    let id = victim.connection_id();
+    let killing = async {
+        wait_until_it_sleeps(&mut other, id).await;
+        other.run_text(&format!("KILL {}", id)).await.unwrap();
+    };
+    let (result, ()) = join(victim.execute("DO SLEEP(15)", &[]), killing).await;
+    assert!(result.is_err(), "{}", server.known.name);
+    // The first error may be that of the statement, and the end follows it.
+    if let Err(Error::Server(_)) = result {
+        assert!(victim.ping().await.is_err());
+    }
+    assert!(matches!(victim.ping().await, Err(Error::Closed)), "{}: {:?}", server.known.name, result);
+}
+
+/// Waits until the connection `id` runs a `SLEEP`.
+pub async fn wait_until_it_sleeps(other: &mut Connection, id: u32) {
+    let sql = "SELECT 1 FROM information_schema.PROCESSLIST WHERE ID = ? AND STATE = 'User sleep'";
+    while other.fetch_first(sql, &[Value::from(id)]).await.unwrap().is_none() {}
+}
+
+async fn kill(victim: &Connection, other: &mut Connection) {
+    let id = victim.connection_id();
+    other.run_text(&format!("KILL {}", id)).await.unwrap();
+    let sql = "SELECT 1 FROM information_schema.PROCESSLIST WHERE ID = ?";
+    while other.fetch_first(sql, &[Value::from(id)]).await.unwrap().is_some() {}
+}
+
+/// Nothing takes a `USE` back, so the connection ends.
+async fn changed_database(mut connection: Connection) {
+    connection.run_text("USE information_schema").await.unwrap();
+    assert!(matches!(connection.reset().await, Err(Error::DatabaseChanged)));
+    assert!(matches!(connection.ping().await, Err(Error::Closed)));
+}
