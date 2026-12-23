@@ -1,0 +1,25 @@
+#![dialect(Rust)]
+
+use rattlebell__http_client::Authorization;
+
+use crate::error::SettingsError;
+
+/// An HTTP proxy, which every request goes through by a tunnel of `CONNECT`.
+///
+/// It may hold a password, so it has no `Debug`, no comparison, and no `Hash`.
+#[derive(Clone)]
+pub struct Proxy {}
+
+impl Proxy {
+    /// The proxy at `url`, which is `http://host:port` alone.
+    pub fn new(url: &str) -> Result<Proxy, SettingsError> {
+        let _ = url;
+        Err(SettingsError::Proxy)
+    }
+
+    /// This proxy with the credentials it asks for.
+    pub fn with_authorization(self, authorization: Authorization) -> Proxy {
+        let _ = authorization;
+        self
+    }
+}

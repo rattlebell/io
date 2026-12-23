@@ -1,0 +1,43 @@
+#![dialect(Rust)]
+
+//! The cookies a client keeps, by the storage model of rfc6265bis. All of it are values without IO.
+
+use rattlebell__datetime::DateTime;
+use rattlebell__url::Url;
+
+/// The cookies a client got from servers, and sends back to them.
+///
+/// It holds secrets, so it has no `Debug`, no comparison, and no `Hash`.
+#[derive(Clone, Default)]
+pub struct CookieJar {}
+
+impl CookieJar {
+    /// A jar without cookies.
+    pub fn new() -> CookieJar {
+        CookieJar::default()
+    }
+
+    /// Takes the value of one `set-cookie` header of a response from `url`.
+    pub fn store(&mut self, url: &Url, set_cookie: &[u8], now: DateTime) {
+        let _ = (url, set_cookie, now);
+    }
+
+    /// The value of the `cookie` header for a request to `url`, or `None` where no cookie goes there.
+    pub fn header_for(&mut self, url: &Url, now: DateTime) -> Option<String> {
+        let _ = (url, now);
+        None
+    }
+
+    /// How many cookies it holds, the expired among them until they leave.
+    pub fn len(&self) -> usize {
+        0
+    }
+
+    /// Whether it holds no cookie.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Drops every cookie.
+    pub fn clear(&mut self) {}
+}

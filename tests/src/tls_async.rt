@@ -1,4 +1,4 @@
-mod certificates;
+pub mod certificates;
 mod dropping;
 mod endings;
 mod exchanges;
@@ -7,7 +7,7 @@ mod harness;
 mod keys;
 mod pem;
 mod roots;
-mod server;
+pub mod server;
 mod sockets;
 
 pub fn run() {

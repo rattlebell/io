@@ -1,0 +1,50 @@
+//! An HTTP/1.1 client on the async runtime `beasync`, over the protocol machine `rattlebell__http_client`. A program
+//! builds one `Client`, shares it, and sends requests through it; a test builds the same `Client` over a `Fake`, which
+//! records the requests and answers them.
+
+mod body;
+mod client;
+mod connection;
+mod cookies;
+mod deadlines;
+mod error;
+mod exchange;
+mod fake;
+mod form;
+mod guard;
+mod network;
+mod proxy;
+mod request;
+mod response;
+mod retry;
+mod settings;
+mod shelf;
+mod transport;
+
+pub mod address;
+
+pub use body::{Aborted, Body, BodyWriter};
+pub use client::Client;
+pub use cookies::CookieJar;
+pub use deadlines::Deadlines;
+pub use error::{BodyError, Error, Phase, SettingsError};
+pub use fake::{Fake, Reply, Sent};
+pub use form::Form;
+pub use proxy::Proxy;
+pub use rattlebell__datetime::DateTime;
+pub use rattlebell__http_client::Limits as MessageLimits;
+pub use rattlebell__http_client::{
+    Authorization, AuthorizationError, ExtensionMethod, Headers, Method, RedirectError, RedirectPolicy, RequestError,
+    ResponseError, SendError,
+};
+pub use rattlebell__json::{ParseError as JsonError, Value};
+pub use rattlebell__multipart::{Part, WriteError as FormError};
+pub use rattlebell__net_async::{beasync_connector, beasync_sockets, ConnectError, Connector, Socket};
+pub use rattlebell__tls_async::{
+    ConfigError, HandshakeError, RootsError, ServerNameError, SourceError, TlsError, TrustAnchor,
+};
+pub use rattlebell__url::{Part as UrlPart, Url};
+pub use request::RequestBuilder;
+pub use response::Response;
+pub use retry::RetryPolicy;
+pub use settings::{Limits, Reach, Settings, Trust};

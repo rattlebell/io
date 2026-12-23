@@ -1,0 +1,42 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::time::Duration;
+
+/// How often and after which pause a request is sent again. `RetryPolicy::default()` sends none again.
+///
+/// The client retries what may pass by itself: a connection that did not come about, one that was lost, and a response
+/// of status 408, 429, 502, 503, or 504. After the server may have acted on the request, only one of an idempotent
+/// method goes out again, such as a `GET` or a `PUT` and never a `POST`, and one with a streamed body never does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RetryPolicy {
+    /// The most retries of one request, over all its redirects.
+    pub max_retries: u32,
+    /// The longest pause before the first retry. It doubles before each further one.
+    pub first_pause: Duration,
+    /// The longest pause before any retry. A server that asks for a longer one by `retry-after` gets no retry.
+    pub max_pause: Duration,
+}
+
+impl Default for RetryPolicy {
+    /// No retry, and for whoever sets `max_retries` alone a pause of half a second that grows to 30 seconds.
+    fn default() -> RetryPolicy {
+        RetryPolicy { max_retries: 0, first_pause: Duration::from_millis(500), max_pause: Duration::from_secs(30) }
+    }
+}
+
+impl RetryPolicy {
+    /// The least and the longest pause before the next retry, after `retried` of them, or `None` where no further one
+    /// follows. `asked` is what the server asks for by `retry-after`.
+    ///
+    /// The client draws its pause between the two, so that clients that failed together do not come back together.
+    pub fn pauses(&self, retried: u32, asked: Option<Duration>) -> Option<(Duration, Duration)> {
+        let asked = asked.unwrap_or(Duration::ZERO);
+        if retried >= self.max_retries || asked > self.max_pause {
+            return None;
+        }
+        let doubled = 2u32.checked_pow(retried).and_then(|factor| self.first_pause.checked_mul(factor));
+        let longest = doubled.unwrap_or(Duration::MAX).min(self.max_pause);
+        Some((asked.max(longest / 2), asked.max(longest)))
+    }
+}

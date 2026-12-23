@@ -1,0 +1,128 @@
+#![dialect(Rust)]
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use beasync::time::timeout;
+use beasync::Handle;
+use rattlebell__http_client::{Method, Request};
+use rattlebell__net_async::Connector;
+
+use crate::body::Produce;
+use crate::cookies::CookieJar;
+use crate::deadlines::{Deadlines, End};
+use crate::error::{Error, Phase, SettingsError};
+use crate::fake::{Fake, FakeTransport};
+use crate::network::Network;
+use crate::request::RequestBuilder;
+use crate::response::Response;
+use crate::settings::Settings;
+use crate::transport::{Order, Transport};
+
+/// An HTTP/1.1 client. Build it once, and share it: a clone is the same client, with the same connections and cookies.
+///
+/// Once the last clone is dropped, its idle connections close. It holds sockets and secrets, so it has no `Debug`, no
+/// comparison, and no `Hash`.
+#[derive(Clone)]
+pub struct Client {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    handle: Handle,
+    transport: Box<dyn Transport>,
+    settings: Settings,
+    /// `None` where the client keeps no cookies.
+    cookies: Option<Mutex<CookieJar>>,
+}
+
+impl Client {
+    /// A client that connects through `connector`, which `beasync_connector!` writes in a program. It reads the roots
+    /// of the system where `settings` trust them, and opens no connection yet.
+    #[unconfined]
+    pub fn new<C: Connector>(handle: &Handle, connector: C, settings: Settings) -> Result<Client, SettingsError> {
+        settings.check()?;
+        let network = Network::new(handle, connector, &settings)?;
+        Ok(Client::over(handle, Box::new(network), settings))
+    }
+
+    /// The same client with `fake` in the place of the network, for a test.
+    #[unconfined]
+    pub fn fake(handle: &Handle, settings: Settings, fake: &Fake) -> Result<Client, SettingsError> {
+        settings.check()?;
+        let transport = FakeTransport::new(handle, fake, settings.limits.message);
+        Ok(Client::over(handle, Box::new(transport), settings))
+    }
+
+    #[unconfined]
+    fn over(handle: &Handle, transport: Box<dyn Transport>, settings: Settings) -> Client {
+        let cookies = settings.cookies.clone().map(Mutex::new);
+        Client { shared: Arc::new(Shared { handle: handle.clone(), transport, settings, cookies }) }
+    }
+
+    /// A `GET` of `url`, an absolute URL of `http` or `https`. Nothing happens before `RequestBuilder::send`, which
+    /// also tells of a URL that does not hold.
+    pub fn get(&self, url: &str) -> RequestBuilder {
+        self.request(Method::Get, url)
+    }
+
+    /// A `HEAD` of `url`, whose response has no body.
+    pub fn head(&self, url: &str) -> RequestBuilder {
+        self.request(Method::Head, url)
+    }
+
+    /// A `POST` to `url`.
+    pub fn post(&self, url: &str) -> RequestBuilder {
+        self.request(Method::Post, url)
+    }
+
+    /// A `PUT` to `url`.
+    pub fn put(&self, url: &str) -> RequestBuilder {
+        self.request(Method::Put, url)
+    }
+
+    /// A `PATCH` of `url`.
+    pub fn patch(&self, url: &str) -> RequestBuilder {
+        self.request(Method::Patch, url)
+    }
+
+    /// A `DELETE` of `url`.
+    pub fn delete(&self, url: &str) -> RequestBuilder {
+        self.request(Method::Delete, url)
+    }
+
+    /// A request of any method, such as `Method::parse` gives one.
+    pub fn request(&self, method: Method, url: &str) -> RequestBuilder {
+        RequestBuilder::new(self.clone(), method, url, self.shared.settings.deadlines)
+    }
+
+    /// A copy of the cookies the client holds now, or `None` where it keeps none.
+    pub fn cookies(&self) -> Option<CookieJar> {
+        self.shared.cookies.as_ref().map(|cookies| cookies.lock().unwrap().clone())
+    }
+
+    /// Closes the client: a later request is `Error::Closed`, the idle connections close in order, and it waits for
+    /// those a request still uses.
+    #[unconfined]
+    pub async fn close(&self) {
+        self.shared.transport.close().await
+    }
+
+    /// Sends `request`, with `stream` as the function that writes its body where it has one.
+    #[unconfined]
+    pub(crate) async fn send(
+        &self,
+        request: Request,
+        stream: Option<Produce>,
+        deadlines: Deadlines,
+    ) -> Result<Response, Error> {
+        let whole = End::after(Instant::now(), deadlines.whole);
+        let order = Order { request: &request, stream, deadlines: &deadlines };
+        let sending = self.shared.transport.send(order);
+        let answer = match timeout(&self.shared.handle, whole.left(Instant::now()), sending).await {
+            Ok(answer) => answer?,
+            Err(_) => return Err(Error::TimedOut(Phase::Whole)),
+        };
+        Ok(Response::new(&self.shared.handle, request.url().clone(), answer, whole))
+    }
+}

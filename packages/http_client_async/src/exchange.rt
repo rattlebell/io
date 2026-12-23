@@ -1,0 +1,407 @@
+#![dialect(Rust)]
+
+//! One request and its response on one connection, over the protocol machine of `rattlebell__http_client`. The request
+//! goes out beside the reading, so an early response is seen while a large body is still on its way.
+
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use beasync::time::timeout;
+use beasync::{race, yield_now, Either, Handle};
+use rattlebell__http_client::{
+    Connection, Event, Exchange as Machine, Limits as MessageLimits, Request, ResponseError, SendError,
+};
+use rattlebell__net_async::Socket;
+
+use crate::body::{Aborted, Produce, Stream};
+use crate::deadlines::{Deadlines, End};
+use crate::error::{BodyError, Error, Phase};
+use crate::transport::{is_repeatable, Answer, Piece, Pieces, Waiting};
+
+/// The most bytes one read takes from the socket.
+const READ_BYTES: usize = 16 * 1024;
+
+/// The most bytes of a request the server has to take within one `Deadlines::pause`. A TLS stream takes as many into
+/// one record.
+const PORTION_BYTES: usize = 16 * 1024;
+
+/// A connection lent for one exchange. Whoever drops it closes the connection.
+pub(crate) trait Lent: Send {
+    /// Takes the connection back for the next request.
+    #[unconfined]
+    fn give_back(self: Box<Self>);
+}
+
+/// Why no next event comes from a connection.
+pub(crate) enum Broken {
+    /// The socket failed.
+    Socket,
+    /// What came is no response.
+    Response(ResponseError),
+}
+
+impl Broken {
+    /// The fault where the head of a response was awaited. A socket that failed is told to `machine` as the end of the
+    /// connection there, so a reset and a close are the same fault.
+    pub(crate) fn before_head(self, machine: &mut Machine) -> ResponseError {
+        let error = match self {
+            Broken::Response(error) => return error,
+            Broken::Socket => {
+                machine.receive_end();
+                machine.next_event().err()
+            }
+        };
+        error.unwrap_or(ResponseError::ClosedInsideResponse)
+    }
+}
+
+/// The next event of `machine`, which gets what comes from `socket` until it has one. A call that is dropped before it
+/// is ready loses nothing.
+///
+/// The other tasks have a turn after each read, so a peer that always has more holds no worker for ever.
+#[unconfined]
+pub(crate) async fn next_event<S: Socket>(socket: &S, machine: &mut Machine) -> Result<Event, Broken> {
+    let mut buffer = Vec::new();
+    loop {
+        if let Some(event) = machine.next_event().map_err(Broken::Response)? {
+            return Ok(event);
+        }
+        if buffer.is_empty() {
+            buffer = vec![0; READ_BYTES];
+        }
+        match socket.read(&mut buffer).await {
+            Ok(0) => machine.receive_end(),
+            Ok(count) => machine.receive(&buffer[..count]),
+            Err(_) => return Err(Broken::Socket),
+        }
+        yield_now().await;
+    }
+}
+
+/// Why an exchange ends before its response does.
+enum Fault {
+    Broken(Broken),
+    TimedOut(Phase),
+    Aborted,
+    Length(SendError),
+}
+
+impl Fault {
+    /// The same before the head of the response came to `machine`.
+    fn into_error(self, machine: &mut Machine) -> Error {
+        match self {
+            Fault::Broken(broken) => Error::Response(broken.before_head(machine)),
+            Fault::TimedOut(phase) => Error::TimedOut(phase),
+            Fault::Aborted => Error::BodyAborted,
+            Fault::Length(error) => Error::BodyLength(error),
+        }
+    }
+
+    /// The same in the body of the response.
+    fn into_body_error(self) -> BodyError {
+        match self {
+            Fault::Broken(Broken::Socket) => BodyError::Lost,
+            Fault::Broken(Broken::Response(error)) => BodyError::Response(error),
+            Fault::TimedOut(phase) => BodyError::TimedOut(phase),
+            Fault::Aborted => BodyError::Aborted,
+            Fault::Length(error) => BodyError::Length(error),
+        }
+    }
+}
+
+/// A request on its way out: the machine of its exchange, and what is still to be written.
+pub(crate) struct Outgoing {
+    machine: Machine,
+    upload: Upload,
+}
+
+impl Outgoing {
+    /// `request` with `stream`, the function that writes its body where the request declares one it does not hold.
+    /// Without the function such a request is `Error::BodyGone`.
+    #[unconfined]
+    pub(crate) fn start(
+        request: &Request,
+        stream: Option<Produce>,
+        limits: MessageLimits,
+    ) -> Result<Outgoing, Error> {
+        if stream.is_none() && !is_repeatable(request) {
+            return Err(Error::BodyGone);
+        }
+        let (machine, waiting) = Machine::start(request, limits);
+        let stream = stream.map(Stream::start);
+        Ok(Outgoing { machine, upload: Upload { waiting, taken: 0, portion: None, stream } })
+    }
+
+    /// Runs the function of the body to its end, before anything is written, and gives the bytes it handed over.
+    #[unconfined]
+    pub(crate) async fn collect(&mut self) -> Result<Vec<u8>, Error> {
+        let mut body = Vec::new();
+        while let Some(stream) = &mut self.upload.stream {
+            let pulled = stream.next().await;
+            if let Ok(Some(chunk)) = &pulled {
+                body.extend_from_slice(chunk);
+            }
+            self.upload.take(&mut self.machine, pulled).map_err(|fault| fault.into_error(&mut self.machine))?;
+        }
+        Ok(body)
+    }
+}
+
+/// What is still to be written of a request.
+struct Upload {
+    /// Bytes for the socket.
+    waiting: Vec<u8>,
+    /// How many of them it took.
+    taken: usize,
+    /// The part of them on its way.
+    portion: Option<Portion>,
+    /// The function that writes the body, until its end.
+    stream: Option<Stream>,
+}
+
+/// The bytes of a request the server has to take before `due`.
+struct Portion {
+    /// Where it ends in `Upload::waiting`.
+    end: usize,
+    due: End,
+}
+
+/// How far an upload came.
+enum Step {
+    /// The function of the body gave its next bytes, or came to its end.
+    Pulled(Result<Option<Vec<u8>>, Aborted>),
+    /// Everything is on its way to the server.
+    Sent,
+    /// The socket takes nothing more. The server may still have answered.
+    Refused,
+    /// The server took no portion within the pause.
+    TooSlow,
+}
+
+impl Upload {
+    /// Writes what waits, then asks the function of the body for more. A call that is dropped before it is ready loses
+    /// nothing.
+    #[unconfined]
+    async fn advance<S: Socket>(&mut self, handle: &Handle, socket: &S, pause: Duration) -> Step {
+        while self.taken < self.waiting.len() || self.portion.is_some() {
+            let length = self.waiting.len();
+            let taken = self.taken;
+            let portion = self.portion.get_or_insert_with(|| Portion {
+                end: length.min(taken + PORTION_BYTES),
+                due: End::after(Instant::now(), pause),
+            });
+            let (end, left) = (portion.end, portion.due.left(Instant::now()));
+            match timeout(handle, left, self.write_portion(socket, end)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Step::Refused,
+                Err(_) => return Step::TooSlow,
+            }
+        }
+        self.waiting.clear();
+        self.taken = 0;
+        match &mut self.stream {
+            Some(stream) => Step::Pulled(stream.next().await),
+            None => Step::Sent,
+        }
+    }
+
+    /// Writes the bytes that wait up to `end`, and waits until they are on their way.
+    #[unconfined]
+    async fn write_portion<S: Socket>(&mut self, socket: &S, end: usize) -> io::Result<()> {
+        while self.taken < end {
+            let count = socket.write(&self.waiting[self.taken..end]).await?;
+            if count == 0 {
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            }
+            self.taken += count;
+            yield_now().await;
+        }
+        socket.flush().await?;
+        self.portion = None;
+        Ok(())
+    }
+
+    /// Adds what the function of the body gave to the bytes that wait, as `machine` frames it. The machine judges the
+    /// length of the body.
+    #[unconfined]
+    fn take(&mut self, machine: &mut Machine, pulled: Result<Option<Vec<u8>>, Aborted>) -> Result<(), Fault> {
+        let framed = match pulled {
+            Ok(Some(chunk)) => machine.send_body(&chunk),
+            Ok(None) => {
+                self.stream = None;
+                machine.finish_body()
+            }
+            Err(Aborted) => return Err(Fault::Aborted),
+        };
+        self.waiting.extend_from_slice(&framed.map_err(Fault::Length)?);
+        Ok(())
+    }
+}
+
+/// How long the next event of a response may take, counted from when nothing of the request is left to send.
+struct Wait {
+    phase: Phase,
+    most: Duration,
+    /// `None` until then.
+    end: Option<End>,
+}
+
+impl Wait {
+    fn new(phase: Phase, most: Duration) -> Wait {
+        Wait { phase, most, end: None }
+    }
+}
+
+/// An exchange whose response has not ended.
+struct Running<S> {
+    handle: Handle,
+    socket: Arc<S>,
+    lent: Box<dyn Lent>,
+    machine: Machine,
+    /// `None` once nothing of the request is left to send.
+    upload: Option<Upload>,
+    /// Whether the socket refused a part of the request, so that the server may wait for it.
+    is_cut: bool,
+    pause: Duration,
+}
+
+impl<S: Socket> Running<S> {
+    /// The next event of the response. The rest of the request goes out beside. A call that is dropped before it is
+    /// ready loses nothing.
+    #[unconfined]
+    async fn next_event(&mut self, wait: &mut Wait) -> Result<Event, Fault> {
+        while let Some(upload) = &mut self.upload {
+            let reading = next_event(&*self.socket, &mut self.machine);
+            let step = match race(reading, upload.advance(&self.handle, &*self.socket, self.pause)).await {
+                Either::First(event) => return event.map_err(Fault::Broken),
+                Either::Second(step) => step,
+            };
+            match step {
+                Step::Pulled(pulled) => upload.take(&mut self.machine, pulled)?,
+                Step::Sent => self.upload = None,
+                Step::Refused => {
+                    self.upload = None;
+                    self.is_cut = true;
+                }
+                Step::TooSlow => return Err(Fault::TimedOut(Phase::Pause)),
+            }
+        }
+        let now = Instant::now();
+        let most = wait.most;
+        let end = *wait.end.get_or_insert_with(|| End::after(now, most));
+        match timeout(&self.handle, end.left(now), next_event(&*self.socket, &mut self.machine)).await {
+            Ok(event) => event.map_err(Fault::Broken),
+            Err(_) => Err(Fault::TimedOut(wait.phase)),
+        }
+    }
+
+    /// Gives the connection back where it can serve another request, and closes it where it cannot.
+    #[unconfined]
+    fn end(self) {
+        let is_sent = self.upload.is_none() && !self.is_cut;
+        if is_sent && matches!(self.machine.finish(), Connection::Reusable) {
+            // Whoever gets the connection next is the only one who holds its socket.
+            drop(self.socket);
+            self.lent.give_back();
+        }
+    }
+}
+
+/// The body of the response of one exchange. The connection goes back at the end of the body, and it closes at the first
+/// fault or with the drop of this.
+pub(crate) struct Exchange<S> {
+    /// `None` once the response has ended or failed.
+    running: Option<Running<S>>,
+    /// The next piece, where it has come already.
+    ahead: Option<Result<Piece, BodyError>>,
+}
+
+impl<S: Socket> Exchange<S> {
+    /// Sends `outgoing` over `socket`, and gives the response once its head is there.
+    #[unconfined]
+    pub(crate) async fn begin(
+        handle: &Handle,
+        socket: Arc<S>,
+        lent: Box<dyn Lent>,
+        outgoing: Outgoing,
+        deadlines: &Deadlines,
+    ) -> Result<Answer, Error> {
+        let Outgoing { machine, upload } = outgoing;
+        let pause = deadlines.pause;
+        let mut running =
+            Running { handle: handle.clone(), socket, lent, machine, upload: Some(upload), is_cut: false, pause };
+        let mut wait = Wait::new(Phase::Head, deadlines.head);
+        loop {
+            match running.next_event(&mut wait).await {
+                Ok(Event::Response(head)) => {
+                    let mut exchange = Exchange { running: Some(running), ahead: None };
+                    exchange.look_ahead();
+                    return Ok(Answer { head, body: Box::new(exchange) });
+                }
+                // The machine gives nothing of a body before the head, so this is an interim response.
+                Ok(Event::Interim(_) | Event::Body(_) | Event::End { .. }) => {}
+                Err(fault) => return Err(fault.into_error(&mut running.machine)),
+            }
+        }
+    }
+
+    #[unconfined]
+    async fn read_on(&mut self) -> Result<Piece, BodyError> {
+        let piece = match (self.ahead.take(), &mut self.running) {
+            (Some(piece), _) => piece,
+            (None, Some(running)) => {
+                let mut wait = Wait::new(Phase::Pause, running.pause);
+                let event = running.next_event(&mut wait).await;
+                self.settle(event)
+            }
+            (None, None) => Err(BodyError::Lost),
+        };
+        self.look_ahead();
+        piece
+    }
+
+    /// Reads the next piece where its bytes are there, without a wait. So the connection goes back with the last bytes
+    /// of a body, also where the caller asks for no end behind them.
+    #[unconfined]
+    fn look_ahead(&mut self) {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        self.ahead = match running.machine.next_event() {
+            Ok(None) => None,
+            Ok(Some(event)) => Some(self.settle(Ok(event))),
+            Err(error) => Some(self.settle(Err(Fault::Broken(Broken::Response(error))))),
+        };
+    }
+
+    /// The piece `event` brings. At the end and at a fault the exchange is over.
+    #[unconfined]
+    fn settle(&mut self, event: Result<Event, Fault>) -> Result<Piece, BodyError> {
+        match event {
+            Ok(Event::Body(bytes)) => Ok(Piece::Data(bytes)),
+            Ok(Event::End { trailers }) => {
+                if let Some(running) = self.running.take() {
+                    running.end();
+                }
+                Ok(Piece::End(trailers))
+            }
+            // The machine gives no second head.
+            Ok(Event::Interim(_) | Event::Response(_)) => {
+                self.running = None;
+                Err(BodyError::Lost)
+            }
+            Err(fault) => {
+                self.running = None;
+                Err(fault.into_body_error())
+            }
+        }
+    }
+}
+
+impl<S: Socket> Pieces for Exchange<S> {
+    #[unconfined]
+    fn next(&mut self) -> Waiting<'_, Result<Piece, BodyError>> {
+        Box::pin(self.read_on())
+    }
+}

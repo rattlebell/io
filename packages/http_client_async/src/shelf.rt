@@ -1,0 +1,43 @@
+#![dialect(Rust)]
+
+/// A bounded map that keeps the entries asked for last. Once closed, it holds none and takes none.
+pub(crate) struct Shelf<K, V> {
+    most: usize,
+    /// The one asked for last stands at the end. `None` once the shelf is closed.
+    entries: Option<Vec<(K, V)>>,
+}
+
+/// What `Shelf::fetch` gives.
+pub(crate) struct Fetched<V> {
+    pub(crate) value: V,
+    /// The value that left to make room.
+    pub(crate) evicted: Option<V>,
+}
+
+impl<K: Clone + PartialEq, V: Clone> Shelf<K, V> {
+    /// A shelf of `most` entries, and of one where that is 0.
+    pub(crate) fn new(most: usize) -> Shelf<K, V> {
+        Shelf { most: most.max(1), entries: Some(Vec::new()) }
+    }
+
+    /// The value of `key`, which `make` makes where there is none, or `None` once the shelf is closed.
+    pub(crate) fn fetch(&mut self, key: &K, make: impl FnOnce() -> V) -> Option<Fetched<V>> {
+        let entries = self.entries.as_mut()?;
+        if let Some(index) = entries.iter().position(|(held, _)| held == key) {
+            let entry = entries.remove(index);
+            let value = entry.1.clone();
+            entries.push(entry);
+            return Some(Fetched { value, evicted: None });
+        }
+        let evicted = if entries.len() < self.most { None } else { Some(entries.remove(0).1) };
+        let value = make();
+        entries.push((key.clone(), value.clone()));
+        Some(Fetched { value, evicted })
+    }
+
+    /// Closes the shelf for good, and gives the values it held.
+    pub(crate) fn close(&mut self) -> Vec<V> {
+        let entries = self.entries.take().unwrap_or_default();
+        entries.into_iter().map(|(_, value)| value).collect()
+    }
+}

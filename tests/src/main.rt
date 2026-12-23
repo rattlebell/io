@@ -4,6 +4,7 @@
 //! its first failed check. Exit 0 means every package passed.
 
 mod http_async;
+mod http_client_async;
 mod lawful;
 mod memory;
 mod net_async;
@@ -14,6 +15,7 @@ mod tls_async;
 
 fn main() {
     http_async::run();
+    http_client_async::run();
     net_async::run();
     pool_async::run();
     secure_random::run();

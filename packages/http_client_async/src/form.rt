@@ -1,0 +1,28 @@
+#![dialect(Rust)]
+
+use rattlebell__multipart::Part;
+
+/// A form of `multipart/form-data`, as a browser sends one with files.
+///
+/// It holds what a user filled in, so it has no `Debug`, no comparison, and no `Hash`.
+#[derive(Clone, Default)]
+pub struct Form {}
+
+impl Form {
+    /// A form without parts.
+    pub fn new() -> Form {
+        Form::default()
+    }
+
+    /// This form with one more field of text.
+    pub fn with_text(self, name: &str, value: &str) -> Form {
+        let _ = (name, value);
+        self
+    }
+
+    /// This form with one more part, such as a file.
+    pub fn with_part(self, part: Part, data: Vec<u8>) -> Form {
+        let _ = (part, data);
+        self
+    }
+}

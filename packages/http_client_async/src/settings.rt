@@ -1,0 +1,121 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::time::Duration;
+
+use rattlebell__http_client::{Limits as MessageLimits, RedirectPolicy};
+use rattlebell__tls_async::TrustAnchor;
+
+use crate::cookies::CookieJar;
+use crate::deadlines::Deadlines;
+use crate::error::SettingsError;
+use crate::proxy::Proxy;
+use crate::retry::RetryPolicy;
+
+/// What a `Client` does. Name the fields you change and take the others from the default, as in
+/// `Settings { reach: Reach::Public, ..Settings::default() }`, so that a field added later does not break the call.
+///
+/// It may hold a password and cookies, so it has no `Debug`, no comparison, and no `Hash`.
+#[derive(Clone)]
+pub struct Settings {
+    /// How long a request waits. A request may bring its own.
+    pub deadlines: Deadlines,
+    /// How many connections the client keeps, and how large a response may be.
+    pub limits: Limits,
+    /// Which redirects the client follows. With `None` it hands out the redirect itself, a response of status 3xx.
+    pub redirects: Option<RedirectPolicy>,
+    /// How often the client sends a request again. By default never.
+    pub retries: RetryPolicy,
+    /// The proxy every request goes through, or `None` for the way straight to the server. The client reads no
+    /// environment variable.
+    pub proxy: Option<Proxy>,
+    /// Whom the client trusts to say who a server is.
+    pub trust: Trust,
+    /// The cookies the client begins with, or `None` for a client that keeps none. `CookieJar::new()` begins empty.
+    pub cookies: Option<CookieJar>,
+    /// Which addresses the client connects to. Take `Reach::Public` where a URL comes from a user.
+    pub reach: Reach,
+}
+
+impl Default for Settings {
+    /// The defaults of each part, no retry, no proxy, the roots of the system, no cookies, and every address.
+    fn default() -> Settings {
+        Settings {
+            deadlines: Deadlines::default(),
+            limits: Limits::default(),
+            redirects: Some(RedirectPolicy::default()),
+            retries: RetryPolicy::default(),
+            proxy: None,
+            trust: Trust::System,
+            cookies: None,
+            reach: Reach::Anywhere,
+        }
+    }
+}
+
+impl Settings {
+    /// Whether the parts go together.
+    pub(crate) fn check(&self) -> Result<(), SettingsError> {
+        match (self.reach, &self.proxy) {
+            (Reach::Public, Some(_)) => Err(SettingsError::GuardWithProxy),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// How many connections the client keeps, for how long, and how large a response may be. An origin is a scheme, a host,
+/// and a port. In each time, `Duration::MAX` means for ever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Limits {
+    /// The most connections to one origin at one time. A further request waits for one, within `Deadlines::connect`.
+    pub connections: usize,
+    /// The most connections to one origin that lie idle.
+    pub idle: usize,
+    /// The most origins the client keeps connections to. For one more, the origin asked longest ago leaves with its
+    /// idle connections. With 0 the client keeps one.
+    pub origins: usize,
+    /// How old a connection may be to take another request.
+    pub life: Duration,
+    /// How long a connection may lie idle. Many servers end one after 60 seconds.
+    pub idle_time: Duration,
+    /// How large a response may be on the wire. `Response::bytes` bounds what is held in memory, so the default sets
+    /// no bound on a body, which may be streamed.
+    pub message: MessageLimits,
+}
+
+impl Default for Limits {
+    /// 100 connections and 10 idle ones to an origin, 64 origins, a life of 5 minutes, 50 seconds idle, and of a
+    /// response 64 KiB and 128 fields of a head.
+    fn default() -> Limits {
+        Limits {
+            connections: 100,
+            idle: 10,
+            origins: 64,
+            life: Duration::from_secs(5 * 60),
+            idle_time: Duration::from_secs(50),
+            message: MessageLimits { max_body_bytes: u64::MAX, ..MessageLimits::default() },
+        }
+    }
+}
+
+/// Whom a client trusts to say who a server of `https` is.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Trust {
+    /// The roots of this machine, which `rattlebell__tls_async::read_system_roots` finds. `Client::new` reads them, and
+    /// fails where there are none.
+    System,
+    /// These alone, such as the CA of your own servers from `rattlebell__tls_async::read_roots`. With an empty list
+    /// the client speaks `http` and refuses `https`.
+    Only(Vec<TrustAnchor>),
+}
+
+/// Which addresses a client connects to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Reach {
+    /// Every address.
+    Anywhere,
+    /// Those of the public internet alone, for URLs that come from the users of a program. The client refuses the own
+    /// machine and every private network, by the address a name resolves to and again for each redirect. It goes with
+    /// no proxy, since a proxy looks the name up itself.
+    Public,
+}

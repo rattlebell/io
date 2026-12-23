@@ -1,0 +1,88 @@
+#![dialect(Rust)]
+
+//! Which addresses belong to the public internet, by the registries of special-purpose addresses of IANA. `Reach::Public`
+//! holds a client to them.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use rattlebell__url::Host;
+
+/// Whether `address` is one of the public internet: no loopback, no private or shared network, no link, no multicast,
+/// no block for documents or tests, and none that is reserved.
+///
+/// An IPv6 address that carries an IPv4 address, such as `::ffff:10.0.0.1` or one behind the translator of
+/// `64:ff9b::/96`, is judged by the latter. It says nothing about whose machine an address belongs to, so the public
+/// address of the own machine counts as public here.
+pub fn is_public(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => is_public_v4(address),
+        IpAddr::V6(address) => match carried_v4(address) {
+            Some(carried) => is_public_v4(carried),
+            None => is_public_v6(address),
+        },
+    }
+}
+
+/// Whether a request to `host` may be public. A name other than `localhost` may be, since only its lookup tells where
+/// it leads.
+pub(crate) fn is_public_host(host: &Host) -> bool {
+    match host {
+        Host::Ipv4(address) => is_public(IpAddr::V4(*address)),
+        Host::Ipv6(address) => is_public(IpAddr::V6(*address)),
+        Host::Name(name) => !is_localhost(name),
+        Host::Future(_) => false,
+    }
+}
+
+/// Whether `name` is `localhost` or a name below it, which RFC 6761 keeps for the own machine.
+fn is_localhost(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    name == "localhost" || name.ends_with(".localhost")
+}
+
+fn is_public_v4(address: Ipv4Addr) -> bool {
+    !matches!(
+        address.octets(),
+        // The own network, private use, shared by the customers of a carrier, and loopback.
+        [0 | 10 | 127, ..]
+            | [100, 64..=127, ..]
+            | [172, 16..=31, ..]
+            | [192, 168, ..]
+            // The link, where clouds hand out credentials at 169.254.169.254.
+            | [169, 254, ..]
+            // Protocol assignments, and the relays of 6to4.
+            | [192, 0, 0, _]
+            | [192, 88, 99, _]
+            // Documents and benchmarks.
+            | [192, 0, 2, _]
+            | [198, 51, 100, _]
+            | [203, 0, 113, _]
+            | [198, 18 | 19, ..]
+            // Multicast, reserved, and broadcast.
+            | [224..=255, ..]
+    )
+}
+
+/// The only block of IPv6 for the public is `2000::/3`, and some blocks in it are not.
+fn is_public_v6(address: Ipv6Addr) -> bool {
+    match address.segments() {
+        // Protocol assignments, Teredo among them, which carries an IPv4 address.
+        [0x2001, 0..=0x01ff, ..] => false,
+        // Documents.
+        [0x2001, 0x0db8, ..] => false,
+        [0x3fff, 0..=0x0fff, ..] => false,
+        // 6to4, which carries an IPv4 address.
+        [0x2002, ..] => false,
+        [0x2000..=0x3fff, ..] => true,
+        _ => false,
+    }
+}
+
+/// The IPv4 address in a mapped one, `::ffff:0:0/96`, or in one of the translators of RFC 6052, `64:ff9b::/96`.
+fn carried_v4(address: Ipv6Addr) -> Option<Ipv4Addr> {
+    match address.octets() {
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d] => Some(Ipv4Addr::new(a, b, c, d)),
+        [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d] => Some(Ipv4Addr::new(a, b, c, d)),
+        _ => None,
+    }
+}

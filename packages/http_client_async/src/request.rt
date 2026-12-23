@@ -1,0 +1,82 @@
+#![dialect(Rust)]
+
+use rattlebell__http_client::{Body as WireBody, Method, Request};
+use rattlebell__url::parse;
+
+use crate::body::{Body, Produce, Source};
+use crate::client::Client;
+use crate::deadlines::Deadlines;
+use crate::error::Error;
+use crate::response::Response;
+
+/// A request on its way to `send`. Each `with_` method takes it and gives it changed. The first part that does not hold
+/// is the error of `send`, so a call has one `?` at its end.
+///
+/// It may hold a password and a function, so it has no `Debug`, no comparison, and no `Hash`.
+pub struct RequestBuilder {
+    client: Client,
+    /// The request so far, or the first fault.
+    draft: Result<Draft, Error>,
+    deadlines: Deadlines,
+}
+
+/// A request without its fault.
+struct Draft {
+    request: Request,
+    /// The function that writes the body, where the body is a streamed one.
+    stream: Option<Produce>,
+}
+
+impl RequestBuilder {
+    pub(crate) fn new(client: Client, method: Method, url: &str, deadlines: Deadlines) -> RequestBuilder {
+        RequestBuilder { client, draft: Draft::new(method, url), deadlines }
+    }
+
+    /// This request with the header `name`, in place of any of that name. `host`, `content-length`, and
+    /// `transfer-encoding` are not for a caller to set.
+    pub fn with_header(self, name: &str, value: &str) -> RequestBuilder {
+        self.with_changed(|request| request.with_header(name, value).map_err(Error::from))
+    }
+
+    /// This request with `body`, in place of the one it had.
+    pub fn with_body(self, body: Body) -> RequestBuilder {
+        let (body, stream) = match body.source {
+            Source::Bytes(bytes) if bytes.is_empty() => (WireBody::Empty, None),
+            Source::Bytes(bytes) => (WireBody::Whole(bytes), None),
+            Source::Stream { length: Some(length), produce } => (WireBody::Sized(length), Some(produce)),
+            Source::Stream { length: None, produce } => (WireBody::Chunked, Some(produce)),
+        };
+        let mut builder = self.with_changed(|request| request.with_body(body).map_err(Error::from));
+        if let Ok(draft) = &mut builder.draft {
+            draft.stream = stream;
+        }
+        builder
+    }
+
+    /// This request with deadlines of its own, in place of those of `Settings`.
+    pub fn with_deadlines(self, deadlines: Deadlines) -> RequestBuilder {
+        RequestBuilder { deadlines, ..self }
+    }
+
+    /// Sends the request, and gives the response once its head is there. A response of any status is `Ok`.
+    ///
+    /// Whoever drops the future gives the request up, and its connection closes.
+    #[unconfined]
+    pub async fn send(self) -> Result<Response, Error> {
+        let draft = self.draft?;
+        self.client.send(draft.request, draft.stream, self.deadlines).await
+    }
+
+    /// Changes the request, unless it has a fault already.
+    fn with_changed(self, change: impl FnOnce(Request) -> Result<Request, Error>) -> RequestBuilder {
+        let RequestBuilder { client, draft, deadlines } = self;
+        let draft = draft.and_then(|Draft { request, stream }| Ok(Draft { request: change(request)?, stream }));
+        RequestBuilder { client, draft, deadlines }
+    }
+}
+
+impl Draft {
+    fn new(method: Method, url: &str) -> Result<Draft, Error> {
+        Ok(Draft { request: Request::new(method, &parse(url)?)?, stream: None })
+    }
+}

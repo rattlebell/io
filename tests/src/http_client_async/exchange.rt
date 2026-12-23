@@ -1,0 +1,259 @@
+//! One request and its response, over a `Fake`, whose reply the client reads as it reads one from a server.
+
+use std::time::Duration;
+
+use beasync::Handle;
+use rattlebell__http_client_async::{
+    Aborted, Body, BodyError, Client, Deadlines, Error, Fake, Method, Phase, Reply, RequestError, ResponseError,
+    SendError, Sent, Settings, UrlPart,
+};
+
+use crate::runtime::run_on_runtime;
+
+const URL: &str = "http://shop.example/basket?id=7";
+
+pub fn run() {
+    a_request_and_its_response();
+    a_fake_shows_no_secret();
+    bodies_of_a_request();
+    a_streamed_body_that_does_not_hold();
+    a_long_body_comes_in_chunks();
+    the_limit_of_a_body();
+    a_chunked_body_with_trailers();
+    responses_that_do_not_hold();
+    deadlines();
+    requests_that_do_not_hold();
+    a_closed_client();
+}
+
+/// A client over a fake that answers every request with `reply`.
+pub fn answered(handle: &Handle, settings: Settings, reply: Reply) -> (Client, Fake) {
+    let fake = Fake::new(move |_| reply.clone());
+    let client = Client::fake(handle, settings, &fake).unwrap();
+    (client, fake)
+}
+
+fn a_request_and_its_response() {
+    run_on_runtime(|handle| async move {
+        let fake = Fake::new(|sent: Sent| {
+            assert_eq!(sent.method, Method::Get);
+            Reply::new(200).with_header("X-Colour", "red").with_body("three red apples")
+        });
+        let client = Client::fake(&handle, Settings::default(), &fake).unwrap();
+        let mut response = client.get(URL).with_header("Accept", "text/plain").send().await.unwrap();
+        assert_eq!((response.status(), response.is_success()), (200, true));
+        assert_eq!(response.headers().get_str("x-colour"), Some("red"));
+        assert_eq!(response.url().to_string(), URL);
+        assert!(response.trailers().is_none());
+        assert_eq!(response.bytes(16).await.unwrap(), b"three red apples");
+        assert_eq!(response.chunk().await, Ok(None));
+        assert!(response.trailers().unwrap().is_empty());
+
+        // The recorded request.
+        let sent = fake.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].url.to_string(), URL);
+        assert_eq!(sent[0].headers.get_str("accept"), Some("text/plain"));
+        assert!(sent[0].body.is_empty());
+
+        let missing = Fake::new(|_| Reply::new(404));
+        let client = Client::fake(&handle, Settings::default(), &missing).unwrap();
+        let mut response = client.head(URL).send().await.unwrap();
+        assert_eq!((response.status(), response.is_success()), (404, false));
+        assert_eq!(response.chunk().await, Ok(None));
+        assert_eq!(missing.sent()[0].method, Method::Head);
+    });
+}
+
+fn a_fake_shows_no_secret() {
+    run_on_runtime(|handle| async move {
+        let (client, fake) = answered(&handle, Settings::default(), Reply::new(204));
+        let builder = client.post(URL).with_header("Authorization", "Bearer s3cret").with_body(Body::from("pin 1234"));
+        builder.send().await.unwrap();
+        let text = format!("{:?}", fake.sent());
+        assert!(text.starts_with("[Sent(POST http://shop.example/basket?***, "), "{}", text);
+        assert!(text.ends_with(", 8 bytes)]"), "{}", text);
+        for secret in ["s3cret", "1234", "id=7"] {
+            assert!(!text.contains(secret), "{} shows {}", text, secret);
+        }
+        let reply = Reply::new(200).with_header("set-cookie", "s3cret").with_body("s3cret");
+        assert_eq!(format!("{:?}", reply), "Reply(200, 1 headers, 6 bytes)");
+    });
+}
+
+fn bodies_of_a_request() {
+    run_on_runtime(|handle| async move {
+        let (client, fake) = answered(&handle, Settings::default(), Reply::new(204));
+        let streamed = Body::stream(|mut writer| async move {
+            for part in ["one ", "", "two ", "three"] {
+                writer.write(part.as_bytes().to_vec()).await?;
+            }
+            Ok(())
+        });
+        let sized = Body::sized(4, |mut writer| async move {
+            writer.write(b"ab".to_vec()).await?;
+            writer.write(b"cd".to_vec()).await
+        });
+        for (body, expected) in [
+            (Body::empty(), ""),
+            (Body::from("text"), "text"),
+            (Body::from(vec![0x41, 0x42]), "AB"),
+            (streamed, "one two three"),
+            (sized, "abcd"),
+        ] {
+            let response = client.put(URL).with_body(body).send().await.unwrap();
+            assert_eq!(response.status(), 204);
+            assert_eq!(fake.sent().last().unwrap().body, expected.as_bytes());
+        }
+    });
+}
+
+fn a_streamed_body_that_does_not_hold() {
+    run_on_runtime(|handle| async move {
+        let (client, fake) = answered(&handle, Settings::default(), Reply::new(204));
+        let send = |body: Body| client.post(URL).with_body(body).send();
+
+        let short = Body::sized(5, |mut writer| async move { writer.write(b"four".to_vec()).await });
+        let error = send(short).await.err();
+        assert!(matches!(error, Some(Error::BodyLength(SendError::BodyTooShort { missing: 1 }))), "{:?}", error);
+        let long = Body::sized(3, |mut writer| async move { writer.write(b"four".to_vec()).await });
+        let error = send(long).await.err();
+        assert!(matches!(error, Some(Error::BodyLength(SendError::BodyTooLong { excess: 1 }))), "{:?}", error);
+        let broken = Body::stream(|mut writer| async move {
+            writer.write(b"four".to_vec()).await?;
+            Err(Aborted)
+        });
+        let error = send(broken).await.err();
+        assert!(matches!(error, Some(Error::BodyAborted)), "{:?}", error);
+        assert!(fake.sent().is_empty());
+    });
+}
+
+fn a_long_body_comes_in_chunks() {
+    run_on_runtime(|handle| async move {
+        let body: Vec<u8> = (0..100_000u32).map(|index| index as u8).collect();
+        let (client, _) = answered(&handle, Settings::default(), Reply::new(200).with_body(body.clone()));
+        let mut response = client.get(URL).send().await.unwrap();
+        let mut read = Vec::new();
+        let mut chunks = 0;
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            assert!(!chunk.is_empty() && chunk.len() <= 16 * 1024, "{}", chunk.len());
+            read.extend_from_slice(&chunk);
+            chunks += 1;
+        }
+        assert_eq!(read, body);
+        assert!(chunks > 6, "{}", chunks);
+
+        let mut response = client.get(URL).send().await.unwrap();
+        let first = response.chunk().await.unwrap().unwrap();
+        assert_eq!([first, response.bytes(100_000).await.unwrap()].concat(), body);
+    });
+}
+
+fn the_limit_of_a_body() {
+    run_on_runtime(|handle| async move {
+        let (client, _) = answered(&handle, Settings::default(), Reply::new(200).with_body("12345"));
+        let mut response = client.get(URL).send().await.unwrap();
+        assert_eq!(response.bytes(4).await, Err(BodyError::TooLarge));
+        // It stays so.
+        assert_eq!(response.bytes(5).await, Err(BodyError::TooLarge));
+        assert_eq!(response.chunk().await, Err(BodyError::TooLarge));
+
+        let mut settings = Settings::default();
+        settings.limits.message.max_body_bytes = 4;
+        let (client, _) = answered(&handle, settings, Reply::new(200).with_body("12345"));
+        let mut response = client.get(URL).send().await.unwrap();
+        assert_eq!(response.bytes(100).await, Err(BodyError::Response(ResponseError::BodyTooLarge)));
+    });
+}
+
+fn a_chunked_body_with_trailers() {
+    run_on_runtime(|handle| async move {
+        let reply = Reply::new(200)
+            .with_header("transfer-encoding", "chunked")
+            .with_body("3\r\none\r\n4;note\r\n two\r\n0\r\nx-sum: 7\r\n\r\n");
+        let (client, _) = answered(&handle, Settings::default(), reply);
+        let mut response = client.get(URL).send().await.unwrap();
+        assert_eq!(response.chunk().await.unwrap().unwrap(), b"one");
+        assert!(response.trailers().is_none());
+        assert_eq!(response.bytes(100).await.unwrap(), b" two");
+        assert_eq!(response.trailers().unwrap().get_str("x-sum"), Some("7"));
+    });
+}
+
+fn responses_that_do_not_hold() {
+    run_on_runtime(|handle| async move {
+        for (reply, expected) in [
+            (Reply::lost(), ResponseError::ClosedBeforeResponse),
+            (Reply::new(200).with_header("bad name", "a"), ResponseError::InvalidFieldLine),
+            (Reply::new(1000), ResponseError::InvalidStatusLine),
+            // An interim response, and the end of the connection behind it.
+            (Reply::new(103), ResponseError::ClosedInsideResponse),
+        ] {
+            let (client, _) = answered(&handle, Settings::default(), reply);
+            match client.get(URL).send().await {
+                Err(Error::Response(error)) => assert_eq!(error, expected),
+                other => panic!("{:?} in place of {:?}", other.err(), expected),
+            }
+        }
+
+        let cut = Reply::new(200).with_header("content-length", "9").with_body("four");
+        let (client, _) = answered(&handle, Settings::default(), cut);
+        let mut response = client.get(URL).send().await.unwrap();
+        assert_eq!(response.chunk().await.unwrap().unwrap(), b"four");
+        let error = BodyError::Response(ResponseError::ClosedInsideResponse);
+        assert_eq!(response.chunk().await, Err(error));
+        assert_eq!(response.bytes(9).await, Err(error));
+    });
+}
+
+fn deadlines() {
+    run_on_runtime(|handle| async move {
+        let short = Duration::from_millis(30);
+        let (client, _) = answered(&handle, Settings::default(), Reply::silent());
+        for (deadlines, phase) in [
+            (Deadlines { head: short, ..Deadlines::default() }, Phase::Head),
+            (Deadlines { whole: short, ..Deadlines::default() }, Phase::Whole),
+            (Deadlines { whole: Duration::ZERO, head: Duration::MAX, ..Deadlines::default() }, Phase::Whole),
+        ] {
+            let error = client.get(URL).with_deadlines(deadlines).send().await.err();
+            assert!(matches!(error, Some(Error::TimedOut(passed)) if passed == phase), "{:?}", error);
+        }
+
+        // A function that never writes its body has no deadline but that of the whole.
+        let endless = Body::stream(|_writer| std::future::pending());
+        let deadlines = Deadlines { whole: short, ..Deadlines::default() };
+        let error = client.post(URL).with_body(endless).with_deadlines(deadlines).send().await.err();
+        assert!(matches!(error, Some(Error::TimedOut(Phase::Whole))), "{:?}", error);
+    });
+}
+
+fn requests_that_do_not_hold() {
+    run_on_runtime(|handle| async move {
+        let (client, fake) = answered(&handle, Settings::default(), Reply::new(200));
+        let error = client.get("http://shop.example/a b").send().await.err();
+        assert!(matches!(error, Some(Error::Url { part: UrlPart::Path, offset: 21 })), "{:?}", error);
+        let error = client.get("ftp://shop.example/").send().await.err();
+        assert!(matches!(error, Some(Error::Request(RequestError::UnsupportedScheme))), "{:?}", error);
+        let error = client.get("/basket").send().await.err();
+        assert!(matches!(error, Some(Error::Request(RequestError::UnsupportedScheme))), "{:?}", error);
+
+        // The first fault counts, and a later part that holds does not mend it.
+        let split = client.get(URL).with_header("a", "b\r\nc: d").with_header("bad name", "e").with_header("f", "g");
+        let error = split.send().await.err();
+        let expected = RequestError::InvalidHeaderValue { name: String::from("a") };
+        assert!(matches!(&error, Some(Error::Request(fault)) if *fault == expected), "{:?}", error);
+        assert!(fake.sent().is_empty());
+    });
+}
+
+fn a_closed_client() {
+    run_on_runtime(|handle| async move {
+        let (client, fake) = answered(&handle, Settings::default(), Reply::new(200));
+        let same = client.clone();
+        client.close().await;
+        let error = same.get(URL).send().await.err();
+        assert!(matches!(error, Some(Error::Closed)), "{:?}", error);
+        assert!(fake.sent().is_empty());
+    });
+}

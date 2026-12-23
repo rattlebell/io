@@ -1,0 +1,37 @@
+#![dialect(Rust)]
+
+use std::future::ready;
+
+use beasync::Handle;
+use rattlebell__net_async::Connector;
+
+use crate::error::{Error, SettingsError};
+use crate::settings::Settings;
+use crate::transport::{Answer, Order, Transport, Waiting};
+
+/// The transport over the network: a pool of connections per origin.
+pub(crate) struct Network<C> {
+    _connector: C,
+}
+
+impl<C: Connector> Network<C> {
+    /// Reads the roots `settings` trust, and opens no connection yet.
+    #[unconfined]
+    pub(crate) fn new(handle: &Handle, connector: C, settings: &Settings) -> Result<Network<C>, SettingsError> {
+        let _ = (handle, settings);
+        Ok(Network { _connector: connector })
+    }
+}
+
+impl<C: Connector> Transport for Network<C> {
+    #[unconfined]
+    fn send<'a>(&'a self, order: Order<'a>) -> Waiting<'a, Result<Answer, Error>> {
+        let _ = order;
+        Box::pin(ready(Err(Error::Closed)))
+    }
+
+    #[unconfined]
+    fn close(&self) -> Waiting<'_, ()> {
+        Box::pin(ready(()))
+    }
+}
