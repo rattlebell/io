@@ -7,11 +7,9 @@ use beasync::{join, Handle};
 use rattlebell__redis_async::{
     commands, Client, Command, Error, Executed, OpenError, Protocol, Request, Settings, SubscriberEvent,
 };
-use rattlebell__tls_async::pem::parse_roots;
-use rattlebell__tls_async::ClientConfig;
 
-use super::certificates::ROOT;
 use super::commands::groups;
+use super::server::trusting_config;
 use crate::runtime::{run_on_runtime, within_patience};
 
 rattlebell__net_async::beasync_sockets!(Stream);
@@ -44,7 +42,7 @@ fn trusting(settings: Settings) -> Settings {
     if !settings.is_tls() {
         return settings;
     }
-    settings.with_tls_config(ClientConfig::new(parse_roots(ROOT.as_bytes()).anchors).unwrap())
+    settings.with_tls_config(trusting_config())
 }
 
 /// One of the servers, and how it is spoken to.
