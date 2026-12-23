@@ -54,6 +54,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
 | `scripts/with-tls-peer.sh`        | runs the test program beside a TLS server of `openssl`, which `scripts/check.sh` does     |
 | `scripts/with-redis-peers.sh`     | runs it beside servers of Redis and Valkey in containers, which `scripts/check.sh` does   |
+| `scripts/check-autobahn.sh`       | holds `websocket_async` against the Autobahn test suite, the same on a machine and in CI  |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI    |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
 | `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI               |
@@ -90,7 +91,14 @@ docker run --detach --name io-valkey --publish 127.0.0.1::6379 --publish 127.0.0
 REDIS_PEER_CONTAINERS="io-redis io-valkey" pnpm run check
 ```
 
-The verified build is a second check:
+Both sides of `websocket_async` are held against the Autobahn test suite, which plays the cases of RFC 6455. That needs
+Docker on x86-64 Linux, and takes about a minute behind the pull of the image, about 390 MB:
+
+```sh
+scripts/check-autobahn.sh
+```
+
+The verified build is another check:
 
 ```sh
 scripts/check-verified-build.sh
