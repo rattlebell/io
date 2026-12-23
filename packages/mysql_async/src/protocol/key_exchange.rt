@@ -2,9 +2,35 @@
 
 //! How `caching_sha2_password` gets a password it does not know yet over a connection without TLS: encrypted under the
 //! RSA key of the server.
+//!
+//! The machine ends such a login, so it is told that the server knew the password already, and never sees the packets
+//! in between. The packets after them get the numbers it waits for.
+
+use rattlebell__mysql::{ConnectionError, ProtocolError};
 
 use crate::error::Fault;
-use crate::protocol::{Login, PublicKey, NONCE_BYTES};
+use crate::protocol::{packet, Login, PublicKey, NONCE_BYTES, SEED_BYTES};
+use crate::settings::Password;
+
+/// The method whose exchange this is. The machine starts each login with it, whatever the greeting names.
+const METHOD: &[u8] = b"caching_sha2_password";
+
+/// The number of the first packet of the server after its greeting, 0, and the login packet, 1.
+const FIRST_NUMBER: u8 = 2;
+
+/// By this the server says that it knows the password: an OK follows.
+const FAST_PATH: [u8; 2] = [1, 3];
+/// By this it asks for the password itself.
+const FULL_PATH: [u8; 2] = [1, 4];
+/// By this the client asks for the key.
+const KEY_REQUEST: [u8; 1] = [2];
+
+/// The first byte of the packet that holds the key.
+const KEY_HEADER: u8 = 1;
+/// The first byte of the packet by which the server asks for another method.
+const SWITCH_HEADER: u8 = 0xfe;
+/// The first byte of an error of the server.
+const ERROR_HEADER: u8 = 0xff;
 
 /// Where the key of the server comes from.
 #[derive(Clone)]
@@ -17,8 +43,28 @@ pub enum KeySource {
     Given(PublicKey),
 }
 
-/// A login after the greeting.
-pub struct KeyExchange {}
+/// A login after the greeting. It holds the password, so it has no `Debug`, no comparison, and no `Hash`.
+pub struct KeyExchange {
+    password: Password,
+    key: KeySource,
+    /// It serves the one encryption of the login.
+    seed: [u8; SEED_BYTES],
+    stage: Stage,
+    /// The number of the next packet of the server.
+    due: u8,
+    /// How many packets of both sides the machine did not see.
+    unseen: u8,
+}
+
+enum Stage {
+    /// The server judges the answer of a method. The nonce is that of `caching_sha2_password`, and `None` under another
+    /// one, which never asks for the password.
+    Proving { nonce: Option<[u8; NONCE_BYTES]> },
+    /// The server was asked for its key.
+    KeyDue { nonce: [u8; NONCE_BYTES] },
+    /// Every packet is for the machine. No way leads out of here, so no login encrypts the password twice.
+    Over,
+}
 
 /// What a packet of the server came to.
 pub struct Step {
@@ -30,12 +76,86 @@ pub struct Step {
 
 impl KeyExchange {
     /// The exchange of `login` with the server whose greeting held `nonce`.
-    pub fn new(_login: &Login, _nonce: [u8; NONCE_BYTES]) -> KeyExchange {
-        KeyExchange {}
+    pub fn new(login: &Login, nonce: [u8; NONCE_BYTES]) -> KeyExchange {
+        KeyExchange {
+            password: login.password.clone(),
+            key: login.key.clone(),
+            seed: login.seed,
+            stage: Stage::Proving { nonce: Some(nonce) },
+            due: FIRST_NUMBER,
+            unseen: 0,
+        }
     }
 
-    /// Takes the next packet of the server.
+    /// Takes the next packet of the server. After an error the login has failed.
     pub fn take(&mut self, number: u8, payload: Vec<u8>) -> Result<Step, Fault> {
-        Ok(Step { to_machine: Some((number, payload)), to_server: Vec::new() })
+        // Only the arms that go on set another stage.
+        match std::mem::replace(&mut self.stage, Stage::Over) {
+            // The machine refuses it by its number, so nothing is answered to it.
+            _ if number != self.due => Ok(self.pass_on(number, payload)),
+            Stage::Proving { nonce: Some(nonce) } if payload == FULL_PATH => {
+                self.take_full_path(number, payload, nonce)
+            }
+            Stage::Proving { .. } if payload.first() == Some(&SWITCH_HEADER) => {
+                // Where the machine knows the method, it answers.
+                self.stage = Stage::Proving { nonce: read_switch(&payload) };
+                self.due = number.wrapping_add(2);
+                Ok(self.pass_on(number, payload))
+            }
+            Stage::KeyDue { nonce } => self.take_key(number, payload, nonce),
+            Stage::Proving { .. } | Stage::Over => Ok(self.pass_on(number, payload)),
+        }
     }
+
+    /// Takes the request for the password itself, `payload`.
+    fn take_full_path(&mut self, number: u8, payload: Vec<u8>, nonce: [u8; NONCE_BYTES]) -> Result<Step, Fault> {
+        let answer = match &self.key {
+            KeySource::None => return Ok(self.pass_on(number, payload)),
+            KeySource::Asked => {
+                self.stage = Stage::KeyDue { nonce };
+                self.due = number.wrapping_add(2);
+                KEY_REQUEST.to_vec()
+            }
+            KeySource::Given(key) => self.encrypt_password(key, &nonce)?,
+        };
+        let to_machine = Some((number, FAST_PATH.to_vec()));
+        // The answer.
+        self.unseen = 1;
+        Ok(Step { to_machine, to_server: packet(number.wrapping_add(1), &answer) })
+    }
+
+    /// Takes the answer to the request for the key.
+    fn take_key(&mut self, number: u8, payload: Vec<u8>, nonce: [u8; NONCE_BYTES]) -> Result<Step, Fault> {
+        let pem = match payload.as_slice() {
+            [KEY_HEADER, pem @ ..] => pem,
+            // The server gives the login up, and the machine says why.
+            [ERROR_HEADER, ..] => return Ok(self.pass_on(number, payload)),
+            // The machine waits for an OK, so none may reach it here.
+            _ => return Err(Fault::Connection(ConnectionError::Protocol(ProtocolError::UnexpectedPacket))),
+        };
+        let key = PublicKey::from_pem(pem).map_err(Fault::ServerKey)?;
+        let encrypted = self.encrypt_password(&key, &nonce)?;
+        // The request for the key, the key, and the password.
+        self.unseen = 3;
+        Ok(Step { to_machine: None, to_server: packet(number.wrapping_add(1), &encrypted) })
+    }
+
+    /// The packet as it is, with the number it has for the machine. A wrong one stays wrong.
+    fn pass_on(&self, number: u8, payload: Vec<u8>) -> Step {
+        Step { to_machine: Some((number.wrapping_sub(self.unseen), payload)), to_server: Vec::new() }
+    }
+
+    /// The password with a NUL behind it, XORed with the nonce over and over, under `key`.
+    fn encrypt_password(&self, key: &PublicKey, nonce: &[u8; NONCE_BYTES]) -> Result<Vec<u8>, Fault> {
+        let password = self.password.as_str().bytes().chain([0]);
+        let message: Vec<u8> = password.zip(nonce.iter().cycle()).map(|(byte, mask)| byte ^ mask).collect();
+        key.encrypt(&message, &self.seed).map_err(Fault::ServerKey)
+    }
+}
+
+/// The nonce of a switch to `caching_sha2_password`: the header, the name, a NUL, the nonce, and a NUL. `None` for one
+/// to another method, and for one the machine refuses.
+fn read_switch(payload: &[u8]) -> Option<[u8; NONCE_BYTES]> {
+    let nonce = payload.strip_prefix(&[SWITCH_HEADER])?.strip_prefix(METHOD)?.strip_prefix(&[0])?.strip_suffix(&[0])?;
+    nonce.try_into().ok()
 }
