@@ -54,6 +54,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
 | `scripts/with-tls-peer.sh`        | runs the test program beside a TLS server of `openssl`, which `scripts/check.sh` does     |
 | `scripts/with-redis-peers.sh`     | runs it beside servers of Redis and Valkey in containers, which `scripts/check.sh` does   |
+| `scripts/check-autobahn.sh`       | holds `websocket_async` against the Autobahn test suite, the same on a machine and in CI  |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI    |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
 | `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI               |
@@ -90,7 +91,14 @@ docker run --detach --name io-valkey --publish 127.0.0.1::6379 --publish 127.0.0
 REDIS_PEER_CONTAINERS="io-redis io-valkey" pnpm run check
 ```
 
-The verified build is a second check:
+Both sides of `websocket_async` are held against the Autobahn test suite, which plays the cases of RFC 6455. That needs
+Docker on x86-64 Linux, and takes about a minute behind the pull of the image, about 390 MB:
+
+```sh
+scripts/check-autobahn.sh
+```
+
+The verified build is another check:
 
 ```sh
 scripts/check-verified-build.sh
@@ -98,7 +106,9 @@ scripts/check-verified-build.sh
 
 The header of the script says what it runs. It needs Docker on an x86-64 machine with AVX2, and fetches the toolchain
 and its proof kit, about 450 MB, on each run; [Checking](https://rattlebell.com/docs/checking) says what the build costs
-the machine. On another machine, the run of CI on your pull request gives the verdict.
+the machine. The proof of the test program takes more than 16 GB of memory, so a machine of that size needs swap, as the
+job of CI adds; without it the test program ends as undecided. On another machine, the run of CI on your pull request
+gives the verdict.
 
 ## Releasing a package
 

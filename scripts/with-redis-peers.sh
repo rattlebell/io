@@ -14,11 +14,7 @@ set -eu
 # Without the CDPATH of the caller, under which cd may find another folder and print it.
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 certificates="$root/tests/src/redis_async/certificates.rt"
-
-fail() {
-  echo "with-redis-peers.sh: $1" >&2
-  exit 1
-}
+. "$root/scripts/peer.sh"
 
 [ "$#" -gt 0 ] || fail "usage: scripts/with-redis-peers.sh <command> [<argument>...]"
 
@@ -28,9 +24,9 @@ if [ -z "${REDIS_PEER_CONTAINERS:-}" ]; then
   exec "$@"
 fi
 
+set_up
+
 # The user of the server in the container is another one, so all may read. The key is public anyway.
-folder=$(mktemp -d)
-trap 'rm -r "$folder"' EXIT
 chmod 755 "$folder"
 for name in SERVER KEY; do
   sed -n "/^pub const $name:/,/^\";/p" "$certificates" | sed -n '/^-----BEGIN/,/^-----END/p' >"$folder/$name.pem"

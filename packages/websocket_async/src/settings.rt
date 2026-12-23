@@ -1,0 +1,60 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::time::Duration;
+
+/// What a connection grants its peer and its application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Settings {
+    /// How much memory the connection takes.
+    pub limits: Limits,
+    /// How long it waits for the peer.
+    pub deadlines: Deadlines,
+}
+
+/// How much memory a connection takes, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Limits {
+    /// The longest message of the peer. A longer one ends the connection with the code 1009, at the head of the frame
+    /// that goes beyond the limit.
+    pub message: usize,
+    /// What may wait to be sent, each message with 64 bytes on top of its own. A message that is larger alone enters an
+    /// empty queue. What a full queue does is up to the call: `Sender::send` waits, and `Sender::offer` drops the
+    /// message or closes the connection.
+    pub queue: usize,
+}
+
+impl Default for Limits {
+    /// 1 MiB for a message, and 1 MiB for the queue.
+    fn default() -> Limits {
+        Limits { message: 1 << 20, queue: 1 << 20 }
+    }
+}
+
+/// How long a connection waits for the peer. `Duration::MAX` waits for ever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Deadlines {
+    /// The time from one Ping to the next, at least 1 millisecond. Pings go out whatever else does, so that a proxy on
+    /// the way finds no direction idle.
+    pub ping: Duration,
+    /// From a Ping that went out to the next byte of the peer, whatever that belongs to, at least 1 millisecond. The
+    /// time in which the application leaves so many messages untaken that the connection stops reading does not count.
+    pub pong: Duration,
+    /// For each 16 KiB of what is sent, until the peer took them.
+    pub write: Duration,
+    /// For the whole end: from the close by either side, or from a write that finds the socket broken, to the end of
+    /// the socket. What still waits to be sent before the own Close goes out within it too.
+    pub close: Duration,
+}
+
+impl Default for Deadlines {
+    /// A Ping each 30 seconds, 20 for its answer, 30 for a write, and 10 for the close.
+    fn default() -> Deadlines {
+        Deadlines {
+            ping: Duration::from_secs(30),
+            pong: Duration::from_secs(20),
+            write: Duration::from_secs(30),
+            close: Duration::from_secs(10),
+        }
+    }
+}

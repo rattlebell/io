@@ -1,0 +1,155 @@
+#![dialect(Rust)]
+
+//! What the handles, the driver, and the hubs of one connection share: its `Traffic` behind a lock, and the wakers of
+//! the tasks that wait for it.
+//!
+//! The lock never leaves this module, and it is held for a change of the ledger alone. A task is woken and a waker is
+//! dropped only after it, since each of them may come back here.
+
+use std::future::poll_fn;
+use std::sync::Mutex;
+use std::task::{Context, Poll, Waker};
+
+use beasync::sync::Semaphore;
+
+use crate::ending::{Closed, Ending};
+use crate::message::{Message, SharedMessage};
+use crate::traffic::{Step, Traffic, Wait};
+
+pub(crate) struct Shared {
+    state: Mutex<State>,
+    /// Its one permit is the head of the line of `send`, which serves the calls in their order. It is never closed.
+    turn: Semaphore,
+}
+
+struct State {
+    traffic: Traffic,
+    /// Who waits for what. Each `Wait` has one task at most.
+    waiting: Vec<(Wait, Waker)>,
+}
+
+impl State {
+    /// Takes out the wakers of the tasks that may go on.
+    fn take_ready(&mut self) -> Vec<Waker> {
+        let mut ready = Vec::new();
+        let mut index = 0;
+        while index < self.waiting.len() {
+            if self.traffic.may_go_on(self.waiting[index].0) {
+                ready.push(self.waiting.swap_remove(index).1);
+            } else {
+                index += 1;
+            }
+        }
+        ready
+    }
+
+    /// Notes who waits for `wait`, and gives the waker that did before.
+    fn register(&mut self, wait: Wait, waker: &Waker) -> Option<Waker> {
+        for (other, registered) in &mut self.waiting {
+            if *other == wait {
+                return Some(std::mem::replace(registered, waker.clone()));
+            }
+        }
+        self.waiting.push((wait, waker.clone()));
+        None
+    }
+}
+
+impl Shared {
+    #[unconfined]
+    pub(crate) fn new(traffic: Traffic) -> Shared {
+        Shared { state: Mutex::new(State { traffic, waiting: Vec::new() }), turn: Semaphore::new(1) }
+    }
+
+    /// Makes one change of the ledger, and gives the wakers of those who may then go on. The caller wakes them once it
+    /// holds no lock of its own. `change` runs under the lock, so it does nothing else.
+    #[unconfined]
+    pub(crate) fn change<T>(&self, change: impl FnOnce(&mut Traffic) -> T) -> (T, Vec<Waker>) {
+        let mut state = self.state.lock().unwrap();
+        let output = change(&mut state.traffic);
+        (output, state.take_ready())
+    }
+
+    /// The same, and wakes them.
+    #[unconfined]
+    pub(crate) fn update<T>(&self, change: impl FnOnce(&mut Traffic) -> T) -> T {
+        let (output, ready) = self.change(change);
+        wake_all(ready);
+        output
+    }
+
+    /// Queues a message, and waits for room behind the calls before it.
+    #[unconfined]
+    pub(crate) async fn send(&self, message: SharedMessage) -> Result<(), Closed> {
+        if let Some(answer) = self.update(|traffic| traffic.send(&message)) {
+            return answer;
+        }
+        let mut place = Place { shared: self, is_answered: false };
+        let _turn = self.turn.acquire().await;
+        let answer = poll_fn(|context| self.poll(Wait::Send, context, |traffic| traffic.send_in_turn(&message))).await;
+        place.is_answered = true;
+        answer
+    }
+
+    /// Waits for the next message of the peer, or for the end.
+    #[unconfined]
+    pub(crate) async fn receive(&self) -> Result<Message, Ending> {
+        poll_fn(|context| self.poll(Wait::Receive, context, Traffic::receive)).await
+    }
+
+    /// Waits for what is to be written next.
+    #[unconfined]
+    pub(crate) async fn next_step(&self) -> Step {
+        poll_fn(|context| self.poll(Wait::Write, context, Traffic::next_step)).await
+    }
+
+    /// Waits for what the driver itself waits for: `Wait::Read` or `Wait::End`.
+    #[unconfined]
+    pub(crate) async fn wait(&self, wait: Wait) {
+        poll_fn(|context| self.poll(wait, context, |traffic| traffic.may_go_on(wait).then_some(()))).await
+    }
+
+    /// Makes one attempt for a task that waits for `wait`, which is woken for the next where this one gives `None`.
+    #[unconfined]
+    fn poll<T>(
+        &self,
+        wait: Wait,
+        context: &mut Context<'_>,
+        attempt: impl FnOnce(&mut Traffic) -> Option<T>,
+    ) -> Poll<T> {
+        let (output, ready, replaced) = {
+            let mut state = self.state.lock().unwrap();
+            let output = attempt(&mut state.traffic);
+            let replaced = if output.is_none() { state.register(wait, context.waker()) } else { None };
+            (output, state.take_ready(), replaced)
+        };
+        drop(replaced);
+        wake_all(ready);
+        match output {
+            Some(output) => Poll::Ready(output),
+            None => Poll::Pending,
+        }
+    }
+}
+
+#[unconfined]
+pub(crate) fn wake_all(ready: Vec<Waker>) {
+    for waker in ready {
+        waker.wake();
+    }
+}
+
+/// The place of a call of `send` in the line, which it leaves with its answer, or with the drop where it gave up.
+struct Place<'a> {
+    shared: &'a Shared,
+    is_answered: bool,
+}
+
+impl Drop for Place<'_> {
+    #[unconfined]
+    fn drop(&mut self) {
+        if !self.is_answered {
+            self.shared.update(Traffic::leave_line);
+        }
+    }
+}

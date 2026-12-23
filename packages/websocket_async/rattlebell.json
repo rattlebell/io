@@ -1,0 +1,18 @@
+{
+  "name": "rattlebell__websocket_async",
+  "version": "0.1.0",
+  "description": "WebSocket connections of RFC 6455 for async servers and clients on beasync: the upgrade of rattlebell__http_async, ws and wss, two handles for two tasks, bounded queues, pings, and a hub that sends one message to many.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/rattlebell/io",
+  "keywords": ["websocket", "rfc6455", "async", "server", "client", "broadcast", "beasync"],
+  "dependencies": {
+    "beasync": "0.1.0",
+    "rattlebell__http_async": { "path": "../http_async", "version": "^0.1.1" },
+    "rattlebell__http_client": "^0.1.0",
+    "rattlebell__net_async": { "path": "../net_async", "version": "^0.1.0" },
+    "rattlebell__secure_random": { "path": "../secure_random", "version": "^0.1.0" },
+    "rattlebell__tls_async": { "path": "../tls_async", "version": "^0.1.0" },
+    "rattlebell__url": "^0.1.0",
+    "rattlebell__websocket": "^0.1.0"
+  }
+}

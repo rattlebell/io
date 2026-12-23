@@ -1,0 +1,568 @@
+//! The ledger of a connection over values: first each of its rules by name, then what holds after every short sequence
+//! of operations. A message is told from another by its length.
+
+use std::lang::rust::native;
+
+use rattlebell__websocket_async::traffic::{Farewell, Step, Traffic, Wait};
+use rattlebell__websocket_async::{
+    CloseCode, CloseReason, Closed, Ending, Message, Offered, Overflow, ReasonTooLong, SharedMessage,
+};
+
+use crate::lawful;
+
+/// Room for two messages of `OFFERED` bytes, or for one of them and one of `SENT` not any more.
+const QUEUE: usize = 160;
+const OFFERED: usize = 10;
+const SENT: usize = 30;
+
+/// One message of this length holds the peer up.
+const FILLING: usize = 64 * 1024;
+
+const SEQUENCE_LENGTH: usize = 5;
+
+pub fn run() {
+    farewells();
+    offer_with_room();
+    offer_that_drops();
+    offer_that_closes();
+    send_that_waits();
+    line_goes_first();
+    call_that_leaves_the_line();
+    line_at_the_end();
+    order_of_the_steps();
+    close_after_what_waits();
+    end_drops_what_waits();
+    first_cause_counts();
+    end_by_the_peer();
+    end_by_the_peer_after_the_own_close();
+    messages_before_the_ending();
+    message_after_the_end();
+    peer_held_up();
+    no_receiver();
+    cut_drops_what_waits();
+    cut_leaves_the_ending_open();
+    every_short_sequence();
+}
+
+/// What `next_step` gave, in a form to compare.
+#[derive(Debug, Clone, native::PartialEq, native::Eq)]
+enum Taken {
+    Reply,
+    Ping,
+    Message(usize),
+    Close(Farewell),
+    Done,
+}
+
+fn farewells() {
+    let saying = |text: &str| Some(CloseReason { code: CloseCode::GOING_AWAY, text: String::from(text) });
+    let farewell = |text: &str| Farewell::new(saying(text)).unwrap();
+    assert!(lawful::holds_laws(&farewell("a"), &farewell("a"), &farewell("b")));
+    assert_eq!(Farewell::new(None).unwrap().reason(), None);
+    assert_eq!(farewell("bye").reason(), saying("bye").as_ref());
+    assert_eq!(farewell(""), Farewell::with_code(CloseCode::GOING_AWAY));
+    assert_eq!(farewell(&"x".repeat(123)).reason().unwrap().text.len(), 123);
+    assert_eq!(Farewell::new(saying(&"x".repeat(124))), Err(ReasonTooLong { length: 124 }));
+    assert_eq!(format!("{:?}", farewell("bye")), "Farewell(1001, a text of 3 bytes)");
+}
+
+fn offer_with_room() {
+    let mut traffic = Traffic::new(QUEUE);
+    for _ in 0..2 {
+        assert_eq!(traffic.offer(message(OFFERED), Overflow::Close), Ok(Offered::Queued));
+    }
+    assert_eq!(steps(&traffic), [Taken::Message(OFFERED), Taken::Message(OFFERED)]);
+}
+
+fn offer_that_drops() {
+    let mut traffic = full();
+    assert_eq!(traffic.offer(message(1), Overflow::Drop), Ok(Offered::Dropped));
+    assert!(!traffic.may_go_on(Wait::End));
+    assert_eq!(steps(&traffic), [Taken::Message(QUEUE)]);
+    // The next one there is room for goes out.
+    take(&mut traffic);
+    assert_eq!(traffic.offer(message(2), Overflow::Drop), Ok(Offered::Queued));
+}
+
+fn offer_that_closes() {
+    let mut traffic = full();
+    assert_eq!(traffic.offer(message(1), Overflow::Close), Err(Closed));
+    assert_eq!(steps(&traffic), [Taken::Close(Farewell::with_code(CloseCode::POLICY_VIOLATION))]);
+    assert_eq!(traffic.receive(), Some(Err(Ending::Closed)));
+}
+
+fn send_that_waits() {
+    let mut traffic = Traffic::new(QUEUE);
+    assert_eq!(traffic.send(&message(OFFERED)), Some(Ok(())));
+    assert_eq!(traffic.send(&message(SENT)), None);
+    assert_eq!(traffic.send_in_turn(&message(SENT)), None);
+    assert!(!traffic.may_go_on(Wait::Send));
+    take(&mut traffic);
+    assert!(traffic.may_go_on(Wait::Send));
+    assert_eq!(traffic.send_in_turn(&message(SENT)), Some(Ok(())));
+    assert_eq!(steps(&traffic), [Taken::Message(SENT)]);
+}
+
+fn line_goes_first() {
+    let mut traffic = full();
+    for length in [1, 2] {
+        assert_eq!(traffic.send(&message(length)), None);
+    }
+    take(&mut traffic);
+    // There is room now, and it is for those in the line.
+    assert_eq!(traffic.offer(message(3), Overflow::Drop), Ok(Offered::Dropped));
+    assert_eq!(traffic.send(&message(4)), None);
+    assert_eq!(traffic.send_in_turn(&message(1)), Some(Ok(())));
+    assert_eq!(traffic.offer(message(3), Overflow::Drop), Ok(Offered::Dropped));
+    assert_eq!(traffic.send_in_turn(&message(2)), Some(Ok(())));
+    take(&mut traffic);
+    assert_eq!(traffic.send_in_turn(&message(4)), Some(Ok(())));
+    take(&mut traffic);
+    // The line is empty.
+    assert_eq!(traffic.offer(message(5), Overflow::Drop), Ok(Offered::Queued));
+    assert_eq!(steps(&traffic), [Taken::Message(4), Taken::Message(5)]);
+}
+
+fn call_that_leaves_the_line() {
+    let mut traffic = full();
+    assert_eq!(traffic.send(&message(1)), None);
+    take(&mut traffic);
+    traffic.leave_line();
+    assert_eq!(traffic.offer(message(2), Overflow::Drop), Ok(Offered::Queued));
+    assert_eq!(steps(&traffic), [Taken::Message(2)]);
+    // One that is in no line leaves none.
+    traffic.leave_line();
+    assert_eq!(traffic.offer(message(3), Overflow::Drop), Ok(Offered::Queued));
+}
+
+fn line_at_the_end() {
+    let mut traffic = full();
+    assert_eq!(traffic.send(&message(1)), None);
+    assert_eq!(traffic.send_in_turn(&message(1)), None);
+    traffic.close(silent());
+    assert!(traffic.may_go_on(Wait::Send));
+    assert_eq!(traffic.send_in_turn(&message(1)), Some(Err(Closed)));
+    assert_eq!(steps(&traffic), [Taken::Message(QUEUE), Taken::Close(silent())]);
+}
+
+fn order_of_the_steps() {
+    let mut traffic = Traffic::new(QUEUE);
+    assert!(!traffic.may_go_on(Wait::Write));
+    traffic.offer(message(1), Overflow::Drop).unwrap();
+    traffic.offer(message(2), Overflow::Drop).unwrap();
+    traffic.close(silent());
+    traffic.owe_ping();
+    traffic.owe_reply();
+    let expected = [Taken::Reply, Taken::Ping, Taken::Message(1), Taken::Message(2), Taken::Close(silent())];
+    assert_eq!(steps(&traffic), expected);
+}
+
+fn close_after_what_waits() {
+    let mut traffic = Traffic::new(QUEUE);
+    traffic.offer(message(1), Overflow::Drop).unwrap();
+    let farewell = Farewell::with_code(CloseCode::GOING_AWAY);
+    traffic.close(farewell.clone());
+    // A second one changes nothing, and nothing new goes out.
+    traffic.close(silent());
+    assert_eq!(traffic.offer(message(2), Overflow::Drop), Err(Closed));
+    assert_eq!(traffic.send(&message(2)), Some(Err(Closed)));
+    assert_eq!(steps(&traffic), [Taken::Message(1), Taken::Close(farewell)]);
+}
+
+fn end_drops_what_waits() {
+    let mut traffic = full();
+    traffic.owe_reply();
+    traffic.owe_ping();
+    traffic.close(silent());
+    traffic.end(Ending::Lost);
+    assert!(!traffic.may_go_on(Wait::Write));
+    assert_eq!(steps(&traffic), []);
+}
+
+fn first_cause_counts() {
+    let causes: [(fn(&mut Traffic), Ending); 4] = [
+        (|traffic| traffic.close(silent()), Ending::Closed),
+        (|traffic| traffic.end(Ending::TooSlow), Ending::TooSlow),
+        (|traffic| traffic.end_by_peer(Ending::ByPeer(None)), Ending::ByPeer(None)),
+        (|traffic| assert_eq!(traffic.offer(message(1), Overflow::Close), Err(Closed)), Ending::Closed),
+    ];
+    for (first, ending) in &causes {
+        for (second, _) in &causes {
+            let mut traffic = full();
+            first(&mut traffic);
+            second(&mut traffic);
+            assert_eq!(traffic.receive(), Some(Err(ending.clone())));
+        }
+    }
+}
+
+fn end_by_the_peer() {
+    let mut traffic = full();
+    traffic.owe_ping();
+    traffic.end_by_peer(Ending::ByPeer(None));
+    assert_eq!(take(&mut traffic), Some(Taken::Reply));
+    for _ in 0..2 {
+        assert_eq!(take(&mut traffic), Some(Taken::Done));
+    }
+}
+
+fn end_by_the_peer_after_the_own_close() {
+    let mut traffic = Traffic::new(QUEUE);
+    traffic.close(silent());
+    traffic.end_by_peer(Ending::ByPeer(None));
+    assert_eq!(take(&mut traffic), Some(Taken::Reply));
+    assert_eq!(take(&mut traffic), Some(Taken::Done));
+    assert_eq!(traffic.receive(), Some(Err(Ending::Closed)));
+}
+
+fn messages_before_the_ending() {
+    let mut traffic = Traffic::new(QUEUE);
+    assert_eq!(traffic.receive(), None);
+    for length in [1, 2] {
+        traffic.deliver(incoming(length));
+    }
+    traffic.end_by_peer(Ending::Silent);
+    for length in [1, 2] {
+        assert_eq!(traffic.receive(), Some(Ok(incoming(length))));
+    }
+    for _ in 0..2 {
+        assert_eq!(traffic.receive(), Some(Err(Ending::Silent)));
+    }
+}
+
+fn message_after_the_end() {
+    let mut traffic = Traffic::new(QUEUE);
+    traffic.close(silent());
+    traffic.deliver(incoming(1));
+    assert_eq!(traffic.receive(), Some(Err(Ending::Closed)));
+}
+
+fn peer_held_up() {
+    // An empty message counts 64 bytes, and it is the least that may come.
+    let mut traffic = Traffic::new(QUEUE);
+    traffic.deliver(incoming(FILLING - 2 * 64));
+    assert!(traffic.may_go_on(Wait::Read));
+    let mut traffic = Traffic::new(QUEUE);
+    traffic.deliver(incoming(FILLING - 2 * 64 + 1));
+    assert!(!traffic.may_go_on(Wait::Read));
+    // What comes all the same is kept, as the rest of a read that is done already.
+    traffic.deliver(incoming(1));
+    assert!(matches!(traffic.receive(), Some(Ok(_))));
+    assert!(traffic.may_go_on(Wait::Read));
+    assert_eq!(traffic.receive(), Some(Ok(incoming(1))));
+    // At the end it reads on, for the Close of the peer.
+    traffic.deliver(incoming(FILLING));
+    traffic.close(silent());
+    assert!(traffic.may_go_on(Wait::Read));
+}
+
+fn no_receiver() {
+    let mut traffic = Traffic::new(QUEUE);
+    traffic.deliver(incoming(FILLING));
+    traffic.drop_receiver();
+    assert!(traffic.may_go_on(Wait::Read));
+    traffic.deliver(incoming(FILLING));
+    assert!(traffic.may_go_on(Wait::Read));
+    assert_eq!(traffic.receive(), None);
+    // The other direction stays open.
+    assert_eq!(traffic.offer(message(1), Overflow::Drop), Ok(Offered::Queued));
+}
+
+fn cut_drops_what_waits() {
+    let mut traffic = full();
+    assert_eq!(traffic.send(&message(1)), None);
+    assert_eq!(traffic.send_in_turn(&message(1)), None);
+    traffic.owe_reply();
+    traffic.owe_ping();
+    traffic.cut();
+    traffic.owe_reply();
+    traffic.owe_ping();
+    assert_eq!(steps(&traffic), []);
+    assert!(traffic.may_go_on(Wait::Send));
+    assert_eq!(traffic.send_in_turn(&message(1)), Some(Err(Closed)));
+    assert_eq!(traffic.send(&message(1)), Some(Err(Closed)));
+    assert_eq!(traffic.offer(message(1), Overflow::Drop), Err(Closed));
+    assert!(traffic.may_go_on(Wait::End));
+}
+
+fn cut_leaves_the_ending_open() {
+    let mut traffic = Traffic::new(QUEUE);
+    traffic.deliver(incoming(FILLING));
+    traffic.cut();
+    // The application still holds the peer up.
+    assert!(!traffic.may_go_on(Wait::Read));
+    assert_eq!(traffic.receive(), Some(Ok(incoming(FILLING))));
+    traffic.deliver(incoming(1));
+    traffic.close(silent());
+    assert_eq!(traffic.receive(), Some(Ok(incoming(1))));
+    assert_eq!(traffic.receive(), None);
+    traffic.end_by_peer(Ending::ByPeer(None));
+    assert_eq!(steps(&traffic), [Taken::Done]);
+    assert_eq!(traffic.receive(), Some(Err(Ending::ByPeer(None))));
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Operation {
+    Offer(Overflow),
+    Send,
+    SendInTurn,
+    LeaveLine,
+    Close,
+    Cut,
+    End,
+    EndByPeer,
+    OweReply,
+    OwePing,
+    NextStep,
+    Deliver,
+    Receive,
+    DropReceiver,
+}
+
+const OPERATIONS: [Operation; 15] = [
+    Operation::Offer(Overflow::Drop),
+    Operation::Offer(Overflow::Close),
+    Operation::Send,
+    Operation::SendInTurn,
+    Operation::LeaveLine,
+    Operation::Close,
+    Operation::Cut,
+    Operation::End,
+    Operation::EndByPeer,
+    Operation::OweReply,
+    Operation::OwePing,
+    Operation::NextStep,
+    Operation::Deliver,
+    Operation::Receive,
+    Operation::DropReceiver,
+];
+
+/// A ledger with what its answers so far say about it.
+#[derive(Clone)]
+struct Course {
+    traffic: Traffic,
+    /// The lengths of the messages that were queued and not written.
+    queued: Vec<usize>,
+    /// How many messages of the peer were kept and not received.
+    undelivered: usize,
+    line: usize,
+    /// Whether the first of the line has asked in vain.
+    is_awaiting: bool,
+    has_receiver: bool,
+    cause: Option<Ending>,
+    is_cut: bool,
+    is_peer_done: bool,
+}
+
+fn every_short_sequence() {
+    let start = Course {
+        traffic: Traffic::new(QUEUE),
+        queued: Vec::new(),
+        undelivered: 0,
+        line: 0,
+        is_awaiting: false,
+        has_receiver: true,
+        cause: None,
+        is_cut: false,
+        is_peer_done: false,
+    };
+    let messages = Messages { offered: message(OFFERED), sent: message(SENT), delivered: incoming(FILLING) };
+    go_on(&start, &messages, &mut Vec::new());
+}
+
+struct Messages {
+    offered: SharedMessage,
+    sent: SharedMessage,
+    delivered: Message,
+}
+
+/// Checks the course after `path`, and each way on from it.
+fn go_on(course: &Course, messages: &Messages, path: &mut Vec<Operation>) {
+    check(course, messages, path);
+    if path.len() == SEQUENCE_LENGTH {
+        return;
+    }
+    for operation in OPERATIONS {
+        // Only a call that stands in the line has a turn or can leave.
+        if course.line == 0 && matches!(operation, Operation::SendInTurn | Operation::LeaveLine) {
+            continue;
+        }
+        let mut next = course.clone();
+        path.push(operation);
+        next.apply(operation, messages, path);
+        go_on(&next, messages, path);
+        path.pop();
+    }
+}
+
+impl Course {
+    /// Whether nothing more is taken to be sent.
+    fn is_over(&self) -> bool {
+        self.is_cut || self.cause.is_some()
+    }
+
+    fn apply(&mut self, operation: Operation, messages: &Messages, path: &[Operation]) {
+        let was_over = self.is_over();
+        match operation {
+            Operation::Offer(overflow) => match self.traffic.offer(messages.offered.clone(), overflow) {
+                Ok(Offered::Queued) => self.note_queued(OFFERED, path),
+                Ok(Offered::Dropped) => assert!(!was_over && matches!(overflow, Overflow::Drop), "{:?}", path),
+                Err(Closed) if was_over => {}
+                Err(Closed) => {
+                    assert!(matches!(overflow, Overflow::Close), "{:?}", path);
+                    self.queued.clear();
+                    self.cause = Some(Ending::Closed);
+                }
+            },
+            Operation::Send => match self.traffic.send(&messages.sent) {
+                Some(Ok(())) => self.note_queued(SENT, path),
+                Some(Err(Closed)) => assert!(was_over, "{:?}", path),
+                None => self.line += 1,
+            },
+            Operation::SendInTurn => {
+                let answer = self.traffic.send_in_turn(&messages.sent);
+                self.is_awaiting = answer.is_none();
+                match answer {
+                    Some(Ok(())) => self.note_queued(SENT, path),
+                    Some(Err(Closed)) => assert!(was_over, "{:?}", path),
+                    None => return,
+                }
+                self.line -= 1;
+            }
+            Operation::LeaveLine => {
+                self.traffic.leave_line();
+                self.line -= 1;
+                self.is_awaiting = false;
+            }
+            Operation::Close => {
+                self.traffic.close(silent());
+                if !was_over {
+                    self.cause = Some(Ending::Closed);
+                }
+            }
+            Operation::Cut => {
+                self.traffic.cut();
+                self.queued.clear();
+                self.is_cut = true;
+            }
+            Operation::End => {
+                self.traffic.end(Ending::Lost);
+                self.queued.clear();
+                self.is_cut = true;
+                self.cause.get_or_insert(Ending::Lost);
+            }
+            Operation::EndByPeer => {
+                self.traffic.end_by_peer(Ending::Silent);
+                self.queued.clear();
+                self.cause.get_or_insert(Ending::Silent);
+                self.is_peer_done = true;
+            }
+            Operation::OweReply => self.traffic.owe_reply(),
+            Operation::OwePing => self.traffic.owe_ping(),
+            Operation::NextStep => {
+                if let Some(Taken::Message(length)) = take(&mut self.traffic) {
+                    assert_eq!(self.queued.remove(0), length, "{:?}", path);
+                }
+            }
+            Operation::Deliver => {
+                self.traffic.deliver(messages.delivered.clone());
+                self.undelivered += usize::from(self.has_receiver && self.cause.is_none());
+            }
+            Operation::Receive => {
+                if let Some(Ok(_)) = self.traffic.receive() {
+                    assert!(self.undelivered > 0, "{:?}", path);
+                    self.undelivered -= 1;
+                }
+            }
+            Operation::DropReceiver => {
+                self.traffic.drop_receiver();
+                self.has_receiver = false;
+                self.undelivered = 0;
+            }
+        }
+    }
+
+    fn note_queued(&mut self, length: usize, path: &[Operation]) {
+        assert!(!self.is_over(), "queued after the end: {:?}", path);
+        self.queued.push(length);
+    }
+}
+
+fn check(course: &Course, messages: &Messages, path: &[Operation]) {
+    let Course { traffic, cause, .. } = course;
+    assert_eq!(traffic.may_go_on(Wait::End), course.is_over(), "{:?}", path);
+    assert_eq!(traffic.may_go_on(Wait::Write), traffic.clone().next_step().is_some(), "{:?}", path);
+    assert_eq!(traffic.may_go_on(Wait::Receive), traffic.clone().receive().is_some(), "{:?}", path);
+    if course.is_awaiting {
+        let has_answer = traffic.clone().send_in_turn(&messages.sent).is_some();
+        assert_eq!(traffic.may_go_on(Wait::Send), has_answer, "{:?}", path);
+    }
+    // A single message fills the way in, so another one fits where none waits.
+    let is_dropped = !course.has_receiver || cause.is_some();
+    assert_eq!(traffic.may_go_on(Wait::Read), is_dropped || course.undelivered == 0, "{:?}", path);
+
+    let mut receiving = traffic.clone();
+    for _ in 0..course.undelivered {
+        assert!(matches!(receiving.receive(), Some(Ok(_))), "{:?}", path);
+    }
+    for _ in 0..2 {
+        assert_eq!(receiving.receive(), cause.clone().map(Err), "{:?}", path);
+    }
+
+    let steps = steps(traffic);
+    if course.is_cut {
+        let expected: &[Taken] = if course.is_peer_done { &[Taken::Done] } else { &[] };
+        assert_eq!(steps, expected, "{:?}", path);
+    } else if course.is_peer_done {
+        let rest = if steps.first() == Some(&Taken::Reply) { &steps[1..] } else { &steps[..] };
+        assert_eq!(rest, [Taken::Done], "{:?}", path);
+    } else {
+        let length_of = |step: &Taken| if let Taken::Message(length) = step { Some(*length) } else { None };
+        let written: Vec<usize> = steps.iter().filter_map(length_of).collect();
+        assert_eq!(written, course.queued, "{:?}", path);
+    }
+}
+
+/// Every step up to the last or the first `Done`, which comes for ever.
+fn steps(traffic: &Traffic) -> Vec<Taken> {
+    let mut traffic = traffic.clone();
+    let mut steps = Vec::new();
+    while let Some(step) = take(&mut traffic) {
+        let is_done = step == Taken::Done;
+        steps.push(step);
+        if is_done {
+            break;
+        }
+    }
+    steps
+}
+
+fn take(traffic: &mut Traffic) -> Option<Taken> {
+    traffic.next_step().map(|step| match step {
+        Step::Reply => Taken::Reply,
+        Step::Ping => Taken::Ping,
+        Step::Message(message) => Taken::Message(message.len()),
+        Step::Close(farewell) => Taken::Close(farewell),
+        Step::Done => Taken::Done,
+    })
+}
+
+/// An open connection with one message in its queue, beside which none has room.
+fn full() -> Traffic {
+    let mut traffic = Traffic::new(QUEUE);
+    traffic.offer(message(QUEUE), Overflow::Drop).unwrap();
+    traffic
+}
+
+fn message(length: usize) -> SharedMessage {
+    SharedMessage::from(vec![0; length])
+}
+
+fn incoming(length: usize) -> Message {
+    Message::Binary(vec![0; length])
+}
+
+/// A Close without a reason.
+fn silent() -> Farewell {
+    Farewell::new(None).unwrap()
+}

@@ -17,6 +17,7 @@ mod runtime;
 mod secure_random;
 mod tls_async;
 mod tls_server;
+mod websocket_async;
 
 fn main() {
     http_async::run();
@@ -26,4 +27,5 @@ fn main() {
     redis_async::run();
     secure_random::run();
     tls_async::run();
+    websocket_async::run();
 }

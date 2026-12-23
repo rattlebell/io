@@ -1,0 +1,325 @@
+//! One message to many connections: who gets it, what a slow member does to the others, in which order it comes, and
+//! that a hub neither holds a connection open nor waits for itself.
+
+use std::future::Future;
+use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Wake, Waker};
+
+use beasync::{yield_now, Handle};
+use rattlebell__websocket_async::{
+    Connection, Ending, Hub, Limits, Membership, Overflow, Receiver, Sender, Settings, Tally,
+};
+
+use super::harness::{
+    client_side, close_payload, connected, far_settings, one_by_one, server_side, text, Peer, CLOSE, NORMAL, ROOMY,
+    TEXT,
+};
+use crate::runtime::{run_on_runtime, run_on_workers, wait_until, within_patience};
+
+const POLICY_VIOLATION: u16 = 1008;
+
+/// For the tests that need more than one, also on a machine with one processor.
+const MANY_WORKERS: usize = 8;
+
+pub fn run() {
+    run_on_runtime(joining_and_leaving);
+    run_on_runtime(members_of_both_sides);
+    run_on_runtime(message_held_once);
+    run_on_runtime(slow_member_misses_messages);
+    run_on_runtime(slow_member_is_closed);
+    run_on_workers(MANY_WORKERS, one_order_for_all);
+    run_on_runtime(hub_keeps_no_connection_open);
+    run_on_workers(MANY_WORKERS, waker_that_comes_back);
+    run_on_workers(MANY_WORKERS, tasks_that_come_back);
+}
+
+fn queued(queued: usize) -> Tally {
+    Tally { queued, ..Tally::default() }
+}
+
+async fn joining_and_leaving(handle: Handle) {
+    let (connection, mut peer) = server_side(&handle, ROOMY, far_settings()).await;
+    let (sender, _receiver) = connection.split();
+    let hub = Hub::default();
+    assert!(hub.is_empty());
+    assert_eq!(hub.send("nobody", Overflow::Drop), Tally::default());
+
+    let first = hub.join(&sender);
+    let second = hub.clone().join(&sender.clone());
+    assert_eq!((hub.len(), hub.is_empty()), (2, false));
+    assert_eq!(hub.clone().send("twice", Overflow::Drop), queued(2));
+    drop(first);
+    assert_eq!(hub.len(), 1);
+    assert_eq!(hub.send("once", Overflow::Drop), queued(1));
+    drop(second);
+    assert!(hub.is_empty());
+    assert_eq!(hub.send("nobody", Overflow::Drop), Tally::default());
+    sender.send("last").await.unwrap();
+    for text in ["twice", "twice", "once", "last"] {
+        peer.expect(TEXT, text.as_bytes()).await;
+    }
+}
+
+async fn members_of_both_sides(handle: Handle) {
+    let (first, first_peer) = server_side(&handle, ROOMY, far_settings()).await;
+    let (second, second_peer) = client_side(&handle, ROOMY, far_settings()).await;
+    let (third, third_peer) = server_side(&handle, ROOMY, far_settings()).await;
+    let (stranger, mut stranger_peer) = server_side(&handle, ROOMY, far_settings()).await;
+    let ((first, _first), (second, _second)) = (first.split(), second.split());
+    let ((third, _third), (stranger, _stranger)) = (third.split(), stranger.split());
+    let hub = Hub::new();
+    let _members = [hub.join(&first), hub.join(&second), hub.join(&third)];
+
+    assert_eq!(hub.send("to all", Overflow::Drop), queued(3));
+    assert_eq!(hub.send_except(&first, "not to the first", Overflow::Drop), queued(2));
+    assert_eq!(hub.send_except(&second.clone(), "not to the second", Overflow::Drop), queued(2));
+    assert_eq!(hub.send_except(&stranger, "to all again", Overflow::Drop), queued(3));
+    let expected: [(Peer, &[&str]); 3] = [
+        (first_peer, &["to all", "not to the second", "to all again"]),
+        (second_peer, &["to all", "not to the first", "to all again"]),
+        (third_peer, &["to all", "not to the first", "not to the second", "to all again"]),
+    ];
+    for (mut peer, texts) in expected {
+        for text in texts {
+            peer.expect(TEXT, text.as_bytes()).await;
+        }
+    }
+    stranger.send("the first").await.unwrap();
+    stranger_peer.expect(TEXT, b"the first").await;
+}
+
+/// The memory of the program tells: a copy for each member would take 256 MiB, where one message and its one frame take
+/// 16 of them.
+async fn message_held_once(handle: Handle) {
+    const MEMBERS: usize = 32;
+    const LENGTH: usize = 8 << 20;
+    let hub = Hub::new();
+    let mut members = Vec::new();
+    for _ in 0..MEMBERS {
+        let (connection, peer) = server_side(&handle, 64, far_settings()).await;
+        let (sender, receiver) = connection.split();
+        members.push((hub.join(&sender), receiver, peer));
+    }
+    let before = resident_bytes();
+    assert_eq!(hub.send(vec![1; LENGTH], Overflow::Drop), queued(MEMBERS));
+    for (_, _, peer) in &members {
+        // The first byte shows that the connection has the whole frame.
+        peer.raw.read_one_byte().await;
+    }
+    let grown = resident_bytes().saturating_sub(before);
+    assert!(grown < 8 * LENGTH, "{} bytes for a message of {}", grown, LENGTH);
+}
+
+/// What the kernel holds in memory for this program.
+fn resident_bytes() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:")).unwrap();
+    line.trim().trim_end_matches(" kB").parse::<usize>().unwrap() * 1024
+}
+
+/// A member that does not read, whose queue holds two short messages, and one that reads.
+struct Unequal {
+    hub: Hub,
+    slow: Peer,
+    quick: Peer,
+    _members: [(Membership, Sender, Receiver); 2],
+}
+
+impl Unequal {
+    async fn new(handle: &Handle) -> Unequal {
+        let settings = Settings { limits: Limits { queue: 150, ..Limits::default() }, ..far_settings() };
+        let (of_slow, slow) = server_side(handle, 1, settings).await;
+        let (of_quick, quick) = server_side(handle, ROOMY, settings).await;
+        let hub = Hub::new();
+        let members = [of_slow, of_quick].map(|connection: Connection| {
+            let (sender, receiver) = connection.split();
+            (hub.join(&sender), sender, receiver)
+        });
+        Unequal { hub, slow, quick, _members: members }
+    }
+
+    /// Sends `text`, which the quick member gets at once, so that its queue never fills.
+    async fn send(&mut self, text: &str, overflow: Overflow) -> Tally {
+        let tally = self.hub.send(text, overflow);
+        self.quick.expect(TEXT, text.as_bytes()).await;
+        tally
+    }
+}
+
+async fn slow_member_misses_messages(handle: Handle) {
+    let mut unequal = Unequal::new(&handle).await;
+    let mut taken = Vec::new();
+    let mut dropped = 0;
+    for number in 0..20 {
+        let text = format!("number {}", number);
+        let tally = unequal.send(&text, Overflow::Drop).await;
+        if tally == queued(2) {
+            taken.push(text);
+        } else {
+            assert_eq!(tally, Tally { queued: 1, dropped: 1, closed: 0 });
+            dropped += 1;
+        }
+    }
+    assert!(dropped > 0 && !taken.is_empty(), "{} of 20 dropped", dropped);
+    for text in taken {
+        unequal.slow.expect(TEXT, text.as_bytes()).await;
+    }
+    // It is a member still, and gets what there is room for.
+    assert_eq!(unequal.send("again", Overflow::Drop).await, queued(2));
+    unequal.slow.expect(TEXT, b"again").await;
+}
+
+async fn slow_member_is_closed(handle: Handle) {
+    let mut unequal = Unequal::new(&handle).await;
+    let closed = Tally { queued: 1, dropped: 0, closed: 1 };
+    let mut is_closed = false;
+    for number in 0..20 {
+        let tally = unequal.send(&format!("number {}", number), Overflow::Close).await;
+        is_closed |= tally == closed;
+        assert_eq!(tally, if is_closed { closed } else { queued(2) });
+    }
+    assert!(is_closed);
+    assert_eq!(unequal.hub.len(), 2);
+    // What was on its way comes whole, and what waited behind it does not.
+    let mut texts = 0;
+    let close = loop {
+        let frame = within_patience(&handle, "a frame", unequal.slow.read_frame()).await.unwrap();
+        if frame.head != TEXT {
+            break frame;
+        }
+        texts += 1;
+    };
+    assert!(texts <= 1, "{} messages before the Close", texts);
+    assert_eq!((close.head, close.payload), (CLOSE, close_payload(POLICY_VIOLATION, "")));
+}
+
+async fn one_order_for_all(handle: Handle) {
+    const SENDERS: usize = 4;
+    const MESSAGES: usize = 200;
+    let hub = Hub::new();
+    let mut members = Vec::new();
+    for _ in 0..4 {
+        let (connection, peer) = server_side(&handle, ROOMY, far_settings()).await;
+        let (sender, receiver) = connection.split();
+        members.push((hub.join(&sender), receiver, peer));
+    }
+    let sending: Vec<_> = (0..SENDERS)
+        .map(|sender| {
+            let hub = hub.clone();
+            handle.spawn(async move {
+                for number in 0..MESSAGES {
+                    assert_eq!(hub.send(vec![sender as u8, number as u8], Overflow::Drop), queued(4));
+                    if number % 16 == 0 {
+                        yield_now().await;
+                    }
+                }
+            })
+        })
+        .collect();
+    for task in sending {
+        task.await.unwrap();
+    }
+    let mut orders = Vec::new();
+    for (_, _, peer) in &mut members {
+        let mut order = Vec::new();
+        for _ in 0..SENDERS * MESSAGES {
+            order.push(peer.read_frame().await.unwrap().payload);
+        }
+        orders.push(order);
+    }
+    assert!(orders.iter().all(|order| *order == orders[0]), "two members have another order");
+    for sender in 0..SENDERS as u8 {
+        let numbers = orders[0].iter().filter(|message| message[0] == sender).map(|message| message[1]);
+        assert!(numbers.eq(0..MESSAGES as u8), "the messages of one task changed their order");
+    }
+}
+
+async fn hub_keeps_no_connection_open(handle: Handle) {
+    let (connection, mut peer) = server_side(&handle, ROOMY, far_settings()).await;
+    let hub = Hub::new();
+    let (sender, receiver) = connection.split();
+    let _membership = hub.join(&sender);
+    assert_eq!(hub.send("the last", Overflow::Drop), queued(1));
+    drop((sender, receiver));
+    let over = Tally { closed: 1, ..Tally::default() };
+    assert_eq!(hub.send("too late", Overflow::Drop), over);
+    peer.expect(TEXT, b"the last").await;
+    peer.expect(CLOSE, &close_payload(NORMAL, "")).await;
+    peer.send_frame(CLOSE, &close_payload(NORMAL, "")).await;
+    peer.expect_end().await;
+    assert_eq!((hub.send("too late", Overflow::Close), hub.len()), (over, 1));
+}
+
+/// A waker that calls the hub at once and on the same thread, as that of an executor without a queue may.
+struct ComingBack {
+    hub: Hub,
+    membership: Mutex<Option<Membership>>,
+    wakes: AtomicUsize,
+}
+
+impl Wake for ComingBack {
+    fn wake(self: Arc<Self>) {
+        let membership = self.membership.lock().unwrap().take();
+        self.hub.send("from the waker", Overflow::Drop);
+        drop(membership);
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+async fn waker_that_comes_back(handle: Handle) {
+    let (connection, _peer) = server_side(&handle, 1, one_by_one()).await;
+    let (sender, mut receiver) = connection.split();
+    let hub = Hub::new();
+    let membership = Mutex::new(Some(hub.join(&sender)));
+    let coming_back = Arc::new(ComingBack { hub: hub.clone(), membership, wakes: AtomicUsize::new(0) });
+    let waker = Waker::from(coming_back.clone());
+    {
+        let mut receiving = pin!(receiver.receive());
+        assert!(receiving.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+        // The call that closes the member wakes its receiver. It runs in a task, so that a hang fails the test.
+        let of_task = hub.clone();
+        let closing = handle.spawn(async move { while of_task.send("full", Overflow::Close).closed == 0 {} });
+        within_patience(&handle, "the return of the hub", closing).await.unwrap();
+    }
+    wait_until(&handle, "the waker", || coming_back.wakes.load(Ordering::SeqCst) == 1).await;
+    assert!(hub.is_empty());
+    assert_eq!(receiver.receive().await, Err(Ending::Closed));
+}
+
+/// Two members pass a message to and fro: whoever gets it leaves the hub, joins it again, and sends it on.
+async fn tasks_that_come_back(handle: Handle) {
+    const ROUNDS: usize = 500;
+    let hub = Hub::new();
+    let mut players = Vec::new();
+    for _ in 0..2 {
+        let (member, other_side) = connected(&handle, ROOMY, far_settings()).await;
+        let (sender, receiver) = member.split();
+        let membership = hub.join(&sender);
+        players.push((membership, sender, receiver, other_side.split()));
+    }
+    let first_sender = players[0].1.clone();
+    let playing: Vec<_> = players
+        .into_iter()
+        .map(|(mut membership, sender, receiver, (outgoing, mut incoming))| {
+            let hub = hub.clone();
+            handle.spawn(async move {
+                for _ in 0..ROUNDS {
+                    assert_eq!(incoming.receive().await, Ok(text("ball")));
+                    drop(membership);
+                    membership = hub.join(&sender);
+                    assert_eq!(hub.send_except(&sender, "ball", Overflow::Drop), queued(1));
+                }
+                // Both connections stay open until the other task is done too.
+                (membership, sender, receiver, outgoing, incoming)
+            })
+        })
+        .collect();
+    assert_eq!(hub.send_except(&first_sender, "ball", Overflow::Drop), queued(1));
+    let mut ended = Vec::new();
+    for task in playing {
+        ended.push(within_patience(&handle, "the end of the game", task).await.unwrap());
+    }
+    assert_eq!(hub.len(), 2);
+}

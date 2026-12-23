@@ -1,0 +1,382 @@
+//! How a connection ends: by either side, by both, by a deadline, or by a break.
+
+use std::time::{Duration, Instant};
+
+use beasync::sync::oneshot;
+use beasync::time::{sleep, timeout};
+use beasync::{join, Handle, Runtime};
+use rattlebell__http_async::Deadlines as HttpDeadlines;
+use rattlebell__net_async::{write_all, Socket};
+use rattlebell__websocket_async::{
+    Closed, Deadlines, Ending, Message, Overflow, ReasonTooLong, Receiver, Sender, Settings,
+};
+
+use super::harness::{
+    both_sides, close_payload, connected, far_deadlines, far_settings, frame, handing_out, jam, jam_messages, next,
+    one_by_one, one_side, open_policy, reason, send_until_closed, server_side, text, upgrading, Peer, Side, BINARY,
+    CLOSE, NARROW, NORMAL, PING, PONG, ROOMY, TEXT,
+};
+use crate::http_async::server::harness::{far_deadlines as far_http_deadlines, serve_scripted, with_deadlines};
+use crate::memory::pair;
+use crate::runtime::{a_while, begin, join_tests, run_on_runtime, sample, within_patience};
+
+pub fn run() {
+    run_on_runtime(close_behind_what_is_queued);
+    run_on_runtime(frame_of_a_close);
+    run_on_runtime(close_without_a_reason);
+    run_on_runtime(first_close);
+    run_on_runtime(length_of_a_reason);
+    run_on_runtime(close_of_the_peer);
+    run_on_runtime(close_of_the_peer_without_a_reason);
+    closes_that_cross();
+    run_on_runtime(messages_behind_the_own_close);
+    run_on_runtime(ping_behind_the_own_close);
+    run_on_runtime(last_handle);
+    run_on_runtime(end_of_tcp_by_the_server);
+    run_on_runtime(end_of_tcp_by_the_peer_of_a_client);
+    run_on_runtime(deadline_of_a_close);
+    run_on_runtime(end_without_a_close);
+    run_on_runtime(break_behind_a_close);
+    run_on_runtime(end_of_the_runtime);
+    run_on_runtime(end_of_the_server);
+    run_on_runtime(ending_at_each_call);
+}
+
+/// Answers the Close of a connection and ends TCP, and expects nothing more of it but its end.
+async fn answer_close(peer: &mut Peer, payload: &[u8]) {
+    peer.send_frame(CLOSE, payload).await;
+    peer.raw.stream.shutdown().await.unwrap();
+    peer.expect_end().await;
+}
+
+async fn close_behind_what_is_queued(handle: Handle) {
+    for does_server_close in [true, false] {
+        // The messages are far more than the sockets hold, so most of them still wait at the close.
+        let (server, client) = connected(&handle, 16, far_settings()).await;
+        let (closing, other) = if does_server_close { (server, client) } else { (client, server) };
+        let (sender, mut receiver) = closing.split();
+        let (_open, mut at_peer) = other.split();
+        for length in 0..50 {
+            sender.send(sample(length)).await.unwrap();
+        }
+        sender.close(reason(4000, "bye")).unwrap();
+        assert_eq!(next(&handle, &mut receiver).await, Err(Ending::Closed));
+        for length in 0..50 {
+            assert_eq!(next(&handle, &mut at_peer).await, Ok(Message::Binary(sample(length))));
+        }
+        assert_eq!(next(&handle, &mut at_peer).await, Err(Ending::ByPeer(reason(4000, "bye"))));
+    }
+}
+
+async fn frame_of_a_close(handle: Handle) {
+    for mut side in both_sides(&handle, ROOMY, far_settings()).await {
+        side.sender.send("last").await.unwrap();
+        side.sender.close(reason(4000, "bye")).unwrap();
+        side.peer.expect(TEXT, b"last").await;
+        side.peer.expect(CLOSE, &close_payload(4000, "bye")).await;
+        answer_close(&mut side.peer, &close_payload(4000, "")).await;
+    }
+}
+
+async fn close_without_a_reason(handle: Handle) {
+    for mut side in both_sides(&handle, ROOMY, far_settings()).await {
+        side.sender.close(None).unwrap();
+        side.peer.expect(CLOSE, b"").await;
+    }
+    let (server, client) = connected(&handle, ROOMY, far_settings()).await;
+    server.split().0.close(None).unwrap();
+    let (_open, mut receiver) = client.split();
+    assert_eq!(next(&handle, &mut receiver).await, Err(Ending::ByPeer(None)));
+}
+
+async fn first_close(handle: Handle) {
+    for mut side in both_sides(&handle, ROOMY, far_settings()).await {
+        side.sender.close(reason(4000, "first")).unwrap();
+        side.sender.close(reason(4001, "second")).unwrap();
+        side.peer.expect(CLOSE, &close_payload(4000, "first")).await;
+        side.sender.close(None).unwrap();
+        answer_close(&mut side.peer, b"").await;
+    }
+}
+
+async fn length_of_a_reason(handle: Handle) {
+    let (server, mut peer) = server_side(&handle, ROOMY, far_settings()).await;
+    let (sender, _receiver) = server.split();
+    let longest = "x".repeat(123);
+    // The length counts bytes, of which this has 124 in 62 characters.
+    let too_long = "\u{e9}".repeat(62);
+    assert_eq!(sender.close(reason(NORMAL, &too_long)), Err(ReasonTooLong { length: 124 }));
+    peer.expect_open().await;
+    assert_eq!(sender.close(reason(NORMAL, &longest)), Ok(()));
+    peer.expect(CLOSE, &close_payload(NORMAL, &longest)).await;
+}
+
+/// While one message is on its way, one waits in the queue, and a call of `send` waits for room.
+async fn close_of_the_peer(handle: Handle) {
+    for side in both_sides(&handle, NARROW, one_by_one()).await {
+        let Side { sender, mut receiver, mut peer, .. } = side;
+        jam(&handle, &sender).await;
+        let waiting = begin(sender.send("waiting")).await;
+        let payload = close_payload(4001, "why");
+        let closing = peer.send_frame(CLOSE, &payload);
+        let (sent, ()) = join(within_patience(&handle, "the end of a call", waiting), closing).await;
+        assert_eq!(sent, Err(Closed));
+        assert_eq!(next(&handle, &mut receiver).await, Err(Ending::ByPeer(reason(4001, "why"))));
+        assert_eq!(within_patience(&handle, "a refusal", sender.send("late")).await, Err(Closed));
+        assert_eq!(sender.offer("late", Overflow::Drop), Err(Closed));
+        let [on_its_way, _] = jam_messages();
+        peer.expect(BINARY, &on_its_way).await;
+        peer.expect(CLOSE, &close_payload(4001, "")).await;
+        peer.raw.stream.shutdown().await.unwrap();
+        peer.expect_end().await;
+    }
+}
+
+async fn close_of_the_peer_without_a_reason(handle: Handle) {
+    for mut side in both_sides(&handle, ROOMY, far_settings()).await {
+        side.peer.send_frame(CLOSE, b"").await;
+        side.peer.expect(CLOSE, b"").await;
+        assert_eq!(next(&handle, &mut side.receiver).await, Err(Ending::ByPeer(None)));
+    }
+}
+
+/// The one worker runs this task, so neither driver sees a close before both are made.
+fn closes_that_cross() {
+    let runtime = Runtime::with_workers(1).unwrap();
+    let handle = runtime.handle().clone();
+    let crossing = runtime.handle().spawn(async move {
+        let handle = &handle;
+        let (server, client) = connected(handle, ROOMY, far_settings()).await;
+        let (of_server, mut to_server) = server.split();
+        let (of_client, mut to_client) = client.split();
+        of_server.close(reason(4000, "server")).unwrap();
+        of_client.close(reason(4001, "client")).unwrap();
+        assert_eq!(next(handle, &mut to_server).await, Err(Ending::Closed));
+        assert_eq!(next(handle, &mut to_client).await, Err(Ending::Closed));
+
+        // The peer sent its Close before it had the one of this side, which gets no second one for it.
+        for mut side in both_sides(handle, ROOMY, far_settings()).await {
+            side.sender.close(reason(4000, "")).unwrap();
+            side.peer.send_frame(CLOSE, &close_payload(4001, "")).await;
+            let first = side.peer.read_frame().await.unwrap();
+            assert_eq!(first.head, CLOSE);
+            side.peer.raw.stream.shutdown().await.unwrap();
+            side.peer.expect_end().await;
+            assert_eq!(next(handle, &mut side.receiver).await, Err(Ending::Closed));
+        }
+    });
+    beasync::block_on(within_patience(runtime.handle(), "the end of the closes", crossing)).unwrap();
+}
+
+async fn messages_behind_the_own_close(handle: Handle) {
+    for mut side in both_sides(&handle, ROOMY, far_settings()).await {
+        side.peer.send_frame(TEXT, b"in time").await;
+        side.peer.expect_open().await;
+        side.sender.close(None).unwrap();
+        side.peer.send_frame(TEXT, b"late").await;
+        side.peer.expect(CLOSE, b"").await;
+        answer_close(&mut side.peer, b"").await;
+        assert_eq!(next(&handle, &mut side.receiver).await, Ok(text("in time")));
+        assert_eq!(next(&handle, &mut side.receiver).await, Err(Ending::Closed));
+    }
+}
+
+async fn ping_behind_the_own_close(handle: Handle) {
+    for mut side in both_sides(&handle, ROOMY, far_settings()).await {
+        side.sender.close(None).unwrap();
+        side.peer.expect(CLOSE, b"").await;
+        side.peer.send_frame(PING, b"late").await;
+        side.peer.expect(PONG, b"late").await;
+        answer_close(&mut side.peer, b"").await;
+    }
+}
+
+async fn last_handle(handle: Handle) {
+    for is_sender_last in [true, false] {
+        for side in both_sides(&handle, ROOMY, far_settings()).await {
+            let Side { sender, mut receiver, mut peer, .. } = side;
+            let another = sender.clone();
+            drop(sender);
+            peer.expect_open().await;
+            if is_sender_last {
+                drop(receiver);
+                peer.expect_open().await;
+                another.send("alone").await.unwrap();
+                peer.expect(TEXT, b"alone").await;
+                drop(another);
+            } else {
+                drop(another);
+                peer.expect_open().await;
+                peer.send_frame(TEXT, b"alone").await;
+                assert_eq!(next(&handle, &mut receiver).await, Ok(text("alone")));
+                drop(receiver);
+            }
+            peer.expect(CLOSE, &close_payload(NORMAL, "")).await;
+            answer_close(&mut peer, &close_payload(NORMAL, "")).await;
+        }
+    }
+}
+
+/// Goes through the closing handshake, which the connection or its peer begins.
+async fn shake_hands(side: &mut Side, does_peer_begin: bool) {
+    if does_peer_begin {
+        side.peer.send_frame(CLOSE, b"").await;
+    } else {
+        side.sender.close(None).unwrap();
+    }
+    side.peer.expect(CLOSE, b"").await;
+    if !does_peer_begin {
+        side.peer.send_frame(CLOSE, b"").await;
+    }
+}
+
+async fn end_of_tcp_by_the_server(handle: Handle) {
+    for does_peer_begin in [true, false] {
+        let mut server = one_side(&handle, true, ROOMY, far_settings()).await;
+        shake_hands(&mut server, does_peer_begin).await;
+        server.peer.expect_end().await;
+    }
+}
+
+async fn end_of_tcp_by_the_peer_of_a_client(handle: Handle) {
+    for does_peer_begin in [true, false] {
+        let mut client = one_side(&handle, false, ROOMY, far_settings()).await;
+        shake_hands(&mut client, does_peer_begin).await;
+        assert!(timeout(&handle, a_while(), client.peer.read_frame()).await.is_err(), "the client did not wait");
+        client.peer.raw.stream.shutdown().await.unwrap();
+        client.peer.expect_end().await;
+    }
+}
+
+/// How a peer holds up the end of a connection.
+#[derive(Clone, Copy)]
+enum Delay {
+    /// It never answers the Close.
+    NoAnswer,
+    /// It answers, and never ends TCP.
+    NoEnd,
+    /// It takes no bytes, so the Close does not even go out.
+    NoRoom,
+}
+
+/// Runs the cases at the same time, since each spends its time waiting.
+async fn deadline_of_a_close(handle: Handle) {
+    let mut cases = Vec::new();
+    for delay in [Delay::NoAnswer, Delay::NoEnd, Delay::NoRoom] {
+        let close = Duration::from_millis(100);
+        let settings = Settings { deadlines: Deadlines { close, ..far_deadlines() }, ..one_by_one() };
+        for side in both_sides(&handle, NARROW, settings).await {
+            cases.push(handle.spawn(held_up_close(handle.clone(), side, delay, close)));
+        }
+    }
+    join_tests(cases).await;
+}
+
+async fn held_up_close(handle: Handle, mut side: Side, delay: Delay, close: Duration) {
+    if matches!(delay, Delay::NoRoom) {
+        jam(&handle, &side.sender).await;
+    }
+    let start = Instant::now();
+    match delay {
+        Delay::NoAnswer => {
+            side.sender.close(None).unwrap();
+            side.peer.expect(CLOSE, b"").await;
+        }
+        Delay::NoEnd => shake_hands(&mut side, false).await,
+        Delay::NoRoom => side.sender.close(None).unwrap(),
+    }
+    // Its writes fail once the other end is dropped. An empty Pong changes nothing before.
+    let pong = frame(PONG, b"", side.is_server);
+    let trying = async {
+        while write_all(&side.peer.raw.stream, &pong).await.is_ok() {
+            sleep(&handle, Duration::from_millis(5)).await;
+        }
+    };
+    within_patience(&handle, "the end of the socket", trying).await;
+    assert!(start.elapsed() >= close);
+    assert_eq!(next(&handle, &mut side.receiver).await, Err(Ending::Closed));
+}
+
+async fn end_without_a_close(handle: Handle) {
+    // Between two frames, in a head, and in a payload.
+    for cut in [0, 1, 9] {
+        for side in both_sides(&handle, ROOMY, far_settings()).await {
+            let Side { is_server, sender, mut receiver, peer } = side;
+            peer.send_frame(TEXT, b"one").await;
+            peer.send_frame(TEXT, b"two").await;
+            peer.raw.send(&frame(TEXT, b"never whole", is_server)[..cut]).await;
+            drop(peer);
+            assert_eq!(next(&handle, &mut receiver).await, Ok(text("one")));
+            assert_eq!(next(&handle, &mut receiver).await, Ok(text("two")));
+            assert_eq!(next(&handle, &mut receiver).await, Err(Ending::Lost));
+            assert_eq!(sender.offer("late", Overflow::Drop), Err(Closed));
+        }
+    }
+}
+
+async fn break_behind_a_close(handle: Handle) {
+    for side in both_sides(&handle, ROOMY, one_by_one()).await {
+        let Side { sender, mut receiver, peer, .. } = side;
+        // So many wait for the application that the Close behind them is not read yet.
+        for _ in 0..100 {
+            peer.send_frame(BINARY, &sample(1000)).await;
+        }
+        peer.send_frame(CLOSE, &close_payload(4000, "bye")).await;
+        drop(peer);
+        // The write of the first fails, and nothing is taken any more.
+        send_until_closed(&handle, &sender).await;
+        for _ in 0..100 {
+            assert_eq!(next(&handle, &mut receiver).await, Ok(Message::Binary(sample(1000))));
+        }
+        assert_eq!(next(&handle, &mut receiver).await, Err(Ending::ByPeer(reason(4000, "bye"))));
+    }
+}
+
+async fn end_of_the_runtime(handle: Handle) {
+    let runtime = Runtime::new().unwrap();
+    let [server, client] = both_sides(runtime.handle(), NARROW, one_by_one()).await;
+    for side in [&server, &client] {
+        jam(&handle, &side.sender).await;
+    }
+    let waiting = join(expect_break(&handle, &server.sender, server.receiver), async {
+        expect_break(&handle, &client.sender, client.receiver).await;
+    });
+    // `join` polls it last, so the calls wait already and go on only if they are woken.
+    join(waiting, async { drop(runtime) }).await;
+}
+
+/// Expects that a `receive` and a `send` that wait both end, since the driver is gone.
+async fn expect_break(handle: &Handle, sender: &Sender, mut receiver: Receiver) {
+    let calls = join(receiver.receive(), sender.send("waiting"));
+    let (received, sent) = within_patience(handle, "the end of both calls", calls).await;
+    assert_eq!((received, sent), (Err(Ending::Lost), Err(Closed)));
+}
+
+async fn end_of_the_server(handle: Handle) {
+    let (of_server, of_peer) = pair(NARROW);
+    let mut peer = Peer::over(&handle, of_peer, true);
+    let (take, opening) = handing_out();
+    let handler = upgrading(&handle, open_policy(one_by_one()), take);
+    let settings = with_deadlines(HttpDeadlines { stop: Duration::from_millis(50), ..far_http_deadlines() });
+    let (stop, stopped) = oneshot::channel::<()>();
+    let (_arrivals, serving) = serve_scripted(&handle, settings, of_server, handler, stopped);
+    peer.ask_upgrade().await;
+    let connection = within_patience(&handle, "the connection", opening.recv()).await.unwrap();
+    let (sender, receiver) = connection.split();
+    jam(&handle, &sender).await;
+    join(expect_break(&handle, &sender, receiver), async { stop.send(()).unwrap() }).await;
+    within_patience(&handle, "the end of the server", serving).await.unwrap().unwrap();
+}
+
+async fn ending_at_each_call(handle: Handle) {
+    let (server, peer) = server_side(&handle, ROOMY, far_settings()).await;
+    let (sender, mut receiver) = server.split();
+    peer.send_frame(CLOSE, &close_payload(4000, "bye")).await;
+    for _ in 0..3 {
+        assert_eq!(next(&handle, &mut receiver).await, Err(Ending::ByPeer(reason(4000, "bye"))));
+        // Neither a later close nor the end of the socket is another cause.
+        sender.close(None).unwrap();
+    }
+    drop(peer);
+    assert_eq!(next(&handle, &mut receiver).await, Err(Ending::ByPeer(reason(4000, "bye"))));
+}

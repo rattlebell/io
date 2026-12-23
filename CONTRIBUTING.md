@@ -59,9 +59,10 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
 
    **Differs:** a test may talk to a foreign program as its peer. Rattle starts no process, so a script does, which runs
    the test program beside the peer and names the port in the environment: `scripts/with-tls-peer.sh` starts the server
-   of `openssl` for `tls_async`, and `scripts/with-redis-peers.sh` takes the containers of Redis and Valkey that CI runs
-   for `redis_async`. Without the peer the test program says that it left it out, and passes. So a peer only confirms:
-   each behaviour is also held against a server inside the test program.
+   of `openssl` for `tls_async`, `scripts/with-redis-peers.sh` takes the containers of Redis and Valkey that CI runs for
+   `redis_async`, and `scripts/check-autobahn.sh`, a job of CI of its own, starts the Autobahn test suite for
+   `websocket_async`. Without the peer the test program says that it left it out, and passes. So a peer only confirms:
+   each behaviour is also held against a server or a client inside the test program.
 8. **`proofs/Lib.antt` and nothing else of proofs.** **Differs:** safe code that calls the kernel or awaits a future
    leaves goals, so each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default
    tactic of Rattle try them. No function states a contract yet, as "State" in the README says, so no manifest has a
@@ -94,6 +95,14 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes:
   sockets is generic over the traits of `net_async`, whose macros implement them in the program of the caller. For the
   same reason, no public `async fn` of a package here hands a closure of its own to a private generic
   `async fn`.
+- **A closure that has to be `'static` in a function with a type parameter that need not be**, also where the closure
+  holds no value of that type. The log says "a generic type may not live long enough". Make the closure in a function of
+  its own without that parameter, as `upgrade` beside `accept` in `websocket_async` does.
+- **A function with an `impl Future` in what it returns and type parameters behind two traits**, seen in
+  `websocket_async` with `Socket` as one of them. The log says "expected type" and a generated name that ends in
+  `ByLifetimes`. Return a struct with an `async` method in its place, as the `Driver` there. A test helper generic over
+  a `Socket` that returned a handler as `impl Fn` beside a channel failed the same way; return the part that names no
+  socket, as `handing_out` in the tests of `websocket_async`.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.

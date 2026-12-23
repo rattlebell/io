@@ -4,8 +4,8 @@
 use beasync::{join, Handle};
 use rattlebell__net_async::{is_quiet, Socket};
 
-use super::harness::{connected, sample, until_one_is_ready, ROOMY};
-use crate::runtime::{poll_once, run_on_runtime};
+use super::harness::{connected, until_one_is_ready, ROOMY};
+use crate::runtime::{poll_once, run_on_runtime, sample};
 use crate::tls_server::ALERT;
 
 const CAPACITIES: [usize; 4] = [1, 3, 21, 100];

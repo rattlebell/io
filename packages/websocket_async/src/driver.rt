@@ -1,0 +1,236 @@
+#![dialect(Rust)]
+
+//! The one owner of the socket of a connection. It carries what the ledger holds to the socket and back, beside a beat
+//! that asks a silent peer for a sign of life, and ends the socket. All of it is one future, so its drop ends all.
+
+mod link;
+mod side;
+
+use std::borrow::Cow;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use beasync::time::sleep;
+use beasync::{race, yield_now, Either, Handle};
+use rattlebell__net_async::Socket;
+use rattlebell__secure_random::SourceError;
+use rattlebell__websocket as protocol;
+
+use self::link::{Link, WriteFault};
+pub(crate) use self::side::Side;
+use crate::ending::Ending;
+use crate::heartbeat::{Beat, Heartbeat};
+use crate::message::Message;
+use crate::settings::Settings;
+use crate::shared::Shared;
+use crate::traffic::{Step, Traffic, Wait};
+
+/// The most bytes of one read.
+pub(crate) const READ_MAX: usize = 8 * 1024;
+
+/// Opens the connection of the side `R` over a socket whose handshake is done, and gives what its handles stand on and
+/// the driver, which has to run for anything to happen.
+#[unconfined]
+pub(crate) fn open<R: Side, S: Socket>(
+    handle: &Handle,
+    socket: S,
+    settings: Settings,
+) -> (Arc<Shared>, Driver<R, S>) {
+    let Settings { limits, deadlines } = settings;
+    let shared = Arc::new(Shared::new(Traffic::new(limits.queue)));
+    let limits =
+        protocol::Limits::default().with_max_frame_bytes(limits.message).with_max_message_bytes(limits.message);
+    let driver = Driver {
+        handle: handle.clone(),
+        link: Link::new(handle, deadlines.write, socket),
+        shared: shared.clone(),
+        protocol: Mutex::new(protocol::Connection::<R>::new(limits)),
+        heartbeat: Mutex::new(Heartbeat::new(deadlines.ping, deadlines.pong)),
+        began: Instant::now(),
+        close: deadlines.close,
+    };
+    (shared, driver)
+}
+
+pub(crate) struct Driver<R, S> {
+    handle: Handle,
+    link: Link<S>,
+    shared: Arc<Shared>,
+    /// Held for one call of it, by the side that reads and by the one that writes.
+    protocol: Mutex<protocol::Connection<R>>,
+    heartbeat: Mutex<Heartbeat>,
+    began: Instant,
+    close: Duration,
+}
+
+impl<R: Side, S: Socket> Driver<R, S> {
+    /// Drives the connection until its socket is at its end, or `Deadlines::close` after the connection is over or a
+    /// write has failed. `unread` came behind the handshake, before what the socket still gives.
+    #[unconfined]
+    pub(crate) async fn run(self, unread: Vec<u8>) {
+        race(self.live(unread), self.wait_until_overdue()).await;
+    }
+
+    #[unconfined]
+    async fn live(&self, unread: Vec<u8>) {
+        match self.exchange(unread).await {
+            Ok(()) => self.link.finish(R::ENDS_TCP_FIRST).await,
+            Err(ending) => self.shared.update(|traffic| traffic.end(ending)),
+        }
+    }
+
+    #[unconfined]
+    async fn wait_until_overdue(&self) {
+        self.shared.wait(Wait::End).await;
+        sleep(&self.handle, self.close).await;
+    }
+
+    /// Reads and writes at the same time, up to the end of the closing handshake.
+    #[unconfined]
+    async fn exchange(&self, unread: Vec<u8>) -> Result<(), Ending> {
+        let mut writing = pin!(self.write());
+        match race(self.listen(unread), writing.as_mut()).await {
+            Either::First(Ok(())) => writing.await,
+            // The writing ends in order only behind the reading, so here it is an `Err`.
+            Either::First(ended) | Either::Second(ended) => ended,
+        }
+    }
+
+    /// Reads beside the beat, which ends with the reading: a silence that nobody could hear broken does not count
+    /// against the peer.
+    #[unconfined]
+    async fn listen(&self, unread: Vec<u8>) -> Result<(), Ending> {
+        match race(self.read(unread), self.keep_beat()).await {
+            Either::First(ended) => ended,
+            Either::Second(ending) => Err(ending),
+        }
+    }
+
+    /// Asks for a Ping at every interval, and ends where the peer gives no sign of life.
+    #[unconfined]
+    async fn keep_beat(&self) -> Ending {
+        loop {
+            match self.with_heartbeat(Heartbeat::decide) {
+                Beat::Wait(duration) => sleep(&self.handle, duration).await,
+                Beat::Ping => self.shared.update(Traffic::owe_ping),
+                Beat::GiveUp => return Ending::Silent,
+            }
+        }
+    }
+
+    /// Reads until the Close of the peer or a fault of it.
+    #[unconfined]
+    async fn read(&self, unread: Vec<u8>) -> Result<(), Ending> {
+        if self.take_in(&unread).await {
+            return Ok(());
+        }
+        drop(unread);
+        let mut buffer = vec![0; READ_MAX];
+        loop {
+            let count = self.link.read(&mut buffer).await.ok_or(Ending::Lost)?;
+            self.with_heartbeat(|heartbeat, _| heartbeat.heard());
+            if self.take_in(&buffer[..count]).await {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Takes the messages in `bytes`, and gives whether they were the last of the peer.
+    #[unconfined]
+    async fn take_in(&self, bytes: &[u8]) -> bool {
+        let mut left = bytes;
+        loop {
+            self.wait_for_room().await;
+            let received = self.protocol.lock().unwrap().receive(&mut left);
+            let message = match received {
+                Ok(Some(message)) => message,
+                Ok(None) => return false,
+                Err(error) => {
+                    self.shared.update(|traffic| traffic.end_by_peer(Ending::Fault(error)));
+                    return true;
+                }
+            };
+            match message {
+                protocol::Message::Text(text) => self.shared.update(|traffic| traffic.deliver(Message::Text(text))),
+                protocol::Message::Binary(content) => {
+                    self.shared.update(|traffic| traffic.deliver(Message::Binary(content)));
+                }
+                protocol::Message::Ping(_) => {
+                    self.shared.update(Traffic::owe_reply);
+                    // The writing side has a turn, so each of several Pings in `bytes` gets its Pong. Where the peer
+                    // takes none, one is due at most, that of the latest Ping (RFC 6455, section 5.5.3).
+                    yield_now().await;
+                }
+                protocol::Message::Pong(_) => {}
+                protocol::Message::Close(reason) => {
+                    self.shared.update(|traffic| traffic.end_by_peer(Ending::ByPeer(reason)));
+                    return true;
+                }
+            }
+        }
+    }
+
+    /// Waits while the application leaves too much untaken. The beat pauses for so long, since nobody hears the peer
+    /// then.
+    #[unconfined]
+    async fn wait_for_room(&self) {
+        if self.shared.update(|traffic| traffic.may_go_on(Wait::Read)) {
+            return;
+        }
+        self.with_heartbeat(|heartbeat, _| heartbeat.pause());
+        self.shared.wait(Wait::Read).await;
+        self.with_heartbeat(Heartbeat::resume);
+    }
+
+    /// Writes what the ledger says, until the peer has ended its side and has its answer. Behind a write that failed
+    /// nothing goes out any more, and what the peer sent before is still read, its Close among it.
+    #[unconfined]
+    async fn write(&self) -> Result<(), Ending> {
+        loop {
+            let step = self.shared.next_step().await;
+            if matches!(step, Step::Done) {
+                return Ok(());
+            }
+            let Some(frame) = self.frame(&step).map_err(Ending::NoRandom)? else {
+                continue;
+            };
+            match self.link.write(&frame).await {
+                Ok(()) if matches!(step, Step::Ping) => self.with_heartbeat(Heartbeat::sent),
+                Ok(()) => {}
+                Err(WriteFault::TooSlow) => return Err(Ending::TooSlow),
+                Err(WriteFault::Broken) => self.shared.update(Traffic::cut),
+            }
+        }
+    }
+
+    /// The bytes of a step, or `None` where the closing handshake, which may have moved on since, has no place for it.
+    #[unconfined]
+    fn frame<'a>(&self, step: &'a Step) -> Result<Option<Cow<'a, [u8]>>, SourceError> {
+        let mut connection = self.protocol.lock().unwrap();
+        let message = match step {
+            Step::Message(message) => return R::frame_shared(&mut connection, message),
+            Step::Reply => connection.take_reply(),
+            Step::Ping => Some(protocol::Message::Ping(Vec::new())),
+            Step::Close(farewell) => Some(protocol::Message::Close(farewell.reason().cloned())),
+            Step::Done => None,
+        };
+        match message {
+            Some(message) => Ok(R::frame(&mut connection, &message)?.map(Cow::Owned)),
+            None => Ok(None),
+        }
+    }
+
+    #[unconfined]
+    fn with_heartbeat<T>(&self, change: impl FnOnce(&mut Heartbeat, Duration) -> T) -> T {
+        change(&mut self.heartbeat.lock().unwrap(), self.began.elapsed())
+    }
+}
+
+/// A driver may be dropped at any point, as by the stop of a server, and no handle may wait for it then.
+impl<R, S> Drop for Driver<R, S> {
+    #[unconfined]
+    fn drop(&mut self) {
+        self.shared.update(|traffic| traffic.end(Ending::Lost));
+    }
+}

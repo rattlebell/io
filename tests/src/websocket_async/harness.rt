@@ -1,0 +1,367 @@
+//! Connections in memory: both sides of one, or one side against a peer that writes raw bytes, so that a test can break
+//! the protocol where it likes. The peer reads frames with a parser of its own, apart from the package.
+
+use std::future::{pending, ready, Future, Ready};
+use std::lang::rust::native;
+use std::pin::Pin;
+
+use beasync::sync::channel;
+use beasync::time::timeout;
+use beasync::{join, yield_now, Handle};
+use rattlebell__http_async::{Answer, Body, Incoming, Request as HttpRequest, Response, Status};
+use rattlebell__net_async::Socket;
+use rattlebell__websocket::ServerHandshake;
+use rattlebell__websocket_async::{
+    accept, connect_over, CloseCode, CloseReason, Connection, Deadlines, Ending, Limits, Message, Origins, Policy,
+    Receiver, Request, Sender, Settings,
+};
+
+use crate::http_async::server::harness::{far_deadlines as far_http_deadlines, path_of, serve_one, with_deadlines};
+use crate::http_server::Stream;
+use crate::memory::{pair, MemorySocket};
+use crate::peer;
+use crate::runtime::{a_while, patience, sample, within_patience};
+
+rattlebell__net_async::beasync_connector!(Connecting, Stream);
+
+/// Room for all that a test sends, so that no side waits for the other to read.
+pub const ROOMY: usize = 1 << 20;
+
+/// Less room than any message of `jam` needs.
+pub const NARROW: usize = 64;
+
+/// The first byte of a frame: its end of a message and its kind.
+pub const TEXT: u8 = 0x81;
+pub const BINARY: u8 = 0x82;
+pub const CLOSE: u8 = 0x88;
+pub const PING: u8 = 0x89;
+pub const PONG: u8 = 0x8a;
+
+/// The code of a Close without a fault.
+pub const NORMAL: u16 = 1000;
+
+/// The request of a client that asks for `/` without subprotocols, with the key of RFC 6455, section 1.3.
+pub const HANDSHAKE: &str = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+    Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+/// Deadlines beyond the patience of a test, for it to shorten the one it is about.
+pub fn far_deadlines() -> Deadlines {
+    let far = patience() * 3;
+    Deadlines { ping: far, pong: far, write: far, close: far }
+}
+
+/// The default limits under `far_deadlines`.
+pub fn far_settings() -> Settings {
+    Settings { deadlines: far_deadlines(), ..Settings::default() }
+}
+
+/// A policy that lets every client in, under `settings`.
+pub fn open_policy(settings: Settings) -> Policy {
+    Policy { origins: Origins::Any, subprotocols: Vec::new(), settings }
+}
+
+/// The two sides of one connection, the server first, whose sockets hold `capacity` bytes in each direction.
+pub async fn connected(handle: &Handle, capacity: usize, settings: Settings) -> (Connection, Connection) {
+    let (of_server, of_client) = pair(capacity);
+    let request = Request::new("ws://a/").unwrap();
+    let connecting = connect_over(handle, of_client, &request, settings, patience());
+    let (server, client) = join(accepted(handle, of_server, open_policy(settings)), connecting).await;
+    (server, client.unwrap())
+}
+
+/// The side of a server, against a peer that plays its client.
+pub async fn server_side(handle: &Handle, capacity: usize, settings: Settings) -> (Connection, Peer) {
+    let (of_server, of_peer) = pair(capacity);
+    let mut peer = Peer::over(handle, of_peer, true);
+    let (server, head) = join(accepted(handle, of_server, open_policy(settings)), peer.ask_upgrade()).await;
+    assert!(head.starts_with("HTTP/1.1 101 "), "{}", head);
+    (server, peer)
+}
+
+/// The side of a client, against a peer that plays its server.
+pub async fn client_side(handle: &Handle, capacity: usize, settings: Settings) -> (Connection, Peer) {
+    let (of_client, of_peer) = pair(capacity);
+    let mut peer = Peer::over(handle, of_peer, false);
+    let request = Request::new("ws://a/").unwrap();
+    let connecting = connect_over(handle, of_client, &request, settings, patience());
+    let (client, ()) = join(connecting, peer.accept_client()).await;
+    (client.unwrap(), peer)
+}
+
+/// Serves `socket` by HTTP, and gives the connection its one request becomes.
+pub async fn accepted<S: Socket>(handle: &Handle, socket: S, policy: Policy) -> Connection {
+    let (take, opening) = handing_out();
+    serve_one(handle, with_deadlines(far_http_deadlines()), socket, upgrading(handle, policy, take));
+    within_patience(handle, "the connection", opening.recv()).await.unwrap()
+}
+
+/// What `upgrading` takes to hand each connection to the test, and the channel it comes through. Its future has no end,
+/// so the test alone says when the connection closes. The verified build does not decide a function that makes the
+/// whole handler and is generic over the socket.
+pub fn handing_out() -> (impl Fn(Connection) -> Taking + Clone + Send + Sync + 'static, channel::Receiver<Connection>) {
+    let (opened, opening) = channel::channel(1);
+    let take = move |connection| -> Taking {
+        let opened = opened.clone();
+        Box::pin(async move {
+            opened.try_send(connection).ok().unwrap();
+            pending::<()>().await;
+        })
+    };
+    (take, opening)
+}
+
+type Taking = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// A handler that answers `/plain` by HTTP, and gives every other request to `accept`.
+pub fn upgrading<S, T, F>(
+    handle: &Handle,
+    policy: Policy,
+    take: T,
+) -> impl Fn(HttpRequest<Incoming>) -> Ready<Answer<S>> + Send + Sync + 'static
+where
+    S: Socket,
+    T: Fn(Connection) -> F + Clone + Send + Sync + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let handle = handle.clone();
+    move |request| {
+        if path_of(&request) == "/plain" {
+            return ready(Answer::from(Response::new(Status::OK, Body::from("plain"))));
+        }
+        ready(match accept(&handle, &request, &policy, take.clone()) {
+            Ok(answer) => answer,
+            Err(refusal) => Answer::from(refusal.response()),
+        })
+    }
+}
+
+/// Sends each message back, until either side ends the connection.
+pub async fn echo(connection: Connection) {
+    let (sender, mut receiver) = connection.split();
+    while let Ok(message) = receiver.receive().await {
+        if sender.send(message).await.is_err() {
+            return;
+        }
+    }
+}
+
+pub async fn next(handle: &Handle, receiver: &mut Receiver) -> Result<Message, Ending> {
+    within_patience(handle, "a message or the end", receiver.receive()).await
+}
+
+pub fn text(content: &str) -> Message {
+    Message::Text(String::from(content))
+}
+
+pub fn reason(code: u16, text: &str) -> Option<CloseReason> {
+    Some(CloseReason { code: CloseCode::new(code).unwrap(), text: String::from(text) })
+}
+
+/// One side of a connection, and the peer that plays the other.
+pub struct Side {
+    pub is_server: bool,
+    pub sender: Sender,
+    pub receiver: Receiver,
+    pub peer: Peer,
+}
+
+/// A server and a client, each on a connection of its own whose sockets hold `capacity` bytes in each direction.
+pub async fn both_sides(handle: &Handle, capacity: usize, settings: Settings) -> [Side; 2] {
+    let server = one_side(handle, true, capacity, settings).await;
+    [server, one_side(handle, false, capacity, settings).await]
+}
+
+/// One of them alone, for a test whose deadlines run from the start of the connection on.
+pub async fn one_side(handle: &Handle, is_server: bool, capacity: usize, settings: Settings) -> Side {
+    let (connection, peer) = if is_server {
+        server_side(handle, capacity, settings).await
+    } else {
+        client_side(handle, capacity, settings).await
+    };
+    let (sender, receiver) = connection.split();
+    Side { is_server, sender, receiver, peer }
+}
+
+/// `far_settings` with a queue that has room only while nothing waits in it.
+pub fn one_by_one() -> Settings {
+    Settings { limits: Limits { queue: 1, ..Limits::default() }, ..far_settings() }
+}
+
+/// What `jam` sends.
+pub fn jam_messages() -> [Vec<u8>; 2] {
+    [sample(5000), sample(6000)]
+}
+
+/// Fills a connection under `one_by_one` over `NARROW` sockets: the first message is on its way and stands still until
+/// the peer reads, and the second waits in the queue.
+pub async fn jam(handle: &Handle, sender: &Sender) {
+    for message in jam_messages() {
+        within_patience(handle, "room in the queue", sender.send(message)).await.unwrap();
+    }
+}
+
+/// Sends until the connection takes nothing any more.
+pub async fn send_until_closed(handle: &Handle, sender: &Sender) {
+    let sending = async {
+        while sender.send("nobody reads this").await.is_ok() {
+            yield_now().await;
+        }
+    };
+    within_patience(handle, "the refusal of a message", sending).await;
+}
+
+/// What the socket holds before a peer that is held up.
+pub const HOLDING: usize = 1024;
+
+/// Far more messages than may wait for an application.
+pub const TOO_MANY: usize = 300;
+
+pub fn numbered(index: usize) -> Vec<u8> {
+    [&index.to_be_bytes(), sample(1000).as_slice()].concat()
+}
+
+/// Sends of `TOO_MANY` numbered messages as many bytes as the connection takes while its application takes none, over a
+/// socket of `HOLDING` bytes, and gives those that are left.
+pub async fn send_until_held_up(handle: &Handle, peer: &Peer, is_server: bool) -> Vec<u8> {
+    let mut stream: Vec<u8> = (0..TOO_MANY).flat_map(|index| frame(BINARY, &numbered(index), is_server)).collect();
+    // The connection reads until 64 KiB wait, and each message counts 64 bytes more. So much goes through however slow
+    // the machine is, and once it has, the connection has read the message that holds the peer up.
+    let waiting = (64 * 1024usize).div_ceil(numbered(0).len() + 64);
+    let mut taken = waiting * (stream.len() / TOO_MANY) + HOLDING;
+    peer.raw.send(&stream[..taken]).await;
+    while let Ok(count) = timeout(handle, a_while(), peer.raw.stream.write(&stream[taken..])).await {
+        taken += count.unwrap();
+        // What the last read had beyond that message comes on top.
+        assert!(taken < 80 * 1024, "the peer could write {} bytes", taken);
+    }
+    stream.split_off(taken)
+}
+
+/// A frame as the other side of the connection reads it, without its mask.
+#[derive(Debug, Clone, native::PartialEq, native::Eq)]
+pub struct Frame {
+    /// `TEXT`, `BINARY`, `CLOSE`, `PING`, or `PONG`.
+    pub head: u8,
+    pub payload: Vec<u8>,
+}
+
+/// One end of a connection that sends what the test says, and reads frame by frame.
+pub struct Peer<S = MemorySocket> {
+    /// The same end, for bytes that are no whole frame.
+    pub raw: peer::Peer<S>,
+    /// Whether it plays a client, which masks what it sends.
+    is_client: bool,
+}
+
+impl<S: Socket> Peer<S> {
+    pub fn over(handle: &Handle, stream: S, is_client: bool) -> Peer<S> {
+        Peer { raw: peer::Peer::over(handle, stream), is_client }
+    }
+
+    /// Sends `HANDSHAKE`, and gives the head of the answer.
+    pub async fn ask_upgrade(&mut self) -> String {
+        self.raw.send(HANDSHAKE.as_bytes()).await;
+        self.read_head().await
+    }
+
+    /// Reads the handshake of a client, and accepts it without a subprotocol.
+    pub async fn accept_client(&mut self) {
+        let head = self.read_head().await;
+        self.raw.send(answer_to(&head, "").as_bytes()).await;
+    }
+
+    pub async fn send_frame(&self, head: u8, payload: &[u8]) {
+        self.raw.send(&frame(head, payload, self.is_client)).await;
+    }
+
+    /// The first line and the headers of a request or a response, up to and with its empty line.
+    pub async fn read_head(&mut self) -> String {
+        String::from_utf8(self.raw.read_until(b"\r\n\r\n").await).unwrap()
+    }
+
+    /// The next frame, or `None` where the connection ends before one. It leaves the bytes of a frame that is not whole
+    /// yet, so a dropped call loses none.
+    pub async fn read_frame(&mut self) -> Option<Frame> {
+        if self.raw.is_at_end().await {
+            return None;
+        }
+        let second = self.raw.peek(2).await[1];
+        assert_eq!(second >= 0x80, !self.is_client, "a client masks each frame, and a server none");
+        let wide = match second & 0x7f {
+            126 => 2,
+            127 => 8,
+            _ => 0,
+        };
+        let start = 2 + wide + if self.is_client { 0 } else { 4 };
+        let length = match wide {
+            0 => (second & 0x7f) as usize,
+            _ => self.raw.peek(start).await[2..2 + wide].iter().fold(0, |sum, byte| sum << 8 | *byte as usize),
+        };
+        let taken = self.raw.read_exactly(start + length).await;
+        let mut payload = taken[start..].to_vec();
+        if !self.is_client {
+            for (index, byte) in payload.iter_mut().enumerate() {
+                *byte ^= taken[start - 4 + index % 4];
+            }
+        }
+        Some(Frame { head: taken[0], payload })
+    }
+
+    /// Expects this frame next.
+    pub async fn expect(&mut self, head: u8, payload: &[u8]) {
+        let expected = Some(Frame { head, payload: payload.to_vec() });
+        assert!(self.read_frame().await == expected, "another frame than {:02x} came", head);
+    }
+
+    /// Shows that the connection is open. A Close would go out before the second Pong.
+    pub async fn expect_open(&mut self) {
+        for payload in [b"1", b"2"] {
+            self.send_frame(PING, payload).await;
+            self.expect(PONG, payload).await;
+        }
+    }
+
+    /// Expects the end of the connection before any other frame.
+    pub async fn expect_end(&mut self) {
+        assert_eq!(self.read_frame().await, None);
+    }
+}
+
+/// The bytes of a frame, under a mask where a client sends it.
+pub fn frame(head: u8, payload: &[u8], is_masked: bool) -> Vec<u8> {
+    let mask_bit = if is_masked { 0x80 } else { 0 };
+    let mut bytes = vec![head];
+    match payload.len() {
+        length if length < 126 => bytes.push(mask_bit | length as u8),
+        length if length < 1 << 16 => {
+            bytes.push(mask_bit | 126);
+            bytes.extend((length as u16).to_be_bytes());
+        }
+        length => {
+            bytes.push(mask_bit | 127);
+            bytes.extend((length as u64).to_be_bytes());
+        }
+    }
+    if is_masked {
+        let mask = [0x37, 0xfa, 0x21, 0x3d];
+        bytes.extend(mask);
+        bytes.extend(payload.iter().enumerate().map(|(index, byte)| byte ^ mask[index % 4]));
+    } else {
+        bytes.extend(payload);
+    }
+    bytes
+}
+
+/// The payload of a Close.
+pub fn close_payload(code: u16, text: &str) -> Vec<u8> {
+    [&code.to_be_bytes(), text.as_bytes()].concat()
+}
+
+/// The 101 that accepts the handshake in the request `head`, with `more` header lines, each with its line end.
+pub fn answer_to(head: &str, more: &str) -> String {
+    let headers: Vec<(&str, &str)> = head.lines().filter_map(|line| line.split_once(": ")).collect();
+    let acceptance = ServerHandshake::read(&headers).unwrap().accept(&[]);
+    let lines: Vec<String> =
+        acceptance.headers.iter().map(|(name, value)| format!("{}: {}\r\n", name, value)).collect();
+    format!("HTTP/1.1 101 Switching Protocols\r\n{}{}\r\n", lines.concat(), more)
+}

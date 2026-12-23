@@ -257,6 +257,29 @@
       "integrity": "sha256-LQeak8m1s27hIKefP8TTnsqeHrmbSrlLilBX2jImLAw=",
       "dependencies": []
     },
+    "rattlebell__websocket": {
+      "source": "registry",
+      "version": "0.1.0",
+      "integrity": "sha256-SldLkuIvtbYSNdXKlhTqGz/k8Q+WEUsdM7Rn/AkSVcM=",
+      "dependencies": [
+        "rattlebell__base64",
+        "rattlebell__sha1"
+      ]
+    },
+    "rattlebell__websocket_async": {
+      "source": "path",
+      "path": "../packages/websocket_async",
+      "dependencies": [
+        "beasync",
+        "rattlebell__http_async",
+        "rattlebell__http_client",
+        "rattlebell__net_async",
+        "rattlebell__secure_random",
+        "rattlebell__tls_async",
+        "rattlebell__url",
+        "rattlebell__websocket"
+      ]
+    },
     "rattlebell__x25519": {
       "source": "registry",
       "version": "0.1.0",

@@ -1,0 +1,176 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__http_client::{self as http, Exchange, Method};
+use rattlebell__tls_async::{ServerName, ServerNameError};
+use rattlebell__url::{parse, Host, ParseError};
+use rattlebell__websocket::{ClientHandshake, SubprotocolError};
+
+/// The headers a handshake sets itself, beside all of `sec-websocket-`.
+const HANDSHAKE_NAMES: [&str; 2] = ["connection", "upgrade"];
+
+/// What a client asks a server for: a URL, headers, and subprotocols. It serves any number of connections.
+///
+/// `Debug` shows the scheme, the host, and the port. A path, a query, and a header may each hold a token, so it shows
+/// none.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Request {
+    http: http::Request,
+    /// Whom the certificate has to name, or `None` where the URL asks for no TLS.
+    server_name: Option<ServerName>,
+    /// An offer a handshake takes.
+    subprotocols: Vec<String>,
+}
+
+/// Why there is no such `Request`. It shows no value of a header and no byte of a URL, since each may hold a secret.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RequestError {
+    /// The text is no URL.
+    InvalidUrl {
+        /// Where the fault stands, in bytes from 0.
+        offset: usize,
+    },
+    /// The URL is relative, or its scheme is neither `ws` nor `wss`.
+    UnsupportedScheme,
+    /// The URL has a fragment, which RFC 6455, section 3, forbids.
+    Fragment,
+    /// The host of a `wss` URL is no name a certificate can hold.
+    ServerName(ServerNameError),
+    /// The handshake sets this header itself.
+    HandshakeHeader {
+        /// The name of the header, in lower case.
+        name: String,
+    },
+    /// The list of subprotocols does not hold.
+    Subprotocol(SubprotocolError),
+    /// HTTP takes no such request: its host, its user info, or a header is at fault.
+    Http(http::RequestError),
+}
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RequestError::InvalidUrl { offset } => write!(f, "the text is no URL from its byte {} on", offset),
+            RequestError::UnsupportedScheme => write!(f, "the URL has no scheme ws or wss"),
+            RequestError::Fragment => write!(f, "the URL has a fragment"),
+            RequestError::ServerName(error) => write!(f, "the host of the URL is no name of a TLS server: {}", error),
+            RequestError::HandshakeHeader { name } => write!(f, "the handshake sets the header {} itself", name),
+            RequestError::Subprotocol(error) => write!(f, "{}", error),
+            RequestError::Http(error) => write!(f, "{}", error),
+        }
+    }
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scheme = if self.server_name.is_some() { "wss" } else { "ws" };
+        write!(f, "Request({}://{})", scheme, self.http.endpoint())
+    }
+}
+
+impl Request {
+    /// A request for `url`, such as `wss://example.com/chat?room=7`, without headers and subprotocols.
+    ///
+    /// The URL is absolute, of the scheme `ws` or `wss`, and without user info and fragment. `wss` asks for TLS. A
+    /// program that takes a URL from a stranger checks its host, since an address of the inner network is one like any
+    /// other here.
+    pub fn new(url: &str) -> Result<Request, RequestError> {
+        let parsed = parse(url).map_err(invalid_url)?;
+        let scheme = parsed.scheme().unwrap_or("");
+        let is_tls = scheme.eq_ignore_ascii_case("wss");
+        if !is_tls && !scheme.eq_ignore_ascii_case("ws") {
+            return Err(RequestError::UnsupportedScheme);
+        }
+        if parsed.fragment().is_some() {
+            return Err(RequestError::Fragment);
+        }
+        // The handshake is a request of HTTP, and the two schemes are those of HTTP under other names, default ports
+        // among them (RFC 6455, section 3).
+        let address = parse(&format!("http{}", &url["ws".len()..])).map_err(invalid_url)?;
+        let http = http::Request::new(Method::Get, &address).map_err(RequestError::Http)?;
+        let server_name = if is_tls {
+            Some(ServerName::parse(&host_text(&http)).map_err(RequestError::ServerName)?)
+        } else {
+            None
+        };
+        Ok(Request { http, server_name, subprotocols: Vec::new() })
+    }
+
+    /// This request with the header `name` set to `value`, in place of any of that name, such as an `Origin` for a
+    /// server that asks for one. Those of the handshake itself are refused.
+    pub fn with_header(self, name: &str, value: &str) -> Result<Request, RequestError> {
+        validate_header_name(name)?;
+        let http = self.http.with_header(name, value).map_err(RequestError::Http)?;
+        Ok(Request { http, ..self })
+    }
+
+    /// The same for a value that is a credential, such as `Authorization` with a token.
+    pub fn with_credential(self, name: &str, value: &str) -> Result<Request, RequestError> {
+        validate_header_name(name)?;
+        let http = self.http.with_credential(name, value).map_err(RequestError::Http)?;
+        Ok(Request { http, ..self })
+    }
+
+    /// This request with the offer of `subprotocols`, the favourite first, in place of the one it had. The server picks
+    /// one of them or none, which `Connection::subprotocol` tells.
+    pub fn with_subprotocols(self, subprotocols: &[&str]) -> Result<Request, RequestError> {
+        // The nonce says nothing about the offer.
+        ClientHandshake::new([0; 16], subprotocols).map_err(RequestError::Subprotocol)?;
+        Ok(Request { subprotocols: subprotocols.iter().copied().map(String::from).collect(), ..self })
+    }
+
+    pub(super) fn host(&self) -> String {
+        host_text(&self.http)
+    }
+
+    pub(super) fn port(&self) -> u16 {
+        self.http.endpoint().port()
+    }
+
+    pub(super) fn server_name(&self) -> Option<&ServerName> {
+        self.server_name.as_ref()
+    }
+
+    /// Starts a handshake with `nonce`, and gives it with its exchange and the bytes to write.
+    pub(super) fn start(&self, nonce: [u8; 16]) -> (ClientHandshake, Exchange, Vec<u8>) {
+        let subprotocols: Vec<&str> = self.subprotocols.iter().map(String::as_str).collect();
+        // `with_subprotocols` has checked the offer, and the headers of a handshake are tokens and base64.
+        let handshake = ClientHandshake::new(nonce, &subprotocols).unwrap();
+        let mut request = self.http.clone();
+        for (name, value) in handshake.headers() {
+            request = request.with_header(name, &value).unwrap();
+        }
+        let (exchange, bytes) = Exchange::start(&request, http::Limits::default());
+        (handshake, exchange, bytes)
+    }
+}
+
+/// Keeps the place of the fault alone, since the error holds a byte that may be one of a password.
+fn invalid_url(error: ParseError) -> RequestError {
+    let offset = match error {
+        ParseError::InvalidByte { offset, .. }
+        | ParseError::InvalidPercentEscape { offset, .. }
+        | ParseError::InvalidIpLiteral { offset }
+        | ParseError::PortOutOfRange { offset } => offset,
+    };
+    RequestError::InvalidUrl { offset }
+}
+
+/// The host without the brackets of an IPv6 address, as a lookup and a certificate have it.
+fn host_text(request: &http::Request) -> String {
+    match request.endpoint().host() {
+        Host::Ipv4(address) => address.to_string(),
+        Host::Ipv6(address) => address.to_string(),
+        Host::Future(text) | Host::Name(text) => text.clone(),
+    }
+}
+
+fn validate_header_name(name: &str) -> Result<(), RequestError> {
+    let name = name.to_ascii_lowercase();
+    if HANDSHAKE_NAMES.contains(&name.as_str()) || name.starts_with("sec-websocket-") {
+        return Err(RequestError::HandshakeHeader { name });
+    }
+    Ok(())
+}

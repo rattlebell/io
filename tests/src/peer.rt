@@ -43,6 +43,17 @@ impl<S: Socket> Peer<S> {
         self.unread.drain(..count).collect()
     }
 
+    /// The next `count` bytes, which stay for the next read.
+    pub async fn peek(&mut self, count: usize) -> &[u8] {
+        self.read_ahead(count).await;
+        &self.unread[..count]
+    }
+
+    /// Whether the connection ends before another byte. A reset counts as the end.
+    pub async fn is_at_end(&mut self) -> bool {
+        self.unread.is_empty() && !self.has_more().await
+    }
+
     /// The bytes up to the end of the connection. A reset counts as the end.
     pub async fn read_to_end(&mut self) -> Vec<u8> {
         while self.has_more().await {}

@@ -60,8 +60,3 @@ pub async fn until_one_is_ready<F: Future>(call: impl Fn() -> F) -> F::Output {
         yield_now().await;
     }
 }
-
-/// Bytes that differ from place to place.
-pub fn sample(length: usize) -> Vec<u8> {
-    (0..length).map(|index| (index * 31 + index / 251) as u8).collect()
-}

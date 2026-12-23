@@ -1,0 +1,82 @@
+//! Both sides against the Autobahn test suite, which plays the cases of RFC 6455 and judges what comes back. This only
+//! echoes: `scripts/check-autobahn.sh` starts the suite beside this program and reads its reports.
+
+use std::future::ready;
+use std::sync::Arc;
+
+use beasync::sync::Semaphore;
+use beasync::{block_on, Handle, Runtime};
+use rattlebell__http_async::{
+    Answer, Body, Incoming, Request as HttpRequest, Response, Settings as HttpSettings, Status,
+};
+use rattlebell__websocket_async::{connect, Connection, Limits, Message, Request, Settings};
+
+use super::harness::{echo, open_policy, upgrading, Connecting};
+use crate::http_async::server::harness::path_of;
+use crate::http_server::Running;
+use crate::runtime::{patience, port_of_peer};
+
+/// The variable the script hands over the port of the fuzzing server of the suite in.
+const PEER_PORT: &str = "AUTOBAHN_PORT";
+
+/// The name in the reports of the suite.
+const AGENT: &str = "rattlebell";
+
+pub fn run() {
+    let Some(port) = port_of_peer("websocket_async: the Autobahn test suite", PEER_PORT) else {
+        return;
+    };
+    // The cases take longer than the patience of a test, so the script holds the time.
+    let runtime = Runtime::new().unwrap();
+    let handle = runtime.handle();
+    block_on(async {
+        play_client(handle, port).await;
+        play_server(handle).await;
+    });
+}
+
+/// The largest message of the suite has 16 MiB.
+fn settings() -> Settings {
+    let limits = Limits { message: 16 << 20, ..Limits::default() };
+    Settings { limits, ..Settings::default() }
+}
+
+/// Goes through the cases of the fuzzing server, one connection each, and has it write its report. The server judges a
+/// case once its TCP connection has ended, later than the client is done with it, and the report leaves out a case
+/// without a verdict. So the client asks for each verdict, which comes once it is there.
+async fn play_client(handle: &Handle, port: u16) {
+    let (_sender, mut receiver) = open(handle, port, "getCaseCount").await.split();
+    let Ok(Message::Text(count)) = receiver.receive().await else {
+        panic!("the suite did not say how many cases it has");
+    };
+    for case in 1..=count.parse::<u32>().unwrap() {
+        echo(open(handle, port, &format!("runCase?case={}&agent={}", case, AGENT)).await).await;
+        let verdict = open(handle, port, &format!("getCaseStatus?case={}&agent={}", case, AGENT)).await;
+        let (_sender, mut receiver) = verdict.split();
+        receiver.receive().await.unwrap();
+    }
+    echo(open(handle, port, &format!("updateReports?agent={}", AGENT)).await).await;
+}
+
+async fn open(handle: &Handle, port: u16, target: &str) -> Connection {
+    let request = Request::new(&format!("ws://127.0.0.1:{}/{}", port, target)).unwrap();
+    connect(handle, &Connecting, None, &request, settings(), patience()).await.unwrap()
+}
+
+/// Serves the fuzzing client of the suite, which finds the port in the line this prints, until a request for `/stop`.
+async fn play_server(handle: &Handle) {
+    let stop = Arc::new(Semaphore::new(0));
+    let of_handler = stop.clone();
+    let upgrade = upgrading(handle, open_policy(settings()), echo);
+    let handler = move |request: HttpRequest<Incoming>| {
+        if path_of(&request) == "/stop" {
+            of_handler.add_permits(1);
+            return ready(Answer::from(Response::new(Status::OK, Body::empty())));
+        }
+        upgrade(request)
+    };
+    let server = Running::start(handle, HttpSettings::default(), handler);
+    println!("websocket_async: an echo server for the Autobahn test suite listens on port {}", server.address.port());
+    let _ = stop.acquire().await;
+    server.stop().await.unwrap();
+}

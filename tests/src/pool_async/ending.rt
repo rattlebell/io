@@ -5,8 +5,8 @@ use std::time::Duration;
 use beasync::{join, Handle, Runtime};
 use rattlebell__pool_async::{Limits, Pool, TakeError};
 
-use super::server::{begin, open_pool, patient, take, Server, Step};
-use crate::runtime::{poll_once, run_on_runtime, wait_until, within_patience};
+use super::server::{open_pool, patient, take, Server, Step};
+use crate::runtime::{begin, poll_once, run_on_runtime, wait_until, within_patience};
 
 pub fn run() {
     run_on_runtime(retiring_without_traffic);
