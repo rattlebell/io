@@ -6,15 +6,18 @@ use std::io;
 use std::net::{Shutdown, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use beasync::net::TcpStream;
 use beasync::sync::{channel, oneshot, Semaphore};
+use beasync::time::sleep;
 use beasync::{Handle, JoinHandle};
 use rattlebell__http_async::{
     serve, Answer, Body, Deadlines, Headers, Incoming, Listener, Request, Response, Settings, Socket, Status, Target,
 };
+use rattlebell__net_async::write_all;
 
-use crate::runtime::{bind, patience, within_patience};
+use crate::runtime::{bind, patience, read_more, within_patience};
 
 rattlebell__http_async::beasync_sockets!(Listening, Stream);
 
@@ -123,19 +126,26 @@ impl Drop for DropWitness {
     }
 }
 
-/// Gives its one connection, and then none.
-pub struct SingleListener(Mutex<Option<GreedySocket>>);
-
-impl SingleListener {
-    pub fn new(socket: GreedySocket) -> SingleListener {
-        SingleListener(Mutex::new(Some(socket)))
-    }
+/// Serves `socket` alone, until the runtime ends.
+pub fn serve_one<S, H, F>(handle: &Handle, settings: Settings, socket: S, handler: H) -> JoinHandle<io::Result<()>>
+where
+    S: Socket,
+    H: Fn(Request<Incoming>) -> F + Send + Sync + 'static,
+    F: Future + Send + 'static,
+    F::Output: Into<Answer<S>>,
+{
+    let listener = SingleListener(Mutex::new(Some(socket)));
+    let of_server = handle.clone();
+    handle.spawn(async move { serve(&of_server, settings, listener, handler, pending::<()>()).await })
 }
 
-impl Listener for SingleListener {
-    type Socket = GreedySocket;
+/// Gives its one connection, and then none.
+struct SingleListener<S>(Mutex<Option<S>>);
 
-    async fn accept(&self) -> io::Result<GreedySocket> {
+impl<S: Socket> Listener for SingleListener<S> {
+    type Socket = S;
+
+    async fn accept(&self) -> io::Result<S> {
         let socket = self.0.lock().unwrap().take();
         match socket {
             Some(socket) => Ok(socket),
@@ -248,20 +258,31 @@ impl Reply {
     }
 }
 
-pub struct Client {
+pub struct Client<S = Stream> {
     handle: Handle,
-    pub stream: TcpStream,
+    pub stream: S,
     unread: Vec<u8>,
 }
 
-impl Client {
+impl Client<Stream> {
     pub async fn connect(handle: &Handle, address: SocketAddr) -> Client {
         let stream = within_patience(handle, "a connection", TcpStream::connect(handle, address)).await.unwrap();
+        Client::over(handle, Stream(stream))
+    }
+
+    /// Ends the side of the client. The server reads to its end, and can still answer.
+    pub fn end_sending(&self) {
+        self.stream.0.shutdown(Shutdown::Write).unwrap();
+    }
+}
+
+impl<S: Socket> Client<S> {
+    pub fn over(handle: &Handle, stream: S) -> Client<S> {
         Client { handle: handle.clone(), stream, unread: Vec::new() }
     }
 
     pub async fn send(&self, bytes: &[u8]) {
-        within_patience(&self.handle, "room to send", self.stream.write_all(bytes)).await.unwrap();
+        within_patience(&self.handle, "room to send", write_all(&self.stream, bytes)).await.unwrap();
     }
 
     /// Sends `request` and expects a 200 with `body`, behind which the connection stands at the start of a request.
@@ -269,11 +290,6 @@ impl Client {
         self.send(request).await;
         let reply = self.read_reply(false).await;
         assert_eq!((reply.code, reply.body.as_slice()), (200, body));
-    }
-
-    /// Ends the side of the client. The server reads to its end, and can still answer.
-    pub fn end_sending(&self) {
-        self.stream.shutdown(Shutdown::Write).unwrap();
     }
 
     /// Reads one byte and leaves the others in the socket, whose closing then resets the connection.
@@ -295,6 +311,19 @@ impl Client {
                 return self.take(start + end.len());
             }
             self.expect_more().await;
+        }
+    }
+
+    /// Takes the next `count` bytes no faster than `per_millisecond`, and keeps them for the other methods. After a
+    /// pause it catches up.
+    pub async fn take_steadily(&mut self, count: usize, per_millisecond: usize) {
+        let start = Instant::now();
+        while self.unread.len() < count {
+            let due = start.elapsed().as_millis() as usize * per_millisecond;
+            while self.unread.len() < due.min(count) {
+                self.expect_more().await;
+            }
+            sleep(&self.handle, Duration::from_millis(5)).await;
         }
     }
 
@@ -356,12 +385,9 @@ impl Client {
         assert!(self.read_more().await, "the connection ended after {:?}", String::from_utf8_lossy(&self.unread));
     }
 
-    /// Whether more bytes came before the end of the connection.
+    /// Whether more bytes came before the end of the connection. A reset counts as the end.
     async fn read_more(&mut self) -> bool {
-        let mut buffer = [0; 4096];
-        let count = within_patience(&self.handle, "bytes", self.stream.read(&mut buffer)).await.unwrap_or(0);
-        self.unread.extend_from_slice(&buffer[..count]);
-        count > 0
+        read_more(&self.handle, &self.stream, &mut self.unread).await.unwrap_or(0) > 0
     }
 }
 

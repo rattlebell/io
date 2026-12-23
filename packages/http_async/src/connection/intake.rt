@@ -4,13 +4,13 @@ use std::time::{Duration, Instant};
 
 use beasync::sync::Semaphore;
 use beasync::{race, Either};
+use rattlebell__net_async::Socket;
 
 use super::link::{Link, Silence};
 use crate::body::{BodyFault, Piece};
 use crate::pace::{HeadWait, Pace};
 use crate::protocol::{Decoder, Event, Fault, Head, Limits};
 use crate::settings::Deadlines;
-use crate::socket::Socket;
 
 /// The most bytes of one read.
 const READ_MAX: usize = 8 * 1024;

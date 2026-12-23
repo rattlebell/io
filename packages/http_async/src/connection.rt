@@ -9,9 +9,9 @@ mod link;
 
 use beasync::sync::Semaphore;
 use beasync::Handle;
+use rattlebell__net_async::Socket;
 
 use crate::settings::Settings;
-use crate::socket::Socket;
 
 pub(crate) use answer::Handler;
 pub use answer::{Answer, Upgrade, Upgraded};

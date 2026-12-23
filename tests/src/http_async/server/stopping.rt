@@ -14,9 +14,10 @@ use rattlebell__http_async::{
 };
 
 use super::harness::{
-    answer_in_two_parts, ask_once, far_deadlines, get, path_of, post_chunked, with_deadlines, with_state, Client,
-    DropWitness, GreedySocket, Listening, Running, SingleListener, Stream, Work, GET,
+    answer_in_two_parts, ask_once, far_deadlines, get, path_of, post_chunked, serve_one, with_deadlines, with_state,
+    Client, DropWitness, GreedySocket, Listening, Running, Stream, Work, GET,
 };
+use crate::memory::pair;
 use crate::runtime::{bind, run_on_runtime, within_patience};
 
 const LAST_GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
@@ -344,13 +345,13 @@ async fn lasting_errors_of_the_listener(handle: Handle) {
 }
 
 async fn socket_of_single_bytes(handle: Handle) {
-    let (listener, address) = bind(&handle);
+    let (client, socket) = pair(1);
     let body: String = (0..2000).map(|number| format!("{} ", number)).collect();
     let handler = with_state(body.clone(), |body, _| async move { Response::new(Status::OK, Body::from(body)) });
-    let serving = serve(&handle, patient_settings(), NarrowListener(listener), handler, pending::<()>());
-    let answer = String::from_utf8(until_ready(ask_once(&handle, address, LAST_GET), serving).await).unwrap();
-    assert!(answer.starts_with("HTTP/1.1 200 "));
-    assert_eq!(answer.split_once("\r\n\r\n").unwrap().1, body);
+    let _serving = serve_one(&handle, patient_settings(), socket, handler);
+    let mut client = Client::over(&handle, client);
+    client.expect_ok(LAST_GET, body.as_bytes()).await;
+    assert_eq!(client.read_to_end().await, b"");
 }
 
 fn greedy_sockets() {
@@ -374,9 +375,7 @@ fn share_the_worker(socket: GreedySocket) {
     });
     let limits = Limits { body: u64::MAX, ..Limits::default() };
     let settings = Settings { limits, ..patient_settings() };
-    let listener = SingleListener::new(socket);
-    let of_server = handle.clone();
-    let serving = handle.spawn(async move { serve(&of_server, settings, listener, handler, pending::<()>()).await });
+    let serving = serve_one(&handle, settings, socket, handler);
     beasync::block_on(async {
         within_patience(&handle, "the first request", arrivals.recv()).await.unwrap();
         let other = handle.spawn(async {
@@ -458,33 +457,6 @@ impl Socket for WatchedSocket {
 
     async fn shutdown(&self) -> io::Result<()> {
         self.stream.shutdown(std::net::Shutdown::Write)
-    }
-}
-
-struct NarrowListener(TcpListener);
-
-impl Listener for NarrowListener {
-    type Socket = NarrowSocket;
-
-    async fn accept(&self) -> io::Result<NarrowSocket> {
-        self.0.accept().await.map(|(stream, _)| NarrowSocket(stream))
-    }
-}
-
-/// Writes one byte per call.
-struct NarrowSocket(TcpStream);
-
-impl Socket for NarrowSocket {
-    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buffer).await
-    }
-
-    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.write(&bytes[..1]).await
-    }
-
-    async fn shutdown(&self) -> io::Result<()> {
-        self.0.shutdown(std::net::Shutdown::Write)
     }
 }
 

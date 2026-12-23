@@ -1,8 +1,9 @@
 #![dialect(Rust)]
 
-//! The deadlines of a peer, as decisions without a clock: `Pace` for a body and a response, `HeadWait` for a head, and
-//! `decide_half_closed_wait` for a client that may be gone. A fixed deadline would cut a large body of an honest
-//! client, and one per read would let a client send a byte every now and then for ever.
+//! The deadlines of a peer, as decisions without a clock: `Pace` for a body and a response, `HeadWait` for a head,
+//! `decide_half_closed_wait` for a client that may be gone, and `decide_write_portion` for how often the server learns
+//! what a client took. A fixed deadline would cut a large body of an honest client, and one per read would let a client
+//! send a byte every now and then for ever.
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::time::Duration;
@@ -75,4 +76,19 @@ impl HeadWait {
 /// end or from the last byte it took, whichever came later.
 pub fn decide_half_closed_wait(idle: Duration, since_end: Duration, since_taken: Duration) -> Duration {
     idle.saturating_sub(since_end.min(since_taken))
+}
+
+/// The most bytes of one portion, the size of a TLS record.
+const PORTION_MAX: usize = 16 * 1024;
+
+/// The most bytes of a response to write before the server waits until they are on their way, since only then it knows
+/// that the client took them: what a client at the rate of `slowest` takes within half of the shorter of `write` and
+/// `idle`, so that it is heard of before either ends. At least 1 byte, and at most 16 KiB, also with a `slowest` of 0.
+pub fn decide_write_portion(write: Duration, idle: Duration, slowest: u32) -> usize {
+    if slowest == 0 {
+        return PORTION_MAX;
+    }
+    // The product stays below 2^126, even of the longest time and the fastest rate.
+    let taken = (write.min(idle) / 2).as_nanos() * u128::from(slowest) / 1_000_000_000;
+    taken.clamp(1, PORTION_MAX as u128) as usize
 }

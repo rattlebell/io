@@ -2,6 +2,7 @@
 //! connection brings.
 
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -49,18 +50,17 @@ pub fn bind(handle: &Handle) -> (TcpListener, SocketAddr) {
     (listener, address)
 }
 
+/// Reads `socket` once, appends what came to `read`, and gives its count, which is 0 at the end of the connection.
+pub async fn read_more<S: Socket>(handle: &Handle, socket: &S, read: &mut Vec<u8>) -> io::Result<usize> {
+    let mut buffer = [0; 4096];
+    let count = within_patience(handle, "a byte or the end of a connection", socket.read(&mut buffer)).await?;
+    read.extend_from_slice(&buffer[..count]);
+    Ok(count)
+}
+
 /// The bytes of `socket` up to its end.
 pub async fn read_to_end<S: Socket>(handle: &Handle, socket: &S) -> Vec<u8> {
-    let reading = async {
-        let mut read = Vec::new();
-        let mut buffer = [0; 1024];
-        loop {
-            let count = socket.read(&mut buffer).await.unwrap();
-            if count == 0 {
-                return read;
-            }
-            read.extend_from_slice(&buffer[..count]);
-        }
-    };
-    within_patience(handle, "the end of a connection", reading).await
+    let mut read = Vec::new();
+    while read_more(handle, socket, &mut read).await.unwrap() > 0 {}
+    read
 }
