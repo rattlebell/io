@@ -7,7 +7,7 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::time::SystemTime;
 
 use super::date::format_http_date;
-use crate::message::{Headers, Method, Status, Version};
+use crate::message::{Headers, MessageError, Method, Status, Version};
 
 /// The bytes that ask a peer which expects it for the body of its request.
 pub const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
@@ -158,9 +158,28 @@ impl Encoder {
     }
 }
 
-/// The bytes of a `101 Switching Protocols`, whose header `upgrade` names the protocol. The next byte belongs to it.
-pub fn encode_switch(headers: &Headers, now: SystemTime) -> Vec<u8> {
-    let mut head = write_head(Status::SWITCHING_PROTOCOLS, headers, now);
+/// The switch of a connection to another protocol: the headers of its 101, of which `upgrade` names the protocol.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Switch {
+    headers: Headers,
+}
+
+impl Switch {
+    /// The switch to `protocol` with `headers`, whose `upgrade` it sets. `Err` where no header can hold the protocol.
+    pub fn new(protocol: &str, mut headers: Headers) -> Result<Switch, MessageError> {
+        headers.set("upgrade", protocol)?;
+        Ok(Switch { headers })
+    }
+
+    /// The protocol as the header names it, without the blanks around it.
+    pub fn protocol(&self) -> &str {
+        self.headers.text("upgrade").unwrap_or("")
+    }
+}
+
+/// The bytes of a `101 Switching Protocols`. The next byte belongs to the protocol of the switch.
+pub fn encode_switch(switch: &Switch, now: SystemTime) -> Vec<u8> {
+    let mut head = write_head(Status::SWITCHING_PROTOCOLS, &switch.headers, now);
     write_line(&mut head, "connection", b"upgrade");
     head.extend_from_slice(b"\r\n");
     head

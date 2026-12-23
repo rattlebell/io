@@ -1,7 +1,8 @@
 use rattlebell__http_async::protocol::{BodyLength, Decoder, Event, Fault, Head, Limits};
-use rattlebell__http_async::{Authority, Headers, Method, Request, Target, Version};
+use rattlebell__http_async::{Headers, Method, Request, Target, Version};
 
 use super::framing::read;
+use crate::http_async::values::{authority, headers_of, path_target};
 use crate::lawful;
 
 pub fn run() {
@@ -53,30 +54,18 @@ fn with_lines(version: &str, lines: &str) -> Vec<u8> {
     format!("GET / {}\r\n{}\r\n", version, lines).into_bytes()
 }
 
-fn authority(host: &str, port: Option<u16>) -> Option<Authority> {
-    Some(Authority { host: host.to_string(), port })
-}
-
-fn headers(lines: &[(&str, &[u8])]) -> Headers {
-    let mut headers = Headers::new();
-    for (name, value) in lines {
-        headers.append(name, value).unwrap();
-    }
-    headers
-}
-
 /// The head of `GET <path>` of HTTP/1.1 with `Host: a` alone.
 fn plain_head(path: &str, query: Option<&str>) -> Head {
     Head {
         request: Request {
             method: Method::Get,
-            target: Target::Path { path: path.to_string(), query: query.map(|query| query.to_string()) },
+            target: path_target(path, query),
             authority: authority("a", None),
             version: Version::Http11,
-            headers: headers(&[("host", b"a")]),
+            headers: headers_of(&[("host", "a")]),
             body: (),
         },
-        body: BodyLength::None,
+        body: BodyLength::Sized(0),
         keeps_alive: true,
         expects_continue: false,
         upgrades: vec![],
@@ -101,7 +90,8 @@ fn origin_form() {
         assert_eq!(read(&bytes, Limits::default()), (events, None));
     }
 
-    let refused: [&[u8]; 10] = [
+    let refused: [&[u8]; 11] = [
+        b"a",
         b"/a#b",
         b"/#",
         b"/a?b#c",
@@ -175,7 +165,7 @@ fn server_form_and_tunnel() {
     // The absolute form of `*` is a URI without a path (RFC 9112, section 3.2.4).
     expected.request.authority = authority("b", None);
     assert_eq!(head_of(&with_target("OPTIONS", b"http://b"), Limits::default()), expected);
-    expected.request.target = Target::Path { path: "/".to_string(), query: None };
+    expected.request.target = path_target("/", None);
     assert_eq!(head_of(&with_target("OPTIONS", b"http://b/"), Limits::default()), expected);
 
     for (method, target) in [("GET", "*"), ("options", "*"), ("OPTIONS", "*?a"), ("OPTIONS", "**")] {
@@ -186,19 +176,8 @@ fn server_form_and_tunnel() {
 }
 
 fn methods() {
-    for (name, method) in [
-        ("GET", Method::Get),
-        ("HEAD", Method::Head),
-        ("POST", Method::Post),
-        ("PUT", Method::Put),
-        ("DELETE", Method::Delete),
-        ("OPTIONS", Method::Options),
-        ("TRACE", Method::Trace),
-        ("PATCH", Method::Patch),
-        ("get", Method::parse("get").unwrap()),
-        ("M-SEARCH", Method::parse("M-SEARCH").unwrap()),
-        ("!#$%&'*+-.^_`|~9", Method::parse("!#$%&'*+-.^_`|~9").unwrap()),
-    ] {
+    // One known and one other, as `Method::parse` reads the name, whose tests hold the rest.
+    for (name, method) in [("POST", Method::Post), ("M-SEARCH", Method::parse("M-SEARCH").unwrap())] {
         let mut expected = plain_head("/", None);
         expected.request.method = method;
         assert_eq!(head_of(&with_target(name, b"/"), Limits::default()), expected);
@@ -211,6 +190,7 @@ fn request_lines() {
         "GET /  HTTP/1.1",
         "GET\t/ HTTP/1.1",
         "GET /\tHTTP/1.1",
+        "GET\t/\tHTTP/1.1",
         " GET / HTTP/1.1",
         "GET / HTTP/1.1 ",
         "GET / HTTP/1.1\t",
@@ -332,7 +312,7 @@ fn header_lines() {
     let bytes = b"GET / HTTP/1.1\r\nHOST:a\r\nX-A: \t b, \"c:d\"\t e \t\r\nx-a:\r\n\
         !#$%&'*+-.^_`|~9: \xe9\xff\r\nX-A:f\r\n\r\n";
     let mut expected = plain_head("/", None);
-    expected.request.headers = headers(&[
+    expected.request.headers = headers_of::<&[u8]>(&[
         ("host", b"a"),
         ("x-a", b"b, \"c:d\"\t e"),
         ("x-a", b""),

@@ -13,7 +13,7 @@ pub mod pace;
 pub mod protocol;
 
 pub use body::{Aborted, Body, BodyFault, BodyWriter, Incoming};
-pub use connection::{Answer, Upgraded};
+pub use connection::{Answer, Upgrade, Upgraded};
 pub use message::{Authority, Headers, MessageError, Method, OtherMethod, Request, Response, Status, Target, Version};
 pub use server::serve;
 pub use settings::{Deadlines, Settings};

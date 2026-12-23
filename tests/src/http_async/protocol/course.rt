@@ -1,77 +1,62 @@
-//! What follows an exchange, which answers may go out, and that the two directions of the protocol fit together.
+//! What follows an exchange, which upgrades may go out, and that the two directions of the protocol fit together.
 
 use std::time::UNIX_EPOCH;
 
 use rattlebell__http_async::protocol::{
-    admit, find_slow_head_fault, next, Decoder, Encoder, Event, Fault, Limits, Next, Opening, Proposal, RequestBody,
+    decide_next, is_offered, Decoder, Encoder, Event, Limits, Next, Opening, RequestBody,
 };
 use rattlebell__http_async::{Headers, Method, Status, Version};
 
+use crate::http_async::values::headers_of;
 use crate::lawful;
+
+/// What the server drops of an unread body, as the README names it.
+const DROPPED: u64 = 256 * 1024;
 
 pub fn run() {
     courses();
-    replies();
-    upgrades();
-    slow_heads();
+    offers();
     round_trip();
     lawful_traits();
 }
 
 fn courses() {
-    // The README names the 256 KiB. A body the peer was never asked for may come or not, so no next request is sure.
+    let unread = |left: Option<u64>| RequestBody::Unread { left };
+    // A body the peer was never asked for may come or not, so no next request is sure.
     for (body, kept) in [
         (RequestBody::Ended, Next::Again),
-        (RequestBody::Unread, Next::Drain(256 * 1024)),
+        (unread(Some(1)), Next::Drain(DROPPED)),
+        (unread(Some(DROPPED - 1)), Next::Drain(DROPPED)),
+        (unread(Some(DROPPED)), Next::Drain(DROPPED)),
+        (unread(Some(DROPPED + 1)), Next::Close),
+        (unread(Some(u64::MAX)), Next::Close),
+        // Of a chunked body nobody knows the length before its end.
+        (unread(None), Next::Drain(DROPPED)),
         (RequestBody::Uninvited, Next::Close),
         (RequestBody::Broken, Next::Close),
     ] {
-        assert_eq!(next(true, body, false), kept);
-        assert_eq!(next(true, body, true), Next::Close);
-        assert_eq!(next(false, body, false), Next::Close);
-        assert_eq!(next(false, body, true), Next::Close);
+        assert_eq!(decide_next(true, body, false), kept, "{:?}", body);
+        assert_eq!(decide_next(true, body, true), Next::Close);
+        assert_eq!(decide_next(false, body, false), Next::Close);
+        assert_eq!(decide_next(false, body, true), Next::Close);
     }
 }
 
-fn replies() {
-    let offered = [String::from("websocket")];
-    for upgrades in [&[][..], &offered[..]] {
-        for code in [100, 101, 103, 199] {
-            let status = Status::new(code).unwrap();
-            assert_eq!(admit(Proposal::Reply(status), upgrades), Err(Fault::Answer));
-        }
-        for code in [200, 204, 205, 299, 304, 404, 426, 500, 599] {
-            let status = Status::new(code).unwrap();
-            assert_eq!(admit(Proposal::Reply(status), upgrades), Ok(()));
-        }
-    }
-    assert_eq!(Fault::Answer.status(), Status::INTERNAL_SERVER_ERROR);
-}
-
-fn upgrades() {
+fn offers() {
     let offered = [String::from("h2c"), String::from("WebSocket"), String::from("IRC/6.9")];
     // RFC 9110, section 7.8: the names of protocols match in any case.
     for protocol in ["h2c", "H2C", "WebSocket", "websocket", "WEBSOCKET", "IRC/6.9", "irc/6.9"] {
-        assert_eq!(admit(Proposal::Upgrade(protocol), &offered), Ok(()));
-        assert_eq!(admit(Proposal::Upgrade(protocol), &[]), Err(Fault::Answer));
+        assert!(is_offered(protocol, &offered), "{:?}", protocol);
+        assert!(!is_offered(protocol, &[]), "{:?}", protocol);
     }
-    for protocol in ["", "h2", "h2c ", "web", "websockets", "IRC/7", "h2c, WebSocket"] {
-        assert_eq!(admit(Proposal::Upgrade(protocol), &offered), Err(Fault::Answer));
+    for protocol in ["", "h2", "h2c ", "web", "websockets", "IRC", "IRC/7", "h2c, WebSocket"] {
+        assert!(!is_offered(protocol, &offered), "{:?}", protocol);
     }
-    assert_eq!(admit(Proposal::Upgrade(""), &[]), Err(Fault::Answer));
-}
-
-fn slow_heads() {
-    assert_eq!(find_slow_head_fault(true), None);
-    assert_eq!(find_slow_head_fault(false), Some(Fault::SlowHead));
-    assert_eq!(Fault::SlowHead.status(), Status::REQUEST_TIMEOUT);
+    assert!(!is_offered("", &[]));
 }
 
 fn round_trip() {
-    let mut trailers = Headers::new();
-    for (name, value) in [("x-sum", "1"), ("x-note", "a, b"), ("x-sum", "2")] {
-        trailers.append(name, value).unwrap();
-    }
+    let trailers = headers_of(&[("x-sum", "1"), ("x-note", "a, b"), ("x-sum", "2")]);
     let (mut encoder, _) = Encoder::begin(&Opening {
         method: &Method::Get,
         version: Version::Http11,
@@ -117,7 +102,6 @@ fn lawful_traits() {
     assert!(lawful::holds_laws(&Next::Again, &Next::Again, &Next::Close));
     assert!(lawful::holds_laws(&Next::Drain(1), &Next::Drain(1), &Next::Drain(2)));
     assert!(lawful::holds_laws(&RequestBody::Ended, &RequestBody::Ended, &RequestBody::Broken));
-    let reply = Proposal::Reply(Status::OK);
-    assert!(lawful::holds_laws(&reply, &Proposal::Reply(Status::OK), &Proposal::Upgrade("a")));
-    assert!(lawful::holds_laws(&Proposal::Upgrade("a"), &Proposal::Upgrade("a"), &Proposal::Upgrade("b")));
+    let unread = |left: u64| RequestBody::Unread { left: Some(left) };
+    assert!(lawful::holds_laws(&unread(1), &unread(1), &unread(2)));
 }

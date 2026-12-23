@@ -2,9 +2,12 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rattlebell__http_async::protocol::{encode_switch, format_http_date, Encoder, LengthError, Opening, CONTINUE};
-use rattlebell__http_async::{Headers, Method, Status, Version};
+use rattlebell__http_async::protocol::{
+    encode_switch, format_http_date, Encoder, LengthError, Opening, Switch, CONTINUE,
+};
+use rattlebell__http_async::{Headers, MessageError, Method, Status, Version};
 
+use crate::http_async::values::headers_of;
 use crate::lawful;
 
 // The example of RFC 9110, section 5.6.7.
@@ -25,6 +28,7 @@ pub fn run() {
     sized_bodies();
     bodies_to_the_end_of_the_connection();
     interim_responses();
+    protocols_of_a_switch();
     http_dates();
     lawful_traits();
 }
@@ -35,14 +39,6 @@ fn at(seconds: u64) -> SystemTime {
 
 fn status(code: u16) -> Status {
     Status::new(code).unwrap()
-}
-
-fn headers(pairs: &[(&str, &str)]) -> Headers {
-    let mut headers = Headers::new();
-    for (name, value) in pairs {
-        headers.append(name, value).unwrap();
-    }
-    headers
 }
 
 /// The answer without headers to a request of HTTP/1.1 whose connection stays.
@@ -162,7 +158,7 @@ fn writes_no_body(mut encoder: Encoder) {
     assert!(!encoder.has_body());
     assert_eq!(encoder.data(b"dropped".to_vec()), Ok(Vec::new()));
     assert_eq!(encoder.data(Vec::new()), Ok(Vec::new()));
-    assert_eq!(encoder.end(&headers(&[("x-sum", "1")])), Ok(Vec::new()));
+    assert_eq!(encoder.end(&headers_of(&[("x-sum", "1")])), Ok(Vec::new()));
 }
 
 fn answers_to_head() {
@@ -198,7 +194,7 @@ fn connections() {
     }
 
     // `Upgrade`, which a 426 has to have, comes with an option of its own (RFC 9110, sections 7.8 and 15.5.22).
-    let wanted = headers(&[("Upgrade", "websocket")]);
+    let wanted = headers_of(&[("Upgrade", "websocket")]);
     for (version, stays, header) in [
         (Version::Http11, true, "connection: upgrade"),
         (Version::Http11, false, "connection: close, upgrade"),
@@ -213,7 +209,7 @@ fn connections() {
 
 fn dates_of_a_head() {
     let date = "Thu, 01 Jan 1970 00:00:00 GMT";
-    let own = headers(&[("Date", date)]);
+    let own = headers_of(&[("Date", date)]);
     for now in [at(NOW), at(YEAR_10000)] {
         let expected = [String::from("content-length: 2"), format!("date: {}", date)];
         assert_eq!(sorted_headers(&begin_with(&own, now)), expected);
@@ -222,7 +218,7 @@ fn dates_of_a_head() {
 }
 
 fn headers_of_the_handler() {
-    let mixed = headers(&[
+    let mixed = headers_of(&[
         ("Set-Cookie", "a=1"),
         ("Content-Length", "999"),
         ("X-Empty", ""),
@@ -250,8 +246,7 @@ fn headers_of_the_handler() {
     assert_eq!(sorted_headers(&begin_with(&refusing, at(NOW))), own);
 
     // A value is bytes, and those above ASCII go out as they are.
-    let mut opaque = Headers::new();
-    opaque.append("x-name", [b'a', 0xff, 0x80]).unwrap();
+    let opaque = headers_of(&[("x-name", [b'a', 0xff, 0x80])]);
     assert!(begin_with(&opaque, at(NOW)).windows(13).any(|window| window == b"x-name: a\xff\x80\r\n"));
 }
 
@@ -272,10 +267,10 @@ fn chunked_bodies() {
         assert_eq!(&rest[size..], b"\r\n");
     }
     assert_eq!(encoder.clone().end(&Headers::new()), Ok(b"0\r\n\r\n".to_vec()));
-    let trailers = headers(&[("X-Sum", "1"), ("x-note", "a b"), ("X-Sum", "2")]);
+    let trailers = headers_of(&[("X-Sum", "1"), ("x-note", "a b"), ("X-Sum", "2")]);
     assert_eq!(encoder.clone().end(&trailers), Ok(b"0\r\nx-sum: 1\r\nx-note: a b\r\nx-sum: 2\r\n\r\n".to_vec()));
     // RFC 9110, section 6.5.1: a trailer changes no framing.
-    let framing = headers(&[
+    let framing = headers_of(&[
         ("Content-Length", "5"),
         ("X-Sum", "1"),
         ("Transfer-Encoding", "chunked"),
@@ -289,7 +284,7 @@ fn chunked_bodies() {
 
 fn sized_bodies() {
     let sized = |length: u64| begin(&Method::Get, 200, Some(length)).0;
-    let trailers = headers(&[("x-sum", "1")]);
+    let trailers = headers_of(&[("x-sum", "1")]);
 
     let mut exact = sized(5);
     assert_eq!(exact.data(b"he".to_vec()), Ok(b"he".to_vec()));
@@ -318,25 +313,22 @@ fn bodies_to_the_end_of_the_connection() {
     assert_eq!(encoder.data(b"hello".to_vec()), Ok(b"hello".to_vec()));
     assert_eq!(encoder.data(Vec::new()), Ok(Vec::new()));
     assert_eq!(encoder.data(b"0\r\n\r\n".to_vec()), Ok(b"0\r\n\r\n".to_vec()));
-    assert_eq!(encoder.end(&headers(&[("x-sum", "1")])), Ok(Vec::new()));
+    assert_eq!(encoder.end(&headers_of(&[("x-sum", "1")])), Ok(Vec::new()));
 }
 
 fn interim_responses() {
     assert_eq!(CONTINUE, b"HTTP/1.1 100 Continue\r\n\r\n");
 
-    let switch = encode_switch(
-        &headers(&[
-            ("Upgrade", "websocket"),
-            ("Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
-            ("Connection", "close"),
-            ("Content-Length", "5"),
-            ("Transfer-Encoding", "chunked"),
-        ]),
-        at(NOW),
-    );
-    assert_eq!(lines(&switch)[0], "HTTP/1.1 101 Switching Protocols");
+    let headers = headers_of(&[
+        ("Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+        ("Connection", "close"),
+        ("Content-Length", "5"),
+        ("Transfer-Encoding", "chunked"),
+    ]);
+    let head = encode_switch(&Switch::new("websocket", headers).unwrap(), at(NOW));
+    assert_eq!(lines(&head)[0], "HTTP/1.1 101 Switching Protocols");
     assert_eq!(
-        sorted_headers(&switch),
+        sorted_headers(&head),
         [
             "connection: upgrade",
             DATE,
@@ -344,8 +336,25 @@ fn interim_responses() {
             "upgrade: websocket",
         ]
     );
-    let undated = encode_switch(&headers(&[("upgrade", "a/1")]), at(YEAR_10000));
+    let undated = encode_switch(&Switch::new("a/1", Headers::new()).unwrap(), at(YEAR_10000));
     assert_eq!(sorted_headers(&undated), ["connection: upgrade", "upgrade: a/1"]);
+}
+
+fn protocols_of_a_switch() {
+    // The protocol told and the one sent are the same, whatever stood in the header before.
+    let before = headers_of(&[("Upgrade", "h2c"), ("x-note", "a"), ("upgrade", "irc")]);
+    for protocol in ["WebSocket", " WebSocket", "\tWebSocket \t"] {
+        for (headers, others) in [(Headers::new(), vec![]), (before.clone(), vec!["x-note: a"])] {
+            let switch = Switch::new(protocol, headers).unwrap();
+            assert_eq!(switch.protocol(), "WebSocket");
+            let mut expected = vec!["connection: upgrade", DATE, "upgrade: WebSocket"];
+            expected.extend(others);
+            assert_eq!(sorted_headers(&encode_switch(&switch, at(NOW))), expected);
+        }
+    }
+    for (protocol, offset) in [("web\r\nx-evil: 1", 3), ("web\0", 3), ("\nweb", 0)] {
+        assert_eq!(Switch::new(protocol, before.clone()), Err(MessageError::InvalidValue { offset }));
+    }
 }
 
 fn http_dates() {
@@ -405,6 +414,9 @@ fn lawful_traits() {
         now: at(NOW),
     };
     assert!(lawful::holds_laws(&opening(200), &opening(200), &opening(201)));
+
+    let switch = |protocol: &str| Switch::new(protocol, Headers::new()).unwrap();
+    assert!(lawful::holds_laws(&switch("a"), &switch("a"), &switch("b")));
 
     let short = |missing: u64| LengthError::TooShort { missing };
     assert!(lawful::holds_laws(&LengthError::TooLong, &LengthError::TooLong, &short(1)));

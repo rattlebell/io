@@ -1,9 +1,6 @@
-use std::io;
 use std::time::Duration;
 
-use rattlebell__http_async::accepting::{judge_accept_error, Retry};
-use rattlebell__http_async::pace::Pace;
-use rattlebell__http_async::{Deadlines, Settings};
+use rattlebell__http_async::pace::{HeadWait, Pace};
 
 use crate::lawful;
 
@@ -13,10 +10,9 @@ pub fn run() {
     fractions();
     rate_of_zero();
     extremes();
-    errors_of_one_peer();
-    errors_that_pass();
-    errors_of_the_listener();
-    defaults();
+    first_head();
+    next_head();
+    extremes_of_a_head();
     lawful_traits();
 }
 
@@ -97,67 +93,63 @@ fn extremes() {
     assert_eq!(left_after(Duration::ZERO, 0, &[(seconds(1), 5)]), Duration::ZERO);
 }
 
-fn judge(code: i32) -> Retry {
-    judge_accept_error(&io::Error::from_raw_os_error(code))
+/// What is left of `wait` after the waits, each with whether a part of the head was there behind it.
+fn left_of_head(mut wait: HeadWait, waits: &[(Duration, bool)]) -> Duration {
+    for (waited, has_begun) in waits {
+        wait.count(*waited, *has_begun);
+    }
+    wait.left()
 }
 
-fn errors_of_one_peer() {
-    // EINTR, EPROTO, and ECONNABORTED.
-    for code in [4, 71, 103] {
-        assert!(judge(code) == Retry::AtOnce, "the error {}", code);
-    }
+fn first_head() {
+    let left = |waits: &[(Duration, bool)]| left_of_head(HeadWait::for_head(ten()), waits);
+    assert_eq!(left(&[]), ten());
+    assert_eq!(left(&[(seconds(4), false)]), seconds(6));
+    // The first byte starts nothing anew, since the count runs from the start of the connection.
+    assert_eq!(left(&[(seconds(4), false), (seconds(1), true)]), seconds(5));
+    assert_eq!(left(&[(seconds(4), true), (seconds(5), true)]), seconds(1));
+    assert_eq!(left(&[(ten(), true)]), Duration::ZERO);
+    assert_eq!(left(&[(seconds(11), false), (seconds(1), true)]), Duration::ZERO);
 }
 
-fn errors_that_pass() {
-    // EPERM, ENOMEM, ENFILE, EMFILE, and ENOBUFS.
-    for code in [1, 12, 23, 24, 105] {
-        assert!(judge(code) == Retry::AfterPause, "the error {}", code);
+fn next_head() {
+    let left = |waits: &[(Duration, bool)]| left_of_head(HeadWait::for_next_head(seconds(60), ten()), waits);
+    assert_eq!(left(&[]), seconds(60));
+    assert_eq!(left(&[(seconds(20), false)]), seconds(40));
+    assert_eq!(left(&[(seconds(20), false), (seconds(39), false)]), seconds(1));
+    assert_eq!(left(&[(seconds(61), false), (seconds(1), false)]), Duration::ZERO);
+
+    // The wait that brings the first byte is one of `idle`, however long it took.
+    for waited in [Duration::ZERO, seconds(3), seconds(59), seconds(61)] {
+        assert_eq!(left(&[(waited, true)]), ten());
     }
-    // The errors of the network that accept(2) says to retry: ENONET, ENOPROTOOPT, EOPNOTSUPP, ENETDOWN, ENETUNREACH,
-    // EHOSTDOWN, and EHOSTUNREACH.
-    for code in [64, 92, 95, 100, 101, 112, 113] {
-        assert!(judge(code) == Retry::AfterPause, "the error {}", code);
-    }
+    assert_eq!(left(&[(seconds(50), false), (seconds(5), true)]), ten());
+    // No later byte starts `head` anew.
+    assert_eq!(left(&[(seconds(5), true), (seconds(4), true)]), seconds(6));
+    assert_eq!(left(&[(seconds(5), true), (seconds(4), true), (seconds(5), true)]), seconds(1));
+    assert_eq!(left(&[(seconds(5), true), (seconds(11), true), (seconds(1), true)]), Duration::ZERO);
 }
 
-fn errors_of_the_listener() {
-    // EBADF, EFAULT, EINVAL, and ENOTSOCK.
-    for code in [9, 14, 22, 88] {
-        assert!(judge(code) == Retry::Never, "the error {}", code);
-    }
-    // Without a number, whatever its kind says.
-    for kind in [io::ErrorKind::Other, io::ErrorKind::Interrupted, io::ErrorKind::ConnectionAborted] {
-        assert_eq!(judge_accept_error(&io::Error::new(kind, "gone")), Retry::Never);
-        assert_eq!(judge_accept_error(&io::Error::from(kind)), Retry::Never);
-    }
-}
+fn extremes_of_a_head() {
+    const MAX: Duration = Duration::MAX;
 
-fn defaults() {
-    let settings = Settings::default();
-    assert_eq!(settings.connections, 1024);
-    assert_eq!(settings.limits.request_line, 8 * 1024);
-    assert_eq!(settings.limits.headers, 32 * 1024);
-    assert_eq!(settings.limits.header_count, 100);
-    assert_eq!(settings.limits.body, 16 * 1024 * 1024);
-    assert_eq!(settings.deadlines, Deadlines::default());
-    assert_eq!(
-        Deadlines::default(),
-        Deadlines {
-            head: seconds(10),
-            idle: seconds(60),
-            body: seconds(30),
-            write: seconds(30),
-            slowest: 1024,
-            stop: seconds(30),
-        }
-    );
+    for wait in [HeadWait::for_head(MAX), HeadWait::for_next_head(MAX, ten())] {
+        assert_eq!(left_of_head(wait, &[]), MAX);
+        assert_eq!(left_of_head(wait, &[(seconds(3600), false)]), MAX - seconds(3600));
+        assert_eq!(left_of_head(wait, &[(MAX, false), (MAX, false)]), Duration::ZERO);
+    }
+    assert_eq!(left_of_head(HeadWait::for_next_head(MAX, ten()), &[(MAX, true)]), ten());
+    assert_eq!(left_of_head(HeadWait::for_next_head(ten(), MAX), &[(MAX, true)]), MAX);
+    assert_eq!(left_of_head(HeadWait::for_next_head(ten(), MAX), &[(MAX, true), (MAX, true)]), Duration::ZERO);
+
+    assert_eq!(left_of_head(HeadWait::for_head(Duration::ZERO), &[(seconds(1), true)]), Duration::ZERO);
+    assert_eq!(left_of_head(HeadWait::for_next_head(Duration::ZERO, ten()), &[]), Duration::ZERO);
 }
 
 fn lawful_traits() {
     assert!(lawful::holds_laws(&Pace::new(ten(), 1), &Pace::new(ten(), 1), &Pace::new(ten(), 2)));
-    assert!(lawful::holds_laws(&Retry::AtOnce, &Retry::AtOnce, &Retry::Never));
-    let settings = |connections: usize| Settings { connections, ..Settings::default() };
-    assert!(lawful::holds_laws(&settings(1), &settings(1), &settings(2)));
-    let deadlines = |slowest: u32| Deadlines { slowest, ..Deadlines::default() };
-    assert!(lawful::holds_laws(&deadlines(1), &deadlines(1), &deadlines(2)));
+    let first = |head: u64| HeadWait::for_head(seconds(head));
+    assert!(lawful::holds_laws(&first(1), &first(1), &first(2)));
+    let next = |idle: u64| HeadWait::for_next_head(seconds(idle), ten());
+    assert!(lawful::holds_laws(&next(1), &next(1), &next(2)));
 }

@@ -12,6 +12,7 @@
     "rattlebell__http_async": {
       "path": "../packages/http_async"
     },
+    "rattlebell__rand": "^0.1.0",
     "rattlebell__secure_random": {
       "path": "../packages/secure_random"
     }

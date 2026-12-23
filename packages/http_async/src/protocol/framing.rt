@@ -11,9 +11,7 @@ use crate::message::{Headers, Request, Version};
 /// How long the body of a request is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BodyLength {
-    /// The request has no body.
-    None,
-    /// So many bytes.
+    /// So many bytes, 0 also for a request that names neither a length nor a coding.
     Sized(u64),
     /// As many as its chunks hold.
     Chunked,
@@ -39,7 +37,7 @@ pub(super) fn read_framing(request: Request<()>, limits: &Limits) -> Result<Head
     let headers = &request.headers;
     let is_http11 = request.version == Version::Http11;
     let body = read_body_length(headers, is_http11, limits)?;
-    let has_body = !matches!(body, BodyLength::None | BodyLength::Sized(0));
+    let has_body = body != BodyLength::Sized(0);
     let connection = split_list(headers, "connection");
     let has_option = |option: &str| connection.iter().any(|item| item.eq_ignore_ascii_case(option.as_bytes()));
     let keeps_alive = !has_option("close") && (is_http11 || has_option("keep-alive"));
@@ -63,11 +61,11 @@ fn read_body_length(headers: &Headers, is_http11: bool, limits: &Limits) -> Resu
         if !lengths.is_empty() {
             return Err(Fault::LengthBesideCoding);
         }
-        check_transfer_codings(&codings)?;
+        validate_transfer_codings(&codings)?;
         return Ok(BodyLength::Chunked);
     }
     match lengths.as_slice() {
-        [] => Ok(BodyLength::None),
+        [] => Ok(BodyLength::Sized(0)),
         [value] => {
             let length = parse_length(value).ok_or(Fault::ContentLength)?;
             if length > limits.body {
@@ -81,7 +79,7 @@ fn read_body_length(headers: &Headers, is_http11: bool, limits: &Limits) -> Resu
 
 /// Takes `chunked` alone. RFC 9112, section 6.3, refuses a list that does not name it once and last with a 400, as the
 /// end of the body is then unknown. An empty item is refused with it, since two readers may take such a list two ways.
-fn check_transfer_codings(values: &[&[u8]]) -> Result<(), Fault> {
+fn validate_transfer_codings(values: &[&[u8]]) -> Result<(), Fault> {
     let mut codings = split_items(values);
     let is_chunked = |coding: &[u8]| coding.eq_ignore_ascii_case(b"chunked");
     let ends_chunked = codings.pop().is_some_and(is_chunked);

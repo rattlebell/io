@@ -37,14 +37,18 @@ impl Buffer {
         self.bytes.extend_from_slice(bytes);
     }
 
-    /// The bytes that are there, at most so many.
-    pub(super) fn take(&mut self, most: u64) -> Vec<u8> {
+    /// The next bytes of a body of which `left` are to come, counted off from it, or `None` where none is there.
+    pub(super) fn take_data(&mut self, left: &mut u64) -> Option<Vec<u8>> {
         let there = self.bytes.len() - self.start;
-        let count = usize::try_from(most).unwrap_or(usize::MAX).min(there);
+        let count = usize::try_from(*left).unwrap_or(usize::MAX).min(there);
+        if count == 0 {
+            return None;
+        }
         let taken = self.bytes[self.start..self.start + count].to_vec();
         self.start += count;
         self.searched = self.start;
-        taken
+        *left -= count as u64;
+        Some(taken)
     }
 
     /// The next line without its line break, or `None` until all of it is there. One of more than `most` bytes is the

@@ -1,0 +1,37 @@
+use rattlebell__http_async::protocol::Fault;
+use rattlebell__http_async::{Aborted, BodyFault, Status};
+
+use crate::lawful;
+
+pub fn run() {
+    statuses_of_a_fault();
+    texts();
+    lawful_traits();
+}
+
+fn statuses_of_a_fault() {
+    for (fault, status) in [
+        (BodyFault::Refused(Fault::Chunk), Status::BAD_REQUEST),
+        (BodyFault::Refused(Fault::BodyTooLarge), Status::CONTENT_TOO_LARGE),
+        (BodyFault::Refused(Fault::HeadersTooLarge), Status::HEADERS_TOO_LARGE),
+        (BodyFault::TooSlow, Status::REQUEST_TIMEOUT),
+        (BodyFault::Gone, Status::BAD_REQUEST),
+    ] {
+        assert_eq!(fault.status(), status, "{:?}", fault);
+    }
+}
+
+fn texts() {
+    assert_eq!(BodyFault::Refused(Fault::Chunk).to_string(), Fault::Chunk.to_string());
+    assert_eq!(BodyFault::TooSlow.to_string(), "the body of the request came too slowly");
+    assert_eq!(BodyFault::Gone.to_string(), "the client left in the middle of the body");
+    assert_eq!(Aborted.to_string(), "the body of the response broke off");
+}
+
+fn lawful_traits() {
+    assert!(lawful::holds_laws(&BodyFault::TooSlow, &BodyFault::TooSlow, &BodyFault::Gone));
+    let refused = |fault: Fault| BodyFault::Refused(fault);
+    assert!(lawful::holds_laws(&refused(Fault::Host), &refused(Fault::Host), &refused(Fault::Chunk)));
+    assert!(lawful::is_same(&Aborted, &Aborted));
+    assert!(lawful::hashes_alike(&Aborted, &Aborted));
+}

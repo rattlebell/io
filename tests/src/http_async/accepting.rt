@@ -1,0 +1,51 @@
+use std::io;
+
+use rattlebell__http_async::accepting::{judge_accept_error, Retry};
+
+use crate::lawful;
+
+pub fn run() {
+    errors_of_one_peer();
+    errors_that_pass();
+    errors_of_the_listener();
+    lawful_traits();
+}
+
+fn judge(code: i32) -> Retry {
+    judge_accept_error(&io::Error::from_raw_os_error(code))
+}
+
+fn errors_of_one_peer() {
+    // EINTR, EPROTO, and ECONNABORTED.
+    for code in [4, 71, 103] {
+        assert!(judge(code) == Retry::AtOnce, "the error {}", code);
+    }
+}
+
+fn errors_that_pass() {
+    // EPERM, ENOMEM, ENFILE, EMFILE, and ENOBUFS.
+    for code in [1, 12, 23, 24, 105] {
+        assert!(judge(code) == Retry::AfterPause, "the error {}", code);
+    }
+    // The errors of the network that accept(2) says to retry: ENONET, ENOPROTOOPT, EOPNOTSUPP, ENETDOWN, ENETUNREACH,
+    // EHOSTDOWN, and EHOSTUNREACH.
+    for code in [64, 92, 95, 100, 101, 112, 113] {
+        assert!(judge(code) == Retry::AfterPause, "the error {}", code);
+    }
+}
+
+fn errors_of_the_listener() {
+    // EBADF, EFAULT, EINVAL, and ENOTSOCK.
+    for code in [9, 14, 22, 88] {
+        assert!(judge(code) == Retry::Never, "the error {}", code);
+    }
+    // Without a number, whatever its kind says.
+    for kind in [io::ErrorKind::Other, io::ErrorKind::Interrupted, io::ErrorKind::ConnectionAborted] {
+        assert_eq!(judge_accept_error(&io::Error::new(kind, "gone")), Retry::Never);
+        assert_eq!(judge_accept_error(&io::Error::from(kind)), Retry::Never);
+    }
+}
+
+fn lawful_traits() {
+    assert!(lawful::holds_laws(&Retry::AtOnce, &Retry::AtOnce, &Retry::Never));
+}

@@ -22,41 +22,45 @@ struct RequestLine {
 
 /// The part of a head that came so far.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct PartialHead {
-    request_line: Option<RequestLine>,
-    section: Section,
-    has_skipped_line: bool,
+pub(super) enum PartialHead {
+    /// Nothing but, it may be, the one empty line that is skipped before the request line.
+    RequestLine { has_skipped_line: bool },
+    Fields { request_line: RequestLine, section: Section },
 }
 
 impl PartialHead {
     pub(super) fn new() -> PartialHead {
-        PartialHead { request_line: None, section: Section::new(), has_skipped_line: false }
+        PartialHead::RequestLine { has_skipped_line: false }
     }
 
     /// Whether no byte of the request line was read, though an empty line before it may have been.
     pub(super) fn is_untouched(&self) -> bool {
-        self.request_line.is_none()
+        matches!(self, PartialHead::RequestLine { .. })
     }
 
-    /// Reads the lines that are there, and gives the head once it is whole.
+    /// Reads the lines that are there, and gives the head once it is whole. Nobody may read on after it.
     pub(super) fn read(&mut self, buffer: &mut Buffer, limits: &Limits) -> Result<Option<Head>, Fault> {
-        while self.request_line.is_none() {
-            let Some(line) = buffer.take_line(limits.request_line, Fault::RequestLineTooLong)? else {
-                return Ok(None);
-            };
-            // RFC 9112, section 2.2: an old client ends a body with a line break that belongs to no request.
-            if line.is_empty() && !self.has_skipped_line {
-                self.has_skipped_line = true;
-                continue;
+        loop {
+            match self {
+                PartialHead::RequestLine { has_skipped_line } => {
+                    let Some(line) = buffer.take_line(limits.request_line, Fault::RequestLineTooLong)? else {
+                        return Ok(None);
+                    };
+                    // RFC 9112, section 2.2: an old client ends a body with a line break that belongs to no request.
+                    if line.is_empty() && !*has_skipped_line {
+                        *has_skipped_line = true;
+                        continue;
+                    }
+                    let request_line = parse_request_line(line)?;
+                    *self = PartialHead::Fields { request_line, section: Section::new() };
+                }
+                PartialHead::Fields { request_line, section } => {
+                    let Some(headers) = section.read(buffer, limits)? else {
+                        return Ok(None);
+                    };
+                    return join_head(request_line.clone(), headers, limits).map(Some);
+                }
             }
-            self.request_line = Some(parse_request_line(line)?);
-        }
-        let Some(headers) = self.section.read(buffer, limits)? else {
-            return Ok(None);
-        };
-        match self.request_line.take() {
-            Some(request_line) => join_head(request_line, headers, limits).map(Some),
-            None => Ok(None),
         }
     }
 }

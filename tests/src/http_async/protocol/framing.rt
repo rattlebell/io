@@ -1,6 +1,8 @@
-use rattlebell__http_async::protocol::{BodyLength, Decoder, Event, Fault, Head, Limits};
-use rattlebell__http_async::Headers;
+use rattlebell__http_async::protocol::{BodyLength, Decoder, Event, Fault, Limits};
+use rattlebell__http_async::{Headers, Target};
+use rattlebell__rand::Xoshiro256StarStar;
 
+use crate::http_async::values::{headers_of, path_target};
 use crate::lawful;
 
 pub fn run() {
@@ -143,7 +145,7 @@ fn content_lengths() {
     }
     // Another name gives no length, so the body is the start of a next request.
     let bytes = post("HTTP/1.1", "Content_Length: 5\r\n", "hello");
-    assert_eq!(read_body(&bytes, Limits::default()), (BodyLength::None, vec![end()], None));
+    assert_eq!(read_body(&bytes, Limits::default()), (BodyLength::Sized(0), vec![end()], None));
 }
 
 fn lengths_beside_codings() {
@@ -198,14 +200,11 @@ fn transfer_codings() {
 }
 
 fn sized_bodies() {
-    // Whether it is told as `None` or as `Sized(0)`, there is no data.
-    let bytes = post("HTTP/1.1", "Content-Length: 0\r\n", "");
-    let (length, events, fault) = read_body(&bytes, Limits::default());
-    assert!(matches!(length, BodyLength::None | BodyLength::Sized(0)));
-    assert_eq!((events, fault), (vec![end()], None));
-
-    let bytes = post("HTTP/1.1", "", "");
-    assert_eq!(read_body(&bytes, Limits::default()), (BodyLength::None, vec![end()], None));
+    // RFC 9112, section 6.3: a request that tells no length has a body of none.
+    for lines in ["Content-Length: 0\r\n", ""] {
+        let bytes = post("HTTP/1.1", lines, "");
+        assert_eq!(read_body(&bytes, Limits::default()), (BodyLength::Sized(0), vec![end()], None));
+    }
 
     let bytes = post("HTTP/1.1", "Content-Length: 5\r\n", "hell");
     assert_eq!(read_body(&bytes, Limits::default()), (BodyLength::Sized(5), vec![data("hell")], None));
@@ -216,6 +215,9 @@ fn sized_bodies() {
     assert_eq!(read_body(&bytes, limits(5)), expected);
     refused_at_the_head(&bytes, limits(4), Fault::BodyTooLarge);
     refused_at_the_head(&bytes, limits(0), Fault::BodyTooLarge);
+    // The head alone is enough, so that no 100 asks for the body.
+    let expecting = post("HTTP/1.1", "Expect: 100-continue\r\nContent-Length: 5\r\n", "");
+    refused_at_the_head(&expecting, limits(4), Fault::BodyTooLarge);
     assert_eq!(read_body(&post("HTTP/1.1", "Content-Length: 0\r\n", ""), limits(0)).1, vec![end()]);
 
     // 16 MiB, and one more.
@@ -266,7 +268,7 @@ fn chunk_sizes() {
 
     for size in [
         "00000000000000005", "00000000000000000", "10000000000000000", "", "0x5", "+5", "-5", "5h", "g", "5,", "5.0",
-        " 5", "\t5","5 ", "5\t", "5 5", "5 a", "\u{665}", "5\0", "5\r",
+        "3_", " 5", "\t5", "5 ", "5\t", "5 5", "5 a", "\u{665}", "5\0", "5\r",
     ] {
         assert_chunked(&format!("{}\r\nhello\r\n0\r\n\r\n", size), Limits::default(), "", Some(Fault::Chunk));
     }
@@ -344,15 +346,12 @@ fn limits_of_a_chunked_body() {
 }
 
 fn trailers() {
-    let mut expected = Headers::new();
-    for (name, value) in [("x-sum", "b"), ("content-length", "7"), ("x-sum", "")] {
-        expected.append(name, value).unwrap();
-    }
+    let expected = headers_of(&[("x-sum", "b"), ("content-length", "7"), ("x-sum", "")]);
     let bytes = chunked("5\r\nhello\r\n0\r\nX-Sum: \tb \r\nContent-Length: 7\r\nx-sum:\r\n\r\n");
     let events = vec![data("hello"), Event::End(expected)];
     assert_eq!(read_body(&bytes, Limits::default()), (BodyLength::Chunked, events, None));
 
-    for line in ["X : b", "X", " X: b", ": b", "X: b\0", "X: b\rc", "X Y: b"] {
+    for line in ["X : b", "X", " X: b", ": b", "X: b\0", "X: b\rc", "X Y: b", "X: b\r\n folded"] {
         assert_chunked(&format!("0\r\n{}\r\n\r\n", line), Limits::default(), "", Some(Fault::HeaderLine));
     }
     assert_chunked("0\r\nX: b\n\r\n", Limits::default(), "", Some(Fault::BareLineFeed));
@@ -372,14 +371,14 @@ fn trailers() {
 }
 
 /// The targets, lengths, and bodies of the requests that `bytes` holds, all of them whole.
-fn read_requests(bytes: &[u8]) -> Vec<(String, BodyLength, Vec<u8>)> {
+fn read_requests(bytes: &[u8]) -> Vec<(Target, BodyLength, Vec<u8>)> {
     let (events, fault) = read(bytes, Limits::default());
     assert_eq!(fault, None);
     assert!(matches!(events.last(), Some(Event::End(_))));
     let mut requests = vec![];
     for event in events {
         match event {
-            Event::Head(head) => requests.push((format!("{:?}", head.request.target), head.body, vec![])),
+            Event::Head(head) => requests.push((head.request.target, head.body, vec![])),
             Event::Data(bytes) => requests.last_mut().unwrap().2.extend_from_slice(&bytes),
             Event::End(_) | Event::NeedMore => {}
         }
@@ -388,17 +387,13 @@ fn read_requests(bytes: &[u8]) -> Vec<(String, BodyLength, Vec<u8>)> {
 }
 
 fn pipelined_requests() {
-    let path = |path: &str| {
-        let target = rattlebell__http_async::Target::Path { path: path.to_string(), query: None };
-        format!("{:?}", target)
-    };
     let sized = "POST /1 HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello";
     let coded = "POST /2 HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nX: b\r\n\r\n";
     let bare = "GET /3 HTTP/1.1\r\nHost: a\r\n\r\n";
     let expected = [
-        (path("/1"), BodyLength::Sized(5), b"hello".to_vec()),
-        (path("/2"), BodyLength::Chunked, b"hi".to_vec()),
-        (path("/3"), BodyLength::None, vec![]),
+        (path_target("/1", None), BodyLength::Sized(5), b"hello".to_vec()),
+        (path_target("/2", None), BodyLength::Chunked, b"hi".to_vec()),
+        (path_target("/3", None), BodyLength::Sized(0), vec![]),
     ];
     for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2], [2, 0, 1]] {
         // One empty line may stand between two requests.
@@ -412,13 +407,11 @@ fn pipelined_requests() {
     // Bytes of a body that look like a request are data.
     let bytes = format!("POST /1 HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n{}{}", bare.len(), bare, bare);
     let inner = bare.as_bytes().to_vec();
-    let expected = vec![
-        (path("/1"), BodyLength::Sized(bare.len() as u64), inner.clone()),
-        (path("/3"), BodyLength::None, vec![]),
-    ];
-    assert_eq!(read_requests(bytes.as_bytes()), expected);
+    let behind = (path_target("/3", None), BodyLength::Sized(0), vec![]);
+    let first = (path_target("/1", None), BodyLength::Sized(bare.len() as u64), inner.clone());
+    assert_eq!(read_requests(bytes.as_bytes()), vec![first, behind.clone()]);
     let bytes = [chunked(&format!("{:x}\r\n{}\r\n0\r\n\r\n", bare.len(), bare)), inner.clone()].concat();
-    let expected = vec![(path("/"), BodyLength::Chunked, inner), (path("/3"), BodyLength::None, vec![])];
+    let expected = vec![(path_target("/", None), BodyLength::Chunked, inner), behind];
     assert_eq!(read_requests(&bytes), expected);
 
     // A fault takes nothing back of the requests before it.
@@ -438,10 +431,25 @@ fn unread_bytes() {
                 other => panic!("{:?} is no head", other),
             }
             assert_eq!(decoder.next(), Ok(end()));
+            assert_eq!(decoder.has_unread(), cut > 0);
             decoder.feed(&behind.as_bytes()[cut..]);
+            assert_eq!(decoder.has_unread(), !behind.is_empty());
             assert_eq!(decoder.into_unread(), behind.as_bytes());
         }
     }
+
+    // A body is unread until its event gives it.
+    let mut decoder = Decoder::new(Limits::default());
+    assert!(!decoder.has_unread());
+    decoder.feed(&post("HTTP/1.1", "Content-Length: 5\r\n", "hel"));
+    assert!(decoder.has_unread());
+    assert!(matches!(decoder.next(), Ok(Event::Head(_))));
+    assert!(decoder.has_unread());
+    assert_eq!(decoder.next(), Ok(data("hel")));
+    assert!(!decoder.has_unread());
+    decoder.feed(b"lo\r\n");
+    assert_eq!(decoder.next(), Ok(data("lo")));
+    assert!(decoder.has_unread());
     assert_eq!(Decoder::new(Limits::default()).into_unread(), b"");
 }
 
@@ -464,22 +472,9 @@ fn faults() {
         (Fault::BodyTooLarge, 413),
         (Fault::Chunk, 400),
         (Fault::SlowHead, 408),
-        (Fault::Answer, 500),
     ] {
         assert_eq!(fault.status().code(), code, "{:?}", fault);
         assert!(!fault.to_string().is_empty());
-    }
-}
-
-/// The generator xorshift64 of Marsaglia, so that every run tries the same.
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, bound: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 >> 16) as usize % bound
     }
 }
 
@@ -496,23 +491,25 @@ fn mutations() {
     for bytes in requests {
         assert_eq!(read(bytes, limits).1, None);
     }
-    let mut random = Random(0x9e3779b97f4a7c15);
+    // A fixed seed, so that a failure comes back.
+    let mut generator = Xoshiro256StarStar::from_seed(1);
+    let mut draw_below = |bound: usize| generator.in_range(0, bound as u64).unwrap() as usize;
     let mut refused = 0;
     let rounds = 4000;
     for round in 0..rounds {
         let mut bytes = requests[round % requests.len()].to_vec();
-        for _ in 0..=random.below(2) {
-            let at = random.below(bytes.len());
-            match random.below(4) {
-                0 => bytes[at] = marks[random.below(marks.len())],
-                1 => bytes.insert(at, marks[random.below(marks.len())]),
+        for _ in 0..=draw_below(2) {
+            let at = draw_below(bytes.len());
+            match draw_below(4) {
+                0 => bytes[at] = marks[draw_below(marks.len())],
+                1 => bytes.insert(at, marks[draw_below(marks.len())]),
                 2 => {
                     bytes.remove(at);
                 }
                 _ => {
-                    let until = (at + 1 + random.below(20)).min(bytes.len());
+                    let until = (at + 1 + draw_below(20)).min(bytes.len());
                     let piece = bytes[at..until].to_vec();
-                    let to = random.below(bytes.len());
+                    let to = draw_below(bytes.len());
                     bytes.splice(to..to, piece);
                 }
             }
@@ -524,7 +521,7 @@ fn mutations() {
             let mut pieces: Vec<&[u8]> = vec![];
             let mut rest: &[u8] = &bytes;
             while !rest.is_empty() {
-                let (piece, behind) = rest.split_at(1 + random.below(rest.len()));
+                let (piece, behind) = rest.split_at(1 + draw_below(rest.len()));
                 pieces.push(piece);
                 rest = behind;
             }

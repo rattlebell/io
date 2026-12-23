@@ -1,8 +1,8 @@
 #![dialect(Rust)]
 
 //! The server side of HTTP/1.1 (RFC 9112) as a machine over bytes, with no socket and no clock: `Decoder` turns the
-//! bytes of a peer into requests, `Encoder` turns a response into bytes, and `next`, `admit`, and
-//! `find_slow_head_fault` decide what happens around an exchange. `serve` of this package drives it over sockets.
+//! bytes of a peer into requests, `Encoder` turns a response into bytes, and `decide_next` and `is_offered` decide what
+//! happens around an exchange. `serve` of this package drives it over sockets.
 
 mod buffer;
 mod chunked;
@@ -17,10 +17,10 @@ mod limits;
 mod section;
 mod target;
 
-pub use course::{admit, find_slow_head_fault, next, Next, Proposal, RequestBody};
+pub use course::{decide_next, is_offered, Next, RequestBody};
 pub use date::format_http_date;
 pub use decoder::{Decoder, Event};
-pub use encoder::{encode_switch, Encoder, LengthError, Opening, CONTINUE};
+pub use encoder::{encode_switch, Encoder, LengthError, Opening, Switch, CONTINUE};
 pub use fault::Fault;
 pub use framing::{BodyLength, Head};
 pub use limits::Limits;

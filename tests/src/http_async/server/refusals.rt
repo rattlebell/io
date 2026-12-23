@@ -1,24 +1,28 @@
 //! What a broken or hostile client gets, and that the server goes on serving others after it.
 
+use std::future::pending;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use beasync::sync::channel;
+use beasync::time::timeout;
 use beasync::Handle;
 use rattlebell__http_async::protocol::{Fault, Limits};
 use rattlebell__http_async::{
     Aborted, Body, BodyFault, BodyWriter, Headers, Incoming, Request, Response, Settings, Status,
 };
+use rattlebell__rand::Xoshiro256StarStar;
 
-use super::harness::{path_of, run_on_runtime, Client, Running, GET};
+use super::harness::{
+    a_while, far_deadlines, get, path_of, post, post_chunked, run_on_runtime, with_deadlines, with_state,
+    within_patience, Client, Running, Work, GET,
+};
 
 /// A request behind another one, which nobody may answer once that one is refused.
 const SMUGGLED: &[u8] = b"GET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n";
 
 pub fn run() {
     run_on_runtime(refused_heads);
-    run_on_runtime(limits_of_the_head);
-    run_on_runtime(limit_of_the_body);
     run_on_runtime(broken_bodies);
     run_on_runtime(informational_answers);
     run_on_runtime(broken_off_answers);
@@ -26,11 +30,14 @@ pub fn run() {
     run_on_runtime(clients_that_leave_a_body);
     run_on_runtime(clients_that_leave_a_response);
     run_on_runtime(client_that_resets);
+    run_on_runtime(client_that_resets_a_waiting_stream);
+    run_on_runtime(client_that_resets_before_its_answer);
     run_on_runtime(garbage);
 }
 
 /// A server that answers a whole request with a 200, and one with a broken body with the status of its fault.
 struct Watched {
+    handle: Handle,
     running: Running,
     /// How often the handler was called.
     calls: Arc<AtomicUsize>,
@@ -41,24 +48,20 @@ struct Watched {
 impl Watched {
     fn start(handle: &Handle, settings: Settings) -> Watched {
         let calls = Arc::new(AtomicUsize::new(0));
-        let of_handler = calls.clone();
         let (failed, faults) = channel::channel(1000);
-        let running = Running::start(handle, settings, move |mut request: Request<Incoming>| {
-            of_handler.fetch_add(1, Ordering::SeqCst);
-            let failed = failed.clone();
-            async move {
-                match request.body.bytes(1 << 20).await {
-                    Ok(_) => Response::new(Status::OK, Body::from("fine")),
-                    Err(fault) => {
-                        // It stays the same for good.
-                        assert_eq!(request.body.chunk().await, Err(fault));
-                        failed.send(fault).await.unwrap();
-                        Response::new(fault.status(), Body::from("fault"))
-                    }
+        let handler = with_state((calls.clone(), failed), |(calls, failed), mut request| async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            match request.body.bytes(1 << 20).await {
+                Ok(_) => fine(),
+                Err(fault) => {
+                    // It stays the same for good.
+                    assert_eq!(request.body.chunk().await, Err(fault));
+                    failed.send(fault).await.unwrap();
+                    Response::new(fault.status(), Body::from("fault"))
                 }
             }
         });
-        Watched { running, calls, faults }
+        Watched { handle: handle.clone(), running: Running::start(handle, settings, handler), calls, faults }
     }
 
     /// Sends `request` with one behind it, and expects one refusal, the end of the connection, and no handler.
@@ -71,24 +74,21 @@ impl Watched {
     }
 
     /// The same for a request whose head is right and whose body is not, so the handler gets its fault.
-    async fn expect_broken_body(&self, request: &[u8], code: u16) -> BodyFault {
+    async fn expect_broken_body(&self, request: &[u8], fault: Fault) {
         let calls = self.calls.load(Ordering::SeqCst);
         let mut client = self.running.connect().await;
         client.send(&[request, SMUGGLED].concat()).await;
-        expect_last_reply(&mut client, request, code).await;
+        expect_last_reply(&mut client, request, fault.status().code()).await;
         assert_eq!(self.calls.load(Ordering::SeqCst), calls + 1);
-        self.faults.recv().await.unwrap()
+        assert_eq!(self.next_fault().await, BodyFault::Refused(fault));
     }
 
-    async fn expect_success(&self, request: &[u8]) {
-        let mut client = self.running.connect().await;
-        client.send(request).await;
-        let reply = client.read_reply(false).await;
-        assert_eq!((reply.code, reply.body.as_slice()), (200, b"fine".as_slice()));
+    async fn next_fault(&self) -> BodyFault {
+        within_patience(&self.handle, "the fault of a body", self.faults.recv()).await.unwrap()
     }
 
     async fn expect_still_serving(&self) {
-        self.expect_success(GET).await;
+        expect_fine(&self.running).await;
     }
 }
 
@@ -99,187 +99,56 @@ async fn expect_last_reply(client: &mut Client, request: &[u8], code: u16) {
     assert_eq!(client.read_to_end().await, b"", "{:?}", request);
 }
 
+fn fine() -> Response<Body> {
+    Response::new(Status::OK, Body::from("fine"))
+}
+
+async fn expect_fine(running: &Running) {
+    running.connect().await.expect_ok(&get("/fine"), b"fine").await;
+}
+
+/// The cases of each fault are held at the decoder. Here stands one for each status and each limit, all of them within
+/// the default limits, so that they show the ones of the settings.
 async fn refused_heads(handle: Handle) {
-    let watched = Watched::start(&handle, Settings::default());
-    for (code, head) in [
-        // A line feed alone.
-        (400, "GET / HTTP/1.1\nHost: a\r\n\r\n"),
-        (400, "GET / HTTP/1.1\r\nHost: a\n\r\n"),
-        (400, "GET / HTTP/1.1\r\nHost: a\r\n\n"),
-        // The request line.
-        (400, "GET /\r\nHost: a\r\n\r\n"),
-        (400, "GET\r\nHost: a\r\n\r\n"),
-        (400, "GET  / HTTP/1.1\r\nHost: a\r\n\r\n"),
-        (400, "GET /  HTTP/1.1\r\nHost: a\r\n\r\n"),
-        (400, " GET / HTTP/1.1\r\nHost: a\r\n\r\n"),
-        (400, "GET / HTTP/1.1 \r\nHost: a\r\n\r\n"),
-        (400, "GET /a b HTTP/1.1\r\nHost: a\r\n\r\n"),
-        (400, "GET\t/\tHTTP/1.1\r\nHost: a\r\n\r\n"),
-        (400, "G@T / HTTP/1.1\r\nHost: a\r\n\r\n"),
-        (400, "GET a HTTP/1.1\r\nHost: a\r\n\r\n"),
-        (400, "GET * HTTP/1.1\r\nHost: a\r\n\r\n"),
-        (400, "GET / http/1.1\r\nHost: a\r\n\r\n"),
-        (400, "GET / HTTP/1.10\r\nHost: a\r\n\r\n"),
-        // The lines of the headers.
-        (400, "GET / HTTP/1.1\r\nHost : a\r\n\r\n"),
-        (400, "GET / HTTP/1.1\r\nHost: a\r\nX: b\r\n folded\r\n\r\n"),
-        (400, "GET / HTTP/1.1\r\n Host: a\r\n\r\n"),
-        (400, "GET / HTTP/1.1\r\nHost: a\r\nX: b\x01c\r\n\r\n"),
-        (400, "GET / HTTP/1.1\r\nHost: a\r\nX: b\0c\r\n\r\n"),
-        (400, "GET / HTTP/1.1\r\nHost: a\r\nX: b\rc\r\n\r\n"),
-        (400, "GET / HTTP/1.1\r\nHost: a\r\n: b\r\n\r\n"),
-        (400, "GET / HTTP/1.1\r\nHost: a\r\nX\r\n\r\n"),
-        // The length.
-        (400, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc"),
-        (400, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabc"),
-        (400, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3, 3\r\n\r\nabc"),
-        (400, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +3\r\n\r\nabc"),
-        (400, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n"),
-        (400, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0x3\r\n\r\nabc"),
-        (400, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1 1\r\n\r\nabc"),
-        (400, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length:\r\n\r\n"),
-        // The coding.
-        (400, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
-        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"),
-        (400, "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
-        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n"),
-        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n0\r\n\r\n"),
-        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n"),
-        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n"),
-        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"),
-        (501, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"),
-        // The host.
-        (400, "GET / HTTP/1.1\r\n\r\n"),
-        (400, "GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n"),
-        (400, "GET / HTTP/1.1\r\nHost: a b\r\n\r\n"),
-        (400, "GET / HTTP/1.1\r\nHost: a/b\r\n\r\n"),
-        (400, "GET / HTTP/1.1\r\nHost: b@a\r\n\r\n"),
-        (400, "GET / HTTP/1.1\r\nHost: a:b\r\n\r\n"),
-        (400, "GET / HTTP/1.1\r\nHost: a:65536\r\n\r\n"),
-        // The expectation, the tunnel, and the version.
-        (417, "POST / HTTP/1.1\r\nHost: a\r\nExpect: 200-ok\r\nContent-Length: 3\r\n\r\nabc"),
-        (501, "CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n"),
-        (505, "GET / HTTP/2.0\r\nHost: a\r\n\r\n"),
-        (505, "GET / HTTP/0.9\r\nHost: a\r\n\r\n"),
+    let limits = Limits { request_line: 100, headers: 200, header_count: 5, body: 1000 };
+    let watched = Watched::start(&handle, Settings { limits, ..Settings::default() });
+    let long = "x".repeat(200);
+    for (code, request) in [
+        (400, b"GET a HTTP/1.1\r\nHost: a\r\n\r\n".to_vec()),
+        (413, post("/", &[b'x'; 1001])),
+        // Refused by its head alone, without the 100 that would ask for the body.
+        (413, b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 1001\r\n\r\n".to_vec()),
+        (414, get(&format!("/{}", long))),
+        (417, b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 200-ok\r\nContent-Length: 3\r\n\r\nabc".to_vec()),
+        (431, format!("GET / HTTP/1.1\r\nHost: a\r\nX: {}\r\n\r\n", long).into_bytes()),
+        (431, format!("GET / HTTP/1.1\r\nHost: a\r\n{}\r\n", "X: y\r\n".repeat(5)).into_bytes()),
+        (501, b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n".to_vec()),
+        (505, b"GET / HTTP/2.0\r\nHost: a\r\n\r\n".to_vec()),
     ] {
-        watched.expect_refusal(head.as_bytes(), code).await;
+        watched.expect_refusal(&request, code).await;
     }
 
     // Behind a good request on the same connection, which is answered first.
     let mut client = watched.running.connect().await;
-    client.send(b"GET / HTTP/1.1\r\nHost: a\r\n\r\nGET / HTTP/1.1\r\n\r\n").await;
-    client.send(SMUGGLED).await;
+    client.send(&[GET, b"GET / HTTP/1.1\r\n\r\n", SMUGGLED].concat()).await;
     assert_eq!(client.read_reply(false).await.code, 200);
     expect_last_reply(&mut client, b"without a host", 400).await;
     watched.expect_still_serving().await;
 }
 
-async fn limits_of_the_head(handle: Handle) {
-    let limits = Limits { request_line: 100, headers: 200, header_count: 5, ..Limits::default() };
-    let watched = Watched::start(&handle, Settings { limits, ..Settings::default() });
-
-    // `GET / HTTP/1.1` has 14 bytes.
-    let with_line_of = |length: usize| format!("GET /{} HTTP/1.1\r\nHost: a\r\n\r\n", "x".repeat(length - 14));
-    watched.expect_success(with_line_of(100).as_bytes()).await;
-    watched.expect_refusal(with_line_of(101).as_bytes(), 414).await;
-    // Refused before its end came.
-    watched.expect_refusal(&[b'x'; 5000], 414).await;
-
-    // `Host: a` has 9 bytes with its line break, and `X: ` 5.
-    let with_headers_of = |size: usize| format!("GET / HTTP/1.1\r\nHost: a\r\nX: {}\r\n\r\n", "x".repeat(size - 14));
-    watched.expect_success(with_headers_of(200).as_bytes()).await;
-    watched.expect_refusal(with_headers_of(201).as_bytes(), 431).await;
-    watched.expect_refusal(format!("GET / HTTP/1.1\r\nX: {}", "x".repeat(5000)).as_bytes(), 431).await;
-
-    let with_headers = |count: usize| format!("GET / HTTP/1.1\r\nHost: a\r\n{}\r\n", "X: y\r\n".repeat(count - 1));
-    watched.expect_success(with_headers(5).as_bytes()).await;
-    watched.expect_refusal(with_headers(6).as_bytes(), 431).await;
-
-    let chunked = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n";
-    let with_trailers = |count: usize| format!("{}{}\r\n", chunked, "X: y\r\n".repeat(count));
-    let with_trailers_of = |size: usize| format!("{}X: {}\r\n\r\n", chunked, "x".repeat(size - 5));
-    watched.expect_success(with_trailers(5).as_bytes()).await;
-    watched.expect_success(with_trailers_of(200).as_bytes()).await;
-    for request in [with_trailers(6), with_trailers_of(201)] {
-        let fault = watched.expect_broken_body(request.as_bytes(), 431).await;
-        assert_eq!(fault, BodyFault::Refused(Fault::HeadersTooLarge));
-    }
-    watched.expect_still_serving().await;
-}
-
-async fn limit_of_the_body(handle: Handle) {
+async fn broken_bodies(handle: Handle) {
     let limits = Limits { body: 1000, ..Limits::default() };
     let watched = Watched::start(&handle, Settings { limits, ..Settings::default() });
-    let sized = |length: usize| {
-        format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n{}", length, "x".repeat(length))
-    };
-    watched.expect_success(sized(1000).as_bytes()).await;
-    watched.expect_refusal(sized(1001).as_bytes(), 413).await;
-    // Refused by its head alone, without the 100 that would ask for the body.
-    let expecting = b"POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 1001\r\n\r\n";
-    watched.expect_refusal(expecting, 413).await;
-
-    let chunked = |pieces: usize, last: usize| {
-        let mut request = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n".to_string();
-        for _ in 0..pieces {
-            request.push_str(&format!("64\r\n{}\r\n", "x".repeat(100)));
-        }
-        request + &format!("{:x}\r\n{}\r\n0\r\n\r\n", last, "x".repeat(last))
-    };
-    watched.expect_success(chunked(9, 100).as_bytes()).await;
-    let endless = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nx".to_string();
-    for request in [chunked(9, 101), chunked(0, 1001), chunked(100, 100), endless] {
-        let fault = watched.expect_broken_body(request.as_bytes(), 413).await;
-        assert_eq!(fault, BodyFault::Refused(Fault::BodyTooLarge));
-    }
-    watched.expect_still_serving().await;
-}
-
-async fn broken_bodies(handle: Handle) {
-    let watched = Watched::start(&handle, Settings::default());
-    let head = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
-    for body in [
-        "x\r\nabc\r\n0\r\n\r\n",
-        "\r\nabc\r\n0\r\n\r\n",
-        "-3\r\nabc\r\n0\r\n\r\n",
-        "+3\r\nabc\r\n0\r\n\r\n",
-        "0x3\r\nabc\r\n0\r\n\r\n",
-        " 3\r\nabc\r\n0\r\n\r\n",
-        "3_\r\nabc\r\n0\r\n\r\n",
-        "3\nabc\r\n0\r\n\r\n",
-        "3\r\nabcd\r\n0\r\n\r\n",
-        "3\r\nabc\n0\r\n\r\n",
-        "3\r\nabc0\r\n\r\n",
-        "3\r\nabc\r\n0\r\nX : y\r\n\r\n",
-        "3\r\nabc\r\n0\r\nX: y\n\r\n",
-        "3\r\nabc\r\n0\r\nX: y\r\n folded\r\n\r\n",
+    let extension = "e".repeat(17 << 10);
+    for (coded, fault) in [
+        ("x\r\nabc\r\n0\r\n\r\n".to_string(), Fault::Chunk),
+        ("3\r\nabc\r\n0\r\nX: y\r\n folded\r\n\r\n".to_string(), Fault::HeaderLine),
+        (format!("1;{}\r\nx\r\n0\r\n\r\n", extension), Fault::Chunk),
+        (format!("3e9\r\n{}\r\n0\r\n\r\n", "x".repeat(1001)), Fault::BodyTooLarge),
     ] {
-        let fault = watched.expect_broken_body(format!("{}{}", head, body).as_bytes(), 400).await;
-        assert!(matches!(fault, BodyFault::Refused(_)));
-    }
-
-    // The extensions of all chunks count together.
-    let extended = |count: usize, size: usize| {
-        format!("{}{}0\r\n\r\n", head, format!("1;{}\r\nx\r\n", "e".repeat(size - 1)).repeat(count))
-    };
-    watched.expect_success(extended(1, 15 << 10).as_bytes()).await;
-    watched.expect_success(extended(15, 1 << 10).as_bytes()).await;
-    for request in [extended(1, 17 << 10), extended(17, 1 << 10)] {
-        let fault = watched.expect_broken_body(request.as_bytes(), 400).await;
-        assert!(matches!(fault, BodyFault::Refused(_)));
+        watched.expect_broken_body(&post_chunked("/", &coded), fault).await;
     }
     watched.expect_still_serving().await;
-}
-
-async fn expect_fine(running: &Running) {
-    let mut client = running.connect().await;
-    client.send(b"GET /fine HTTP/1.1\r\nHost: a\r\n\r\n").await;
-    let reply = client.read_reply(false).await;
-    assert_eq!((reply.code, reply.body.as_slice()), (200, b"fine".as_slice()));
-}
-
-fn fine() -> Response<Body> {
-    Response::new(Status::OK, Body::from("fine"))
 }
 
 async fn informational_answers(handle: Handle) {
@@ -291,7 +160,7 @@ async fn informational_answers(handle: Handle) {
     });
     for code in [100, 101, 103, 199] {
         let mut client = running.connect().await;
-        client.send(format!("GET /{} HTTP/1.1\r\nHost: a\r\n\r\n", code).as_bytes()).await;
+        client.send(&get(&format!("/{}", code))).await;
         let reply = client.read_reply(false).await;
         assert_eq!(reply.code, 500);
         assert!(!reply.body.windows(5).any(|window| window == b"never"));
@@ -300,35 +169,35 @@ async fn informational_answers(handle: Handle) {
 }
 
 async fn broken_off_answers(handle: Handle) {
-    let (release, released) = channel::channel::<()>(1);
-    let running = Running::start(&handle, Settings::default(), move |request: Request<Incoming>| {
-        let released = released.clone();
-        async move {
-            if path_of(&request) == "/fine" {
-                return fine();
-            }
-            let is_aborted = path_of(&request) == "/aborted";
-            let is_too_long = path_of(&request) == "/long";
-            let write = move |mut writer: BodyWriter| async move {
-                writer.write(b"part".to_vec()).await?;
-                // The client has the part by then, so no reset takes it back.
-                released.recv().await.unwrap();
-                if is_too_long {
-                    writer.write(b"too long".to_vec()).await?;
-                }
-                if is_aborted { Err(Aborted) } else { Ok(Headers::new()) }
-            };
-            let body = if is_aborted { Body::stream(write) } else { Body::sized(10, write) };
-            Response::new(Status::OK, body)
+    let work = Work::new();
+    let running = Running::start(&handle, Settings::default(), with_state(work.clone(), |work, request| async move {
+        if path_of(&request) == "/fine" {
+            return fine();
         }
-    });
+        let is_aborted = path_of(&request) == "/aborted";
+        let is_too_long = path_of(&request) == "/long";
+        let write = move |mut writer: BodyWriter| async move {
+            writer.write(b"part".to_vec()).await?;
+            // The client has the part by then, so no reset takes it back.
+            work.reach_gate().await;
+            if is_too_long {
+                writer.write(b"too long".to_vec()).await?;
+            }
+            if is_aborted { Err(Aborted) } else { Ok(()) }
+        };
+        let body = if is_aborted {
+            Body::stream(move |writer| async move { write(writer).await.map(|()| Headers::new()) })
+        } else {
+            Body::sized(10, write)
+        };
+        Response::new(Status::OK, body)
+    }));
     for path in ["/aborted", "/short", "/long"] {
         let mut client = running.connect().await;
-        client.send(format!("GET {} HTTP/1.1\r\nHost: a\r\n\r\n", path).as_bytes()).await;
-        client.send(SMUGGLED).await;
+        client.send(&[&get(path), SMUGGLED].concat()).await;
         client.read_until(b"\r\n\r\n").await;
         client.read_until(b"part").await;
-        release.send(()).await.unwrap();
+        work.gate.add_permits(1);
         let rest = client.read_to_end().await;
         match path {
             // The line break of the chunk, and no last chunk.
@@ -358,21 +227,22 @@ async fn clients_that_leave_a_head(handle: Handle) {
 
 async fn clients_that_leave_a_body(handle: Handle) {
     let watched = Watched::start(&handle, Settings::default());
+    let sized = post("/", b"hello");
     for part in [
-        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n",
-        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nabcd",
-        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
-        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab",
-        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n",
+        &sized[..sized.len() - 5],
+        &sized[..sized.len() - 1],
+        &post_chunked("/", ""),
+        &post_chunked("/", "5\r\nab"),
+        &post_chunked("/", "2\r\nab\r\n0\r\n"),
     ] {
         let client = watched.running.connect().await;
-        client.send(part.as_bytes()).await;
+        client.send(part).await;
         drop(client);
-        assert_eq!(watched.faults.recv().await, Some(BodyFault::Gone));
+        assert_eq!(watched.next_fault().await, BodyFault::Gone);
         let client = watched.running.connect().await;
-        client.send(part.as_bytes()).await;
+        client.send(part).await;
         client.end_sending();
-        assert_eq!(watched.faults.recv().await, Some(BodyFault::Gone));
+        assert_eq!(watched.next_fault().await, BodyFault::Gone);
     }
     watched.expect_still_serving().await;
 }
@@ -396,59 +266,100 @@ async fn clients_that_leave_a_response(handle: Handle) {
         }
     });
     let mut client = running.connect().await;
-    client.send(b"GET /endless HTTP/1.1\r\nHost: a\r\n\r\n").await;
+    client.send(&get("/endless")).await;
     client.read_until(b"xxx").await;
     drop(client);
-    assert_eq!(writers.recv().await, None);
+    assert_eq!(within_patience(&handle, "the end of the function", writers.recv()).await, None);
     expect_fine(&running).await;
 }
 
-/// A socket that closes with bytes nobody read resets its connection, so these clients read one byte of an answer.
 async fn client_that_resets(handle: Handle) {
     let watched = Watched::start(&handle, Settings::default());
     for _ in 0..20 {
         let client = watched.running.connect().await;
         client.send(GET).await;
         client.send(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nab").await;
-        assert_eq!(client.stream.read(&mut [0; 1]).await.unwrap(), 1);
+        client.read_one_byte().await;
         drop(client);
-        assert_eq!(watched.faults.recv().await, Some(BodyFault::Gone));
+        assert_eq!(watched.next_fault().await, BodyFault::Gone);
     }
     for _ in 0..20 {
         let client = watched.running.connect().await;
         client.send(GET).await;
-        assert_eq!(client.stream.read(&mut [0; 1]).await.unwrap(), 1);
+        client.read_one_byte().await;
         drop(client);
     }
     watched.expect_still_serving().await;
 }
 
+/// Settings under which a second client is served only once the first one gave its seat back.
+fn single_seat() -> Settings {
+    Settings { connections: 1, ..with_deadlines(far_deadlines()) }
+}
+
+async fn client_that_resets_a_waiting_stream(handle: Handle) {
+    let running = Running::start(&handle, single_seat(), |request: Request<Incoming>| async move {
+        if path_of(&request) == "/fine" {
+            return fine();
+        }
+        Response::new(Status::OK, Body::stream(|mut writer| async move {
+            writer.write(vec![b'x'; 10_000]).await?;
+            pending().await
+        }))
+    });
+    let mut client = running.connect().await;
+    client.send(&get("/waiting")).await;
+    // One read of the client takes less than the piece, so some of it stays unread.
+    client.read_until(b"xxx").await;
+    drop(client);
+    expect_fine(&running).await;
+}
+
+async fn client_that_resets_before_its_answer(handle: Handle) {
+    let work = Work::new();
+    let running = Running::start(&handle, single_seat(), with_state(work.clone(), |work, request| async move {
+        if path_of(&request) == "/slow" {
+            work.reach_gate().await;
+            work.log("end");
+        }
+        fine()
+    }));
+    let client = running.connect().await;
+    client.send(&[get("/fine"), get("/slow")].concat()).await;
+    client.read_one_byte().await;
+    work.wait_for_arrival(&handle).await;
+    drop(client);
+
+    let mut next = running.connect().await;
+    next.send(&get("/fine")).await;
+    // The handler keeps the only seat.
+    assert!(timeout(&handle, a_while(), next.stream.read(&mut [0; 1])).await.is_err());
+    work.gate.add_permits(1);
+    assert_eq!(next.read_reply(false).await.body, b"fine");
+    assert_eq!(work.logged(), ["end"]);
+}
+
 async fn garbage(handle: Handle) {
-    const CLIENTS: u64 = 100;
+    const CLIENTS: usize = 100;
     let watched = Watched::start(&handle, Settings::default());
-    // The generator xorshift64 with a fixed seed, so that a failure comes back.
-    let mut state: u64 = 0x9e3779b97f4a7c15;
-    let mut random = move |below: usize| {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % below as u64) as usize
-    };
-    let good = b"POST /a?b HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX: y\r\n\r\n";
+    // A fixed seed, so that a failure comes back.
+    let mut generator = Xoshiro256StarStar::from_seed(1);
+    let mut draw = move |below: usize| generator.in_range(0, below as u64).unwrap() as usize;
+    let good = post_chunked("/a?b", "3\r\nabc\r\n0\r\nX: y\r\n\r\n").repeat(5);
     let mut clients = Vec::new();
     for number in 0..CLIENTS {
         let mut bytes: Vec<u8> = Vec::new();
         if number % 2 == 0 {
             // Bytes at random.
-            for _ in 0..random(3000) {
-                bytes.push(random(256) as u8);
+            for _ in 0..draw(3000) {
+                bytes.push(draw(256) as u8);
             }
         } else {
             // Good requests with a few bytes changed.
-            bytes.extend_from_slice(&good.repeat(5));
-            for _ in 0..1 + random(5) {
-                let index = random(bytes.len());
-                bytes[index] = random(256) as u8;
+            bytes.extend_from_slice(&good);
+            for _ in 0..1 + draw(5) {
+                let index = draw(bytes.len());
+                bytes[index] = draw(256) as u8;
             }
         }
         let client = watched.running.connect().await;

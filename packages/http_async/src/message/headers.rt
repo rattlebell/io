@@ -111,18 +111,10 @@ fn parse_field(name: &str, value: &[u8]) -> Result<Field, MessageError> {
     if let Some(offset) = value.iter().position(|byte| is_control_byte(*byte)) {
         return Err(MessageError::InvalidValue { offset });
     }
-    Ok(Field { name: name.to_ascii_lowercase(), value: trim_blanks(value).to_vec() })
+    Ok(Field { name: name.to_ascii_lowercase(), value: value.trim_ascii().to_vec() })
 }
 
 /// Whether a value of RFC 9110, section 5.5, refuses `byte`: it takes a tab, but no other control byte.
 fn is_control_byte(byte: u8) -> bool {
     (byte < b' ' && byte != b'\t') || byte == 0x7f
-}
-
-fn trim_blanks(value: &[u8]) -> &[u8] {
-    let is_filled = |byte: &u8| !matches!(byte, b' ' | b'\t');
-    match (value.iter().position(is_filled), value.iter().rposition(is_filled)) {
-        (Some(first), Some(last)) => &value[first..=last],
-        _ => &[],
-    }
 }
