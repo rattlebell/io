@@ -1,0 +1,166 @@
+#![dialect(Rust)]
+
+//! The store of the cookies, sections 5.7 and 5.8.
+
+use rattlebell__datetime::DateTime;
+use rattlebell__url::Url;
+
+use crate::cookies::domain::{domain_matches, path_matches, Place};
+use crate::cookies::reading::{read_cookie, Cookie};
+
+/// The most cookies of one domain. The domains below it count for themselves.
+const MAX_COOKIES_PER_DOMAIN: usize = 180;
+
+/// The most cookies in all.
+const MAX_COOKIES: usize = 3000;
+
+/// The cookies a client got from servers, and sends back to them.
+///
+/// It keeps to rfc6265bis (draft-ietf-httpbis-rfc6265bis-22) as a program without scripts and sites can: it ignores
+/// `SameSite` and `HttpOnly`. What breaks a rule is left out in silence, as the draft asks, and so is a cookie without
+/// a name, which `rattlebell__cookie` reads on no server.
+///
+/// It knows no list of public suffixes. It refuses a cookie for a whole top-level domain such as `com`, but a server
+/// under `co.uk` could set a cookie for all of `co.uk`, which then goes to every host there.
+///
+/// It holds at most 180 cookies of one domain and 3000 in all, each of at most 4096 bytes of name and value and 400
+/// days of life. Beyond that the expired leave first, then the ones used longest ago, and within a domain those without
+/// `Secure` before those with it. A cookie without an expiry lives as long as the jar.
+///
+/// It holds secrets, so it has no `Debug`, no comparison, and no `Hash`.
+#[derive(Clone, Default)]
+pub struct CookieJar {
+    /// In the order of their creation, in which a cookie that replaces another takes its place. So the order holds
+    /// also where the clock of the caller goes back.
+    kept: Vec<Kept>,
+    /// How many times a cookie was stored or sent, the clock of `Kept::last_use`.
+    uses: u64,
+}
+
+#[derive(Clone)]
+struct Kept {
+    cookie: Cookie,
+    /// `CookieJar::uses` at the last access.
+    last_use: u64,
+}
+
+impl CookieJar {
+    /// A jar without cookies.
+    pub fn new() -> CookieJar {
+        CookieJar::default()
+    }
+
+    /// Takes the value of one `set-cookie` header of a response from `url`.
+    pub fn store(&mut self, url: &Url, set_cookie: &[u8], now: DateTime) {
+        self.drop_expired(now);
+        let Some(place) = Place::of_url(url) else {
+            return;
+        };
+        let Some(cookie) = read_cookie(&place, set_cookie, now) else {
+            return;
+        };
+        if !place.is_secure && self.kept.iter().any(|kept| overlays(&cookie, &kept.cookie)) {
+            return;
+        }
+        let same = self.kept.iter().position(|kept| is_same_cookie(&kept.cookie, &cookie));
+        if cookie.is_expired(now) {
+            if let Some(index) = same {
+                self.kept.remove(index);
+            }
+            return;
+        }
+        let kept = Kept { cookie, last_use: self.next_use() };
+        match same {
+            Some(index) => self.kept[index] = kept,
+            None => {
+                let domain = kept.cookie.domain.clone();
+                self.kept.push(kept);
+                self.hold_bounds(&domain);
+            }
+        }
+    }
+
+    /// The value of the `cookie` header for a request to `url`, or `None` where no cookie goes there.
+    pub fn header_for(&mut self, url: &Url, now: DateTime) -> Option<String> {
+        self.drop_expired(now);
+        let place = Place::of_url(url)?;
+        let last_use = self.next_use();
+        let mut sent = Vec::new();
+        for kept in self.kept.iter_mut() {
+            if goes_to(&kept.cookie, &place) {
+                kept.last_use = last_use;
+                sent.push(&kept.cookie);
+            }
+        }
+        // Stable, so cookies of paths of one length stay in the order of their creation.
+        sent.sort_by(|left, right| right.path.len().cmp(&left.path.len()));
+        let pairs: Vec<String> = sent.iter().map(|cookie| format!("{}={}", cookie.name, cookie.value)).collect();
+        if pairs.is_empty() { None } else { Some(pairs.join("; ")) }
+    }
+
+    /// How many cookies it holds, the expired among them until they leave.
+    pub fn len(&self) -> usize {
+        self.kept.len()
+    }
+
+    /// Whether it holds no cookie.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Drops every cookie.
+    pub fn clear(&mut self) {
+        self.kept.clear();
+    }
+
+    fn next_use(&mut self) -> u64 {
+        self.uses += 1;
+        self.uses
+    }
+
+    fn drop_expired(&mut self, now: DateTime) {
+        self.kept.retain(|kept| !kept.cookie.is_expired(now));
+    }
+
+    /// Drops what one new cookie of `domain` put over a bound, which is one cookie for each bound at most. The expired
+    /// are gone already.
+    fn hold_bounds(&mut self, domain: &str) {
+        let of_domain = self.kept.iter().filter(|kept| kept.cookie.domain == domain).count();
+        if of_domain > MAX_COOKIES_PER_DOMAIN {
+            let first = (0..self.kept.len())
+                .filter(|index| self.kept[*index].cookie.domain == domain)
+                .min_by_key(|index| (self.kept[*index].cookie.is_secure, self.kept[*index].last_use));
+            if let Some(index) = first {
+                self.kept.remove(index);
+            }
+        }
+        if self.kept.len() > MAX_COOKIES {
+            if let Some(index) = (0..self.kept.len()).min_by_key(|index| self.kept[*index].last_use) {
+                self.kept.remove(index);
+            }
+        }
+    }
+}
+
+/// Whether `new`, which came over http, would stand over the secure cookie `old` (section 5.7, step 16).
+fn overlays(new: &Cookie, old: &Cookie) -> bool {
+    old.is_secure
+        && old.name == new.name
+        && (domain_matches(&old.domain, &new.domain) || domain_matches(&new.domain, &old.domain))
+        && path_matches(&new.path, &old.path)
+}
+
+/// Whether one of the two replaces the other (section 5.7, step 23).
+fn is_same_cookie(left: &Cookie, right: &Cookie) -> bool {
+    left.name == right.name
+        && left.domain == right.domain
+        && left.is_host_only == right.is_host_only
+        && left.path == right.path
+}
+
+/// Whether `cookie` goes with a request to `place` (section 5.8.3, step 3).
+fn goes_to(cookie: &Cookie, place: &Place<'_>) -> bool {
+    let is_of_host =
+        if cookie.is_host_only { cookie.domain == place.host } else { domain_matches(&place.host, &cookie.domain) };
+    is_of_host && path_matches(place.path.as_bytes(), &cookie.path) && (place.is_secure || !cookie.is_secure)
+}

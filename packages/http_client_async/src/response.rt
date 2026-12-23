@@ -1,0 +1,146 @@
+#![dialect(Rust)]
+
+use std::mem;
+use std::time::Instant;
+
+use beasync::time::timeout;
+use beasync::Handle;
+use rattlebell__http_client::{Headers, Response as Head};
+use rattlebell__json::{parse, Value};
+use rattlebell__url::Url;
+
+use crate::deadlines::End;
+use crate::error::{BodyError, Phase};
+use crate::transport::{Answer, Piece, Pieces};
+
+/// A response, whose body the client reads from the server only as fast as the caller asks for it.
+///
+/// Its connection serves the next request once the body has been read to its end, and closes when this is dropped
+/// before. It holds a connection, so it has no `Debug`, no comparison, and no `Hash`.
+pub struct Response {
+    head: Head,
+    url: Url,
+    handle: Handle,
+    /// When the time for the whole request is over.
+    whole: End,
+    reading: Reading,
+    /// What `bytes` has read and not given yet, for the next call where that one is dropped.
+    gathered: Vec<u8>,
+}
+
+/// How far the caller has read.
+enum Reading {
+    Open(Box<dyn Pieces>),
+    /// The end with its trailers, or the fault that ended the body.
+    Over(Result<Headers, BodyError>),
+}
+
+impl Response {
+    #[unconfined]
+    pub(crate) fn new(handle: &Handle, url: Url, answer: Answer, whole: End) -> Response {
+        let Answer { head, body } = answer;
+        Response { head, url, handle: handle.clone(), whole, reading: Reading::Open(body), gathered: Vec::new() }
+    }
+
+    /// The status, 100 to 999. A client reads one it does not know as the first of its hundred, such as 471 as 400.
+    pub fn status(&self) -> u16 {
+        self.head.status()
+    }
+
+    /// Whether the status is one of 200 to 299.
+    pub fn is_success(&self) -> bool {
+        matches!(self.status(), 200..=299)
+    }
+
+    /// The headers.
+    pub fn headers(&self) -> &Headers {
+        self.head.headers()
+    }
+
+    /// The URL that gave the response, after the redirects.
+    pub fn url(&self) -> &Url {
+        &self.url
+    }
+
+    /// The next bytes of the body, at least one, or `None` at its end. A call that is dropped before it is ready loses
+    /// none.
+    ///
+    /// After an `Err` or the end it gives the same for good.
+    #[unconfined]
+    pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, BodyError> {
+        if self.gathered.is_empty() {
+            self.read_chunk().await
+        } else {
+            Ok(Some(mem::take(&mut self.gathered)))
+        }
+    }
+
+    #[unconfined]
+    async fn read_chunk(&mut self) -> Result<Option<Vec<u8>>, BodyError> {
+        let pieces = match &mut self.reading {
+            Reading::Open(pieces) => pieces,
+            Reading::Over(Ok(_)) => return Ok(None),
+            Reading::Over(Err(error)) => return Err(*error),
+        };
+        let piece = match timeout(&self.handle, self.whole.left(Instant::now()), pieces.next()).await {
+            Ok(piece) => piece,
+            Err(_) => Err(BodyError::TimedOut(Phase::Whole)),
+        };
+        match piece {
+            Ok(Piece::Data(bytes)) => Ok(Some(bytes)),
+            Ok(Piece::End(trailers)) => {
+                self.reading = Reading::Over(Ok(trailers));
+                Ok(None)
+            }
+            Err(error) => Err(self.break_off(error)),
+        }
+    }
+
+    /// The rest of the body in one, or `BodyError::TooLarge` where it has more than `limit` bytes. A call that is
+    /// dropped before it is ready loses none: the next one of `bytes` or `chunk` gives them.
+    ///
+    /// After an `Err` it gives the same for good, and `chunk` too, since the bytes read so far are dropped.
+    #[unconfined]
+    pub async fn bytes(&mut self, limit: usize) -> Result<Vec<u8>, BodyError> {
+        while self.gathered.len() <= limit {
+            match self.read_chunk().await {
+                Ok(Some(chunk)) => self.gathered.extend_from_slice(&chunk),
+                Ok(None) => return Ok(mem::take(&mut self.gathered)),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(self.break_off(BodyError::TooLarge))
+    }
+
+    /// The rest of the body as `bytes` gives it, as text, or `BodyError::NotText` where it is no UTF-8. The client
+    /// decodes no other charset, whatever the `content-type` says.
+    #[unconfined]
+    pub async fn text(&mut self, limit: usize) -> Result<String, BodyError> {
+        let bytes = self.bytes(limit).await?;
+        String::from_utf8(bytes).map_err(|_| self.break_off(BodyError::NotText))
+    }
+
+    /// The rest of the body as `text` gives it, as the JSON it holds, or `BodyError::NotJson`, also for one that nests
+    /// deeper than 128 levels. It asks for no `content-type`.
+    #[unconfined]
+    pub async fn json(&mut self, limit: usize) -> Result<Value, BodyError> {
+        let text = self.text(limit).await?;
+        parse(&text).map_err(|error| self.break_off(BodyError::NotJson(error)))
+    }
+
+    /// Ends the body with `error` for good, which closes its connection.
+    #[unconfined]
+    fn break_off(&mut self, error: BodyError) -> BodyError {
+        self.reading = Reading::Over(Err(error));
+        self.gathered = Vec::new();
+        error
+    }
+
+    /// The headers behind a chunked body, or `None` until `chunk` or `bytes` came to its end.
+    pub fn trailers(&self) -> Option<&Headers> {
+        match &self.reading {
+            Reading::Over(Ok(trailers)) => Some(trailers),
+            _ => None,
+        }
+    }
+}

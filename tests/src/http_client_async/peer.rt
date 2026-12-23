@@ -1,0 +1,79 @@
+//! Requests of `https` over TCP to the server of `openssl`, which `scripts/with-tls-peer.sh` starts. No lookup finds
+//! the names of its certificates, so they go through the tunnel of a proxy, which leads to that server whatever the
+//! name.
+
+use beasync::net::TcpListener;
+use beasync::{join, Handle};
+use rattlebell__http_client_async::{
+    ChainError, ChainErrorKind, Client, Connector, Error, HandshakeError, Proxy, Settings, Socket, TlsError, Trust,
+};
+use rattlebell__net_async::write_all;
+use rattlebell__tls_async::pem::parse_roots;
+
+use super::connector::{Connecting, Stream};
+use crate::certificates::ROOT;
+use crate::peer::Peer;
+use crate::runtime::{bind, local, run_on_runtime};
+
+pub fn run() {
+    match std::env::var("TLS_PEER_PORT") {
+        Ok(port) => run_on_runtime(|handle| requests_through_a_tunnel(handle, port.parse().unwrap())),
+        Err(_) => println!("http_client_async: openssl is left out, since TLS_PEER_PORT names no port of it"),
+    }
+}
+
+async fn requests_through_a_tunnel(handle: Handle, port: u16) {
+    let (listener, address) = bind(&handle);
+    let of_proxy = handle.clone();
+    // It ends with the runtime of the test.
+    handle.spawn(async move { lead_to(&of_proxy, listener, port).await });
+    let settings = Settings {
+        proxy: Some(Proxy::new(&format!("http://{}", address)).unwrap()),
+        trust: Trust::Only(parse_roots(ROOT.as_bytes()).anchors),
+        ..Settings::default()
+    };
+    let client = Client::new(&handle, Connecting, settings).unwrap();
+
+    for _ in 0..2 {
+        let mut response = client.get("https://server.example/").send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        // It has no length, so it is whole only because the server ended it by a close_notify.
+        let page = response.text(1 << 20).await.unwrap();
+        assert!(page.contains("s_server"), "{}", page);
+    }
+
+    for (url, kind) in [
+        ("https://other.example/", ChainErrorKind::NameMismatch),
+        ("https://expired.example/", ChainErrorKind::Expired),
+    ] {
+        let expected = TlsError::InvalidChain(ChainError { depth: 0, kind });
+        match client.get(url).send().await {
+            Err(Error::Tls(HandshakeError::Tls(error))) => assert_eq!(error, expected),
+            other => panic!("{}: {:?}", url, other.err()),
+        }
+    }
+    client.close().await;
+}
+
+/// A proxy that leads every tunnel to `port`, one after the other.
+async fn lead_to(handle: &Handle, listener: TcpListener, port: u16) {
+    loop {
+        let (near, _) = listener.accept().await.unwrap();
+        let mut client = Peer::over(handle, Stream(near));
+        client.read_until(b"\r\n\r\n").await;
+        let far = Connecting.connect(handle, local(port)).await.unwrap();
+        client.send(b"HTTP/1.1 200 OK\r\n\r\n").await;
+        join(copy(&client.stream, &far), copy(&far, &client.stream)).await;
+    }
+}
+
+/// Copies what comes from `from` up to its end, and ends the side of `to` behind it.
+async fn copy(from: &Stream, to: &Stream) {
+    let mut buffer = vec![0; 4096];
+    while let Ok(count @ 1..) = from.read(&mut buffer).await {
+        if write_all(to, &buffer[..count]).await.is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown().await;
+}

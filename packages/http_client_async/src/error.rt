@@ -1,0 +1,232 @@
+#![dialect(Rust)]
+
+//! What goes wrong with a request, with the body of a response, and with the settings of a client. No text here shows a
+//! header value, a body, or a part of a URL, since each may hold a secret.
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__http_client::{
+    AuthorizationError, Failure, RedirectError, RequestError, ResponseError, SendError,
+};
+use rattlebell__json::ParseError as JsonError;
+use rattlebell__multipart::WriteError as FormError;
+use rattlebell__net_async::ConnectError;
+use rattlebell__tls_async::{ConfigError, HandshakeError, RootsError, ServerNameError, SourceError};
+use rattlebell__url::{ParseError as UrlError, Part as UrlPart};
+
+/// The wait that passed its deadline, by the field of `Deadlines` that bounds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Phase {
+    /// No connection stood in time.
+    Connect,
+    /// The head of the response did not come in time.
+    Head,
+    /// The next piece of the response did not come in time, or the server did not take the next portion of the request.
+    Pause,
+    /// The whole took too long.
+    Whole,
+}
+
+impl fmt::Display for Phase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Phase::Connect => "no connection stood in time",
+            Phase::Head => "the head of the response did not come in time",
+            Phase::Pause => "the next piece of a body took too long",
+            Phase::Whole => "the request took too long",
+        };
+        write!(f, "{}", text)
+    }
+}
+
+/// Why a request has no response. It may hold an error of the kernel, which has no comparison and no hash, so it has
+/// none.
+#[derive(Debug)]
+pub enum Error {
+    /// The URL does not parse. The byte itself is left out, since it may belong to a secret.
+    Url {
+        /// The part of the URL that does not hold.
+        part: UrlPart,
+        /// The position of the fault in the URL, counted in bytes from 0.
+        offset: usize,
+    },
+    /// The request does not hold, such as one with a line break in a header or with a URL of another scheme.
+    Request(RequestError),
+    /// The credentials of `RequestBuilder::with_basic` or `RequestBuilder::with_bearer` do not hold.
+    Authorization(AuthorizationError),
+    /// A part of the `Form` does not hold.
+    Form(FormError),
+    /// The kernel gave no random bytes, so there is no boundary for the `Form`.
+    Random(SourceError),
+    /// `Reach::Public` refuses the host, or each of its addresses that was tried.
+    NotPublic,
+    /// The URL is one of `https`, and `Trust::Only` names no root.
+    NoRoots,
+    /// The host is no name a certificate could prove.
+    ServerName(ServerNameError),
+    /// The server, or the proxy, was not reached.
+    Connect(ConnectError),
+    /// The proxy refused the tunnel with this status.
+    ProxyRefused {
+        /// The status, such as 407 where it asks for a password.
+        status: u16,
+    },
+    /// The proxy gave no answer that holds.
+    Proxy(ResponseError),
+    /// The server did not prove who it is, or the handshake failed on the way.
+    Tls(HandshakeError),
+    /// A wait passed its deadline.
+    TimedOut(Phase),
+    /// The server gave no response that holds, or it closed the connection before the end of its head.
+    Response(ResponseError),
+    /// The function that writes the body of the request gave it up.
+    BodyAborted,
+    /// The function that writes the body of the request handed over another count of bytes than `Body::sized` names.
+    BodyLength(SendError),
+    /// A redirect asks for the body of the request again, and a streamed one goes out once.
+    BodyGone,
+    /// The response redirects to where the client does not follow.
+    Redirect(RedirectError),
+    /// The client is closed.
+    Closed,
+}
+
+impl Error {
+    /// What went wrong as `Request::may_retry` sees it, or `None` where another try meets the same.
+    pub(crate) fn failure(&self) -> Option<Failure> {
+        match self {
+            Error::Connect(_)
+            | Error::Tls(HandshakeError::TimedOut | HandshakeError::Socket(_))
+            | Error::ProxyRefused { status: 502 | 503 | 504 }
+            | Error::Proxy(ResponseError::ClosedBeforeResponse | ResponseError::ClosedInsideResponse)
+            | Error::TimedOut(Phase::Connect) => Some(Failure::NotSent),
+            Error::Response(ResponseError::ClosedBeforeResponse | ResponseError::ClosedInsideResponse)
+            | Error::TimedOut(Phase::Head | Phase::Pause) => Some(Failure::ConnectionLost),
+            Error::Url { .. }
+            | Error::Request(_)
+            | Error::Authorization(_)
+            | Error::Form(_)
+            | Error::Random(_)
+            | Error::NotPublic
+            | Error::NoRoots
+            | Error::ServerName(_)
+            | Error::ProxyRefused { .. }
+            | Error::Proxy(_)
+            | Error::Tls(_)
+            | Error::TimedOut(Phase::Whole)
+            | Error::Response(_)
+            | Error::BodyAborted
+            | Error::BodyLength(_)
+            | Error::BodyGone
+            | Error::Redirect(_)
+            | Error::Closed => None,
+        }
+    }
+}
+
+impl From<UrlError> for Error {
+    fn from(error: UrlError) -> Error {
+        match error {
+            UrlError::InvalidByte { part, offset, .. } | UrlError::InvalidPercentEscape { part, offset } => {
+                Error::Url { part, offset }
+            }
+            UrlError::InvalidIpLiteral { offset } => Error::Url { part: UrlPart::Host, offset },
+            UrlError::PortOutOfRange { offset } => Error::Url { part: UrlPart::Port, offset },
+        }
+    }
+}
+
+impl From<RequestError> for Error {
+    fn from(error: RequestError) -> Error {
+        Error::Request(error)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Url { part, offset } => write!(f, "the {} of the URL does not hold at offset {}", part, offset),
+            Error::Request(error) => write!(f, "the request does not hold: {}", error),
+            Error::Authorization(error) => write!(f, "the credentials do not hold: {}", error),
+            Error::Form(error) => write!(f, "the form does not hold: {}", error),
+            Error::Random(error) => write!(f, "there are no random bytes for the boundary of a form: {}", error),
+            Error::NotPublic => write!(f, "the host has no address of the public internet"),
+            Error::NoRoots => write!(f, "the client trusts no root, so it speaks no https"),
+            Error::ServerName(error) => write!(f, "no certificate can prove the host: {}", error),
+            Error::Connect(error) => write!(f, "{}", error),
+            Error::ProxyRefused { status } => write!(f, "the proxy refused the tunnel with status {}", status),
+            Error::Proxy(error) => write!(f, "the proxy gave no answer that holds: {}", error),
+            Error::Tls(error) => write!(f, "{}", error),
+            Error::TimedOut(phase) => write!(f, "{}", phase),
+            Error::Response(error) => write!(f, "the response does not hold: {}", error),
+            Error::BodyAborted => write!(f, "the body of the request broke off"),
+            Error::BodyLength(error) => write!(f, "the body of the request does not hold: {}", error),
+            Error::BodyGone => write!(f, "a redirect asks for the streamed body of the request again"),
+            Error::Redirect(error) => write!(f, "{}", error),
+            Error::Closed => write!(f, "the client is closed"),
+        }
+    }
+}
+
+/// Why the body of a response ends before its end, or is not what the caller asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BodyError {
+    /// A wait passed its deadline.
+    TimedOut(Phase),
+    /// The connection broke.
+    Lost,
+    /// The body breaks the protocol or a limit of `Limits::message`, or the server closed the connection inside it.
+    Response(ResponseError),
+    /// The body has more bytes than the caller takes.
+    TooLarge,
+    /// The function that writes the body of the request gave it up while the response came.
+    Aborted,
+    /// That function handed over another count of bytes than `Body::sized` names.
+    Length(SendError),
+    /// The body is no UTF-8.
+    NotText,
+    /// The body is no JSON.
+    NotJson(JsonError),
+}
+
+impl fmt::Display for BodyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BodyError::TimedOut(phase) => write!(f, "{}", phase),
+            BodyError::Lost => write!(f, "the connection broke in the body of the response"),
+            BodyError::Response(error) => write!(f, "the body of the response does not hold: {}", error),
+            BodyError::TooLarge => write!(f, "the body of the response is longer than the caller takes"),
+            BodyError::Aborted => write!(f, "the body of the request broke off"),
+            BodyError::Length(error) => write!(f, "the body of the request does not hold: {}", error),
+            BodyError::NotText => write!(f, "the body of the response is no UTF-8"),
+            BodyError::NotJson(error) => write!(f, "the body of the response is no JSON: {}", error),
+        }
+    }
+}
+
+/// Why there is no client of such settings. It may hold an error of the kernel, which has no comparison and no hash, so
+/// it has none.
+#[derive(Debug)]
+pub enum SettingsError {
+    /// `Trust::System`, and this machine has no roots that could be read.
+    Roots(RootsError),
+    /// The roots, or the limits of TLS, do not hold.
+    Tls(ConfigError),
+    /// The URL of the proxy is not `http://host:port` alone.
+    Proxy,
+    /// `Reach::Public` stands beside a proxy, which looks up the names itself, so nobody here sees where a request
+    /// goes.
+    GuardWithProxy,
+}
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SettingsError::Roots(error) => write!(f, "there are no roots to trust: {}", error),
+            SettingsError::Tls(error) => write!(f, "the settings of TLS do not hold: {}", error),
+            SettingsError::Proxy => write!(f, "the URL of the proxy is not http://host:port alone"),
+            SettingsError::GuardWithProxy => write!(f, "a client with a proxy cannot hold itself to public addresses"),
+        }
+    }
+}

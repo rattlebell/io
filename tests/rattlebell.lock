@@ -19,6 +19,17 @@
       "integrity": "sha256-dmJyObX+tET5+g//ldTIg+IMFq/HR2Nqqo0o3ki2ltU=",
       "dependencies": []
     },
+    "rattlebell__cookie": {
+      "source": "registry",
+      "version": "0.1.0",
+      "integrity": "sha256-2EnXZHzwboGRLImx9plLKIGZcYBAEFkxsbkqSdq4ZFI=",
+      "dependencies": [
+        "rattlebell__base64",
+        "rattlebell__datetime",
+        "rattlebell__hmac",
+        "rattlebell__sha2"
+      ]
+    },
     "rattlebell__datetime": {
       "source": "registry",
       "version": "0.1.0",
@@ -83,11 +94,53 @@
         "rattlebell__url"
       ]
     },
+    "rattlebell__http_client": {
+      "source": "registry",
+      "version": "0.1.0",
+      "integrity": "sha256-kL1SN/58TYyrEtnGNf5l2Msigo6i2do28AWWPPiKwn4=",
+      "dependencies": [
+        "rattlebell__base64",
+        "rattlebell__datetime",
+        "rattlebell__json",
+        "rattlebell__url"
+      ]
+    },
+    "rattlebell__http_client_async": {
+      "source": "path",
+      "path": "../packages/http_client_async",
+      "dependencies": [
+        "beasync",
+        "rattlebell__cookie",
+        "rattlebell__datetime",
+        "rattlebell__http_client",
+        "rattlebell__json",
+        "rattlebell__multipart",
+        "rattlebell__net_async",
+        "rattlebell__pool_async",
+        "rattlebell__secure_random",
+        "rattlebell__tls_async",
+        "rattlebell__url"
+      ]
+    },
+    "rattlebell__json": {
+      "source": "registry",
+      "version": "0.1.0",
+      "integrity": "sha256-Jd4xo4kMlV3KD7iI5tNgPHrVQuQTu6dNMDoKhhOOxUA=",
+      "dependencies": []
+    },
     "rattlebell__modular": {
       "source": "registry",
       "version": "0.1.0",
       "integrity": "sha256-UYd11XfKl214HigJdRWu1R2TKIbA+AbVwMTg6XO8hZI=",
       "dependencies": []
+    },
+    "rattlebell__multipart": {
+      "source": "registry",
+      "version": "0.1.0",
+      "integrity": "sha256-EW59g2xsmNIbfqsYLdHoL31Y3Tt6akyL5huquZdrViQ=",
+      "dependencies": [
+        "rattlebell__hex"
+      ]
     },
     "rattlebell__net_async": {
       "source": "path",

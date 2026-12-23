@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+
+//! How the connections to one origin are opened, judged, and closed: TCP, then the tunnel where there is a proxy, then
+//! TLS where the origin is one of `https`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use beasync::sync::channel::Sender;
+use beasync::Handle;
+use rattlebell__http_client::{
+    Connection, Endpoint, Event, Exchange, Limits as MessageLimits, ResponseError, Tunnel,
+};
+use rattlebell__net_async::{is_quiet, write_all, Connector, Socket};
+use rattlebell__pool_async::ConnectionLifecycle;
+use rattlebell__tls_async::{ClientConfig, MaybeTls, ServerName};
+use rattlebell__url::Host;
+
+use crate::error::Error;
+use crate::exchange::next_event;
+use crate::guard::connect_within;
+use crate::proxy::Proxy;
+use crate::settings::Reach;
+
+/// A connection to an origin, ready for a request.
+pub(crate) struct OriginConnection<S> {
+    /// Shared with the exchange the connection is lent for.
+    pub(crate) socket: Arc<MaybeTls<S>>,
+    /// Whether no request is open on it. The network clears it as it lends the connection, and sets it again at the
+    /// orderly end of an exchange alone.
+    pub(crate) is_idle: bool,
+    /// Whether it brought a response already, so that the server may have closed it as idle meanwhile.
+    pub(crate) has_served: bool,
+}
+
+/// How a client reaches any origin.
+pub(crate) struct Way<C> {
+    pub(crate) handle: Handle,
+    pub(crate) connector: Arc<C>,
+    pub(crate) reach: Reach,
+    pub(crate) proxy: Option<Proxy>,
+    /// `None` where the client trusts no root.
+    pub(crate) tls: Option<ClientConfig>,
+    /// How large a response may be, and the answer of the proxy too.
+    pub(crate) message_limits: MessageLimits,
+}
+
+/// The way to one origin.
+pub(crate) struct Route<C> {
+    pub(crate) way: Arc<Way<C>>,
+    pub(crate) endpoint: Endpoint,
+    /// Nobody sends on it. A pool holds its route until the pool and each of its connections, a lent one too, are gone,
+    /// so the end of the channel tells `Network::close` that no pool of the client is left.
+    pub(crate) _in_use: Sender<()>,
+}
+
+impl<C: Connector> Route<C> {
+    /// What TLS needs, or `None` for an origin of `http`.
+    fn protection(&self) -> Result<Option<(&ClientConfig, ServerName)>, Error> {
+        if !self.endpoint.is_tls() {
+            return Ok(None);
+        }
+        let config = self.way.tls.as_ref().ok_or(Error::NoRoots)?;
+        let name = ServerName::parse(&host_text(&self.endpoint)).map_err(Error::ServerName)?;
+        Ok(Some((config, name)))
+    }
+
+    /// A connection whose bytes go to the origin, straight or through the tunnel of the proxy.
+    #[unconfined]
+    async fn open_socket(&self) -> Result<C::Socket, Error> {
+        let Way { handle, connector, reach, proxy, message_limits, .. } = &*self.way;
+        let next_hop = proxy.as_ref().map_or(&self.endpoint, Proxy::endpoint);
+        let socket = connect_within(handle, connector, *reach, &host_text(next_hop), next_hop.port()).await?;
+        if let Some(proxy) = proxy {
+            open_tunnel(&socket, &proxy.tunnel_to(&self.endpoint), *message_limits).await?;
+        }
+        Ok(socket)
+    }
+}
+
+impl<C: Connector> ConnectionLifecycle for Route<C> {
+    type Connection = OriginConnection<C::Socket>;
+    type Error = Error;
+
+    #[unconfined]
+    async fn open(&self) -> Result<OriginConnection<C::Socket>, Error> {
+        // First, so that a request that cannot go out opens no connection.
+        let protection = self.protection()?;
+        let socket = self.open_socket().await?;
+        let socket = match protection {
+            // TLS itself refuses a server that selects another protocol than the one offered. One that selects none
+            // speaks HTTP/1.1.
+            Some((config, name)) => {
+                let shaking_hands =
+                    rattlebell__tls_async::connect(&self.way.handle, config, name, socket, Duration::MAX);
+                MaybeTls::Tls(shaking_hands.await.map_err(Error::Tls)?)
+            }
+            None => MaybeTls::Plain(socket),
+        };
+        // Idle from the start, since the pool keeps it for the next caller where the one it was opened for is gone.
+        Ok(OriginConnection { socket: Arc::new(socket), is_idle: true, has_served: false })
+    }
+
+    #[unconfined]
+    fn is_good(&self, connection: &mut OriginConnection<C::Socket>) -> bool {
+        connection.is_idle && is_quiet(&*connection.socket)
+    }
+
+    #[unconfined]
+    async fn close(&self, connection: OriginConnection<C::Socket>) {
+        // A server that is gone already needs no farewell.
+        let _ = connection.socket.shutdown().await;
+    }
+}
+
+/// Asks the proxy at the other end of `socket` for `tunnel`. After an `Ok` the socket reaches the origin.
+#[unconfined]
+async fn open_tunnel<S: Socket>(socket: &S, tunnel: &Tunnel, limits: MessageLimits) -> Result<(), Error> {
+    let (mut machine, head) = Exchange::connect(tunnel, limits);
+    // A proxy that takes no byte may still have said why, and else the reading meets the end of the connection.
+    let _ = write_all(socket, &head).await;
+    loop {
+        match next_event(socket, &mut machine).await {
+            Ok(Event::Response(head)) if !matches!(head.status(), 200..=299) => {
+                return Err(Error::ProxyRefused { status: head.status() });
+            }
+            Ok(Event::End { .. }) => break,
+            Ok(Event::Interim(_) | Event::Response(_) | Event::Body(_)) => {}
+            Err(broken) => return Err(Error::Proxy(broken.before_head(&mut machine))),
+        }
+    }
+    match machine.finish() {
+        Connection::HandedOver { received } if received.is_empty() => Ok(()),
+        // The origin says nothing before it is asked, so the proxy or someone on the way sent these bytes. The answer
+        // to a CONNECT has no body, so any of them is too many.
+        _ => Err(Error::Proxy(ResponseError::BodyTooLarge)),
+    }
+}
+
+/// The host of `endpoint` as a lookup and a certificate take it, an IPv6 address without its brackets.
+fn host_text(endpoint: &Endpoint) -> String {
+    match endpoint.host() {
+        Host::Ipv4(address) => address.to_string(),
+        Host::Ipv6(address) => address.to_string(),
+        Host::Name(name) | Host::Future(name) => name.clone(),
+    }
+}

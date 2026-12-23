@@ -1,0 +1,100 @@
+//! `Reach::Public`: which addresses a client connects to, and which it never asks its connector for.
+
+use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
+
+use beasync::{join, Handle};
+use rattlebell__http_client_async::address::is_public;
+use rattlebell__http_client_async::{Client, ConnectError, Error, Reach, Settings};
+
+use super::connector::{answer, dialing, open, plain, HELLO};
+use crate::runtime::run_on_runtime;
+
+pub fn run() {
+    run_on_runtime(addresses_that_are_not_public);
+    run_on_runtime(names_of_the_own_machine);
+    run_on_runtime(public_address_of_the_own_machine);
+    run_on_runtime(public_address);
+    run_on_runtime(anywhere);
+}
+
+fn guarded() -> Settings {
+    Settings { reach: Reach::Public, ..plain() }
+}
+
+async fn expect_not_public(client: &Client, host: &str) {
+    let error = client.get(&format!("http://{}/", host)).send().await.err();
+    assert!(matches!(error, Some(Error::NotPublic)), "{}: {:?}", host, error);
+}
+
+async fn addresses_that_are_not_public(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, guarded());
+    for host in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "0.0.0.0", "[::1]", "[::ffff:127.0.0.1]", "[fd00::1]"] {
+        expect_not_public(&client, host).await;
+    }
+    arrivals.expect_none();
+}
+
+/// Each name of `/etc/hosts` that leads to the own machine alone, beside `localhost`, which every machine knows.
+async fn names_of_the_own_machine(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, guarded());
+    expect_not_public(&client, "localhost").await;
+    let hosts = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
+    for line in hosts.lines().filter(|line| line.starts_with("127.") || line.starts_with("::1")) {
+        for name in line.split_whitespace().skip(1).take_while(|name| !name.starts_with('#')) {
+            let addresses: Vec<IpAddr> = match (name, 80).to_socket_addrs() {
+                Ok(addresses) => addresses.map(|address| address.ip()).collect(),
+                Err(_) => continue,
+            };
+            if !addresses.into_iter().any(is_public) {
+                expect_not_public(&client, name).await;
+            }
+        }
+    }
+    arrivals.expect_none();
+}
+
+/// Few machines have one. On the others this checks nothing.
+async fn public_address_of_the_own_machine(handle: Handle) {
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    // It chooses the own address a packet would leave from, and sends none.
+    if socket.connect("1.1.1.1:53").is_err() {
+        return;
+    }
+    let own = socket.local_addr().unwrap().ip();
+    if is_public(own) {
+        let (client, arrivals) = dialing(&handle, guarded());
+        expect_not_public(&client, &own.to_string()).await;
+        arrivals.expect_none();
+    }
+}
+
+/// The connector of the test leads nowhere, so no packet leaves for the address.
+async fn public_address(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, guarded());
+    let (response, address) = join(client.get("http://1.1.1.1/").send(), async {
+        let (address, mut peer) = arrivals.next_from().await;
+        answer(&mut peer, HELLO).await;
+        address
+    })
+    .await;
+    assert!(response.unwrap().is_success());
+    assert_eq!(address.to_string(), "1.1.1.1:80");
+
+    // One that is reached by nobody is no address the guard refused.
+    drop(arrivals);
+    let error = client.get("http://1.1.1.1:81/").send().await.err();
+    assert!(matches!(error, Some(Error::Connect(ConnectError::Refused(_)))), "{:?}", error);
+}
+
+async fn anywhere(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    // `URL` stands in a block for documents, which is not public either.
+    open(&client, &arrivals).await;
+    let error = join(client.get("http://127.0.0.1/").send(), async {
+        assert_eq!(arrivals.next_from().await.0.to_string(), "127.0.0.1:80");
+    })
+    .await
+    .0
+    .err();
+    assert!(matches!(error, Some(Error::Response(_))), "{:?}", error);
+}

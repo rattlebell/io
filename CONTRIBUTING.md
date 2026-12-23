@@ -54,8 +54,8 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
 
    **Differs:** a test may open sockets, on the loopback interface alone, on a port the system picks. It waits for what
    it expects and not for a time, and where a deadline is the thing tested, it sets a short one. `tests/src/runtime.rt`
-   holds the runtime, the port, and the patience of such a test, and `tests/src/memory.rt` two sockets in memory for one
-   that needs no kernel.
+   holds the runtime, the port, and the patience of such a test. Beside it, `memory.rt` holds two sockets in memory for
+   one that needs no kernel, `peer.rt` the raw end of a connection, and `http_server.rt` and `tls_server.rt` a server.
 
    **Differs:** a test may talk to a foreign program as its peer. Rattle starts no process, so a script does, which runs
    the test program beside the peer and names the port in the environment: `scripts/with-tls-peer.sh` starts the server

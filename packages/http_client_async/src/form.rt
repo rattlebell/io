@@ -1,0 +1,46 @@
+#![dialect(Rust)]
+
+use rattlebell__multipart::{Boundary, Part, WriteError, Writer};
+
+/// A form of `multipart/form-data`, as a browser sends one with files. It is held whole in memory.
+///
+/// It holds what a user filled in, so it has no `Debug`, no comparison, and no `Hash`.
+#[derive(Clone, Default)]
+pub struct Form {
+    /// Each part with its data.
+    parts: Vec<(Part, Vec<u8>)>,
+}
+
+impl Form {
+    /// A form without parts.
+    pub fn new() -> Form {
+        Form::default()
+    }
+
+    /// This form with one more field of text. Several may share a name.
+    pub fn with_text(self, name: &str, value: &str) -> Form {
+        let part = Part { name: String::from(name), file_name: None, content_type: None };
+        self.with_part(part, value.as_bytes().to_vec())
+    }
+
+    /// This form with one more part, such as a file with its `file_name` and `content_type`. One that does not hold,
+    /// such as with a line break in its name, is `Error::Form` of `RequestBuilder::send`.
+    pub fn with_part(self, part: Part, data: Vec<u8>) -> Form {
+        let mut form = self;
+        form.parts.push((part, data));
+        form
+    }
+
+    /// The body of a request that carries this form, with `boundary` between its parts. A part that holds the boundary
+    /// is an error too, which 128 random bits in it keep from ever coming up.
+    pub(crate) fn write(&self, boundary: &Boundary) -> Result<Vec<u8>, WriteError> {
+        let mut writer = Writer::new(boundary);
+        let mut body = Vec::new();
+        for (part, data) in &self.parts {
+            writer.start_part(part, &mut body)?;
+            writer.write(data, &mut body)?;
+        }
+        writer.finish(&mut body);
+        Ok(body)
+    }
+}

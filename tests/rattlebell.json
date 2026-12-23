@@ -10,9 +10,14 @@
   "dependencies": {
     "beasync": "0.1.0",
     "rattlebell__base64": "^0.1.0",
+    "rattlebell__datetime": "^0.1.0",
     "rattlebell__http_async": {
       "path": "../packages/http_async"
     },
+    "rattlebell__http_client_async": {
+      "path": "../packages/http_client_async"
+    },
+    "rattlebell__json": "^0.1.0",
     "rattlebell__modular": "^0.1.0",
     "rattlebell__net_async": {
       "path": "../packages/net_async"
@@ -29,6 +34,7 @@
       "path": "../packages/tls_async"
     },
     "rattlebell__tls_keys": "^0.1.0",
+    "rattlebell__url": "^0.1.0",
     "rattlebell__x25519": "^0.1.0"
   }
 }

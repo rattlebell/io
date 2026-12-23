@@ -1,0 +1,120 @@
+//! The loop of the client over connections: which one the next request of a chain goes out on, and what a retry opens.
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use beasync::{join, Handle};
+use rattlebell__http_client_async::{Client, Connector, RetryPolicy};
+
+use super::connector::{answer, dialing, expect_close, plain, with_retries, Dialing, HELLO, URL};
+use crate::runtime::run_on_runtime;
+
+pub fn run() {
+    run_on_runtime(redirect_with_a_short_body);
+    run_on_runtime(redirects_whose_body_is_not_read_out);
+    run_on_runtime(connections_refused_at_first);
+    run_on_runtime(connection_lost_at_first);
+    run_on_runtime(retry_after_a_body_that_never_comes);
+}
+
+/// The body nobody gets is read, so the next request goes over the same connection.
+async fn redirect_with_a_short_body(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let (response, ()) = join(client.get(URL).send(), async {
+        let mut peer = arrivals.next().await;
+        answer(&mut peer, "HTTP/1.1 302 Found\r\nlocation: /next\r\ncontent-length: 10\r\n\r\nmoved").await;
+        peer.send(b" away").await;
+        let head = answer(&mut peer, HELLO).await;
+        assert!(head.starts_with("GET /next HTTP/1.1\r\n"), "{}", head);
+    })
+    .await;
+    assert_eq!(response.unwrap().bytes(5).await.unwrap(), b"hello");
+    arrivals.expect_none();
+}
+
+/// One that is long, or that does not come, holds the chain up no longer than a new connection would.
+async fn redirects_whose_body_is_not_read_out(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let long = "x".repeat(64 * 1024 + 1);
+    for body in [long.as_str(), "a part"] {
+        let redirect = format!("HTTP/1.1 302 Found\r\nlocation: /next\r\ncontent-length: 1000000\r\n\r\n{}", body);
+        let (response, ()) = join(client.get(URL).send(), async {
+            let mut first = arrivals.next().await;
+            answer(&mut first, &redirect).await;
+            let mut second = arrivals.next().await;
+            expect_close(&mut first).await;
+            answer(&mut second, "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 5\r\n\r\nhello").await;
+        })
+        .await;
+        assert_eq!(response.unwrap().bytes(5).await.unwrap(), b"hello");
+    }
+    arrivals.expect_none();
+}
+
+/// Refuses as often as `refusals` says, and then connects as `below`.
+struct Hesitant {
+    refusals: AtomicUsize,
+    below: Dialing,
+}
+
+impl Connector for Hesitant {
+    type Socket = <Dialing as Connector>::Socket;
+
+    async fn connect(&self, handle: &Handle, address: SocketAddr) -> io::Result<Self::Socket> {
+        let left = self.refusals.load(Ordering::SeqCst);
+        if left > 0 {
+            self.refusals.store(left - 1, Ordering::SeqCst);
+            return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
+        }
+        self.below.connect(handle, address).await
+    }
+}
+
+/// Nothing of the request has gone out, so a POST is tried again too.
+async fn connections_refused_at_first(handle: Handle) {
+    let (below, arrivals) = Dialing::new(&handle);
+    let hesitant = Hesitant { refusals: AtomicUsize::new(2), below };
+    let client = Client::new(&handle, hesitant, with_retries(2)).unwrap();
+    let (response, head) = join(client.post(URL).with_body("one".into()).send(), async {
+        let mut peer = arrivals.next().await;
+        let head = answer(&mut peer, HELLO).await;
+        assert_eq!(peer.read_until(b"one").await, b"one");
+        head
+    })
+    .await;
+    assert!(response.unwrap().is_success());
+    assert!(head.starts_with("POST / HTTP/1.1\r\n"), "{}", head);
+    arrivals.expect_none();
+}
+
+/// The server closes connections that never served, each without an answer.
+async fn connection_lost_at_first(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, with_retries(2));
+    let (response, ()) = join(client.get(URL).send(), async {
+        for _ in 0..2 {
+            arrivals.next().await.read_until(b"\r\n\r\n").await;
+        }
+        answer(&mut arrivals.next().await, HELLO).await;
+    })
+    .await;
+    assert_eq!(response.unwrap().bytes(5).await.unwrap(), b"hello");
+    arrivals.expect_none();
+}
+
+/// What nobody gets of a response is read beside the pause, so it takes no time of the whole.
+async fn retry_after_a_body_that_never_comes(handle: Handle) {
+    let pause = Duration::from_millis(500);
+    let mut settings = plain();
+    settings.retries = RetryPolicy { max_retries: 1, first_pause: pause, max_pause: pause };
+    settings.deadlines.whole = 2 * pause;
+    let (client, arrivals) = dialing(&handle, settings);
+    let (response, ()) = join(client.get(URL).send(), async {
+        let mut first = arrivals.next().await;
+        answer(&mut first, "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 10\r\n\r\n").await;
+        answer(&mut arrivals.next().await, HELLO).await;
+    })
+    .await;
+    assert_eq!(response.unwrap().bytes(5).await.unwrap(), b"hello");
+}

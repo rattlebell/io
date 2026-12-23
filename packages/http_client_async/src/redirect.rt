@@ -1,0 +1,28 @@
+#![dialect(Rust)]
+
+//! Where a redirect leads, decided without IO.
+
+use rattlebell__http_client::{Body, RedirectPolicy, Request, Response};
+
+use crate::error::Error;
+use crate::retry::is_repeatable;
+
+/// The request that follows `head`, the response to `request`, or `None` where that response is what the caller gets.
+///
+/// The body of a request that is not repeatable is gone by now. So only a 303, which asks for the next request without
+/// one, leads on from there.
+pub(crate) fn next_hop(
+    policy: Option<&RedirectPolicy>,
+    request: &Request,
+    head: &Response,
+    redirects: u32,
+) -> Result<Option<Request>, Error> {
+    let Some(policy) = policy else {
+        return Ok(None);
+    };
+    match policy.next_request(request, head, redirects).map_err(Error::Redirect)? {
+        None => Ok(None),
+        Some(next) if is_repeatable(request) || (head.status() == 303 && *next.body() == Body::Empty) => Ok(Some(next)),
+        Some(_) => Err(Error::BodyGone),
+    }
+}
