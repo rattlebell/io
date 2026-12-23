@@ -10,7 +10,7 @@ use beasync::{join, Handle};
 use rattlebell__net_async::{is_quiet, write_all, Connector, Listener, Socket};
 
 use crate::memory::pair;
-use crate::runtime::{bind, read_to_end, run_on_runtime, within_patience};
+use crate::runtime::{bind, read_to_end, run_on_runtime, wait_until, within_patience};
 
 rattlebell__net_async::beasync_sockets!(Listening, Stream);
 rattlebell__net_async::beasync_connector!(Connecting, Stream);
@@ -48,22 +48,13 @@ async fn quiet_over_tcp(handle: Handle) {
     let (client, server) = connected(&handle).await;
     assert!(is_quiet(&client) && is_quiet(&server));
     write_all(&client, b"unasked").await.unwrap();
-    until_loud(&handle, &server).await;
+    // The kernel takes a moment to bring what the peer did.
+    wait_until(&handle, "a sign of the peer", || !is_quiet(&server)).await;
     assert!(is_quiet(&client));
 
     let (client, server) = connected(&handle).await;
     drop(server);
-    until_loud(&handle, &client).await;
-}
-
-/// Asks until the kernel has brought to `socket` what its peer did.
-async fn until_loud<S: Socket>(handle: &Handle, socket: &S) {
-    let asking = async {
-        while is_quiet(socket) {
-            beasync::yield_now().await;
-        }
-    };
-    within_patience(handle, "a sign of the peer", asking).await;
+    wait_until(&handle, "a sign of the peer", || !is_quiet(&client)).await;
 }
 
 async fn quiet_in_memory(handle: Handle) {

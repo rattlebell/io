@@ -104,7 +104,7 @@ async fn stall_and_catch_up(handle: Handle) {
 async fn whole_body_in_one_write(handle: Handle) {
     let (client, below) = pair(8192);
     let lengths = Arc::new(Mutex::new(Vec::new()));
-    let socket = RecordingSocket { below, lengths: lengths.clone() };
+    let socket = HoldingSocket { below, held: Mutex::new(Vec::new()), lengths: lengths.clone() };
     let handler = |_| async { Response::new(Status::OK, Body::from(vec![b'x'; 4000])) };
     let deadlines = Deadlines { idle: Duration::ZERO, ..far_deadlines() };
     let _serving = serve_one(&handle, with_deadlines(deadlines), socket, handler);
@@ -134,36 +134,16 @@ where
     F::Output: Into<Answer<HoldingSocket>>,
 {
     let (client, below) = pair(capacity);
-    let socket = HoldingSocket { below, held: Mutex::new(Vec::new()) };
+    let socket = HoldingSocket { below, held: Mutex::new(Vec::new()), lengths: Arc::default() };
     let _serving = serve_one(handle, with_deadlines(deadlines), socket, handler);
     Client::over(handle, client)
 }
 
-/// Hands on to `below` at once, and records the length of each write.
-struct RecordingSocket {
-    below: MemorySocket,
-    lengths: Arc<Mutex<Vec<usize>>>,
-}
-
-impl Socket for RecordingSocket {
-    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.below.read(buffer).await
-    }
-
-    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        self.lengths.lock().unwrap().push(bytes.len());
-        self.below.write(bytes).await
-    }
-
-    async fn shutdown(&self) -> io::Result<()> {
-        self.below.shutdown().await
-    }
-}
-
-/// Hands on to `below` at a flush alone.
+/// Hands on to `below` at a flush alone, and records the length of each write.
 struct HoldingSocket {
     below: MemorySocket,
     held: Mutex<Vec<u8>>,
+    lengths: Arc<Mutex<Vec<usize>>>,
 }
 
 impl Socket for HoldingSocket {
@@ -172,6 +152,7 @@ impl Socket for HoldingSocket {
     }
 
     async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.lengths.lock().unwrap().push(bytes.len());
         self.held.lock().unwrap().extend_from_slice(bytes);
         Ok(bytes.len())
     }
