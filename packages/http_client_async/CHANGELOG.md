@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__http_client_async` in each release, the 
 
 ### Features
 
-- add the package rattlebell__http_client_async
+- add the package rattlebell__http_client_async (#9)
