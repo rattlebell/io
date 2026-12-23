@@ -1,10 +1,13 @@
 //! The connection that all tasks share: who gets which answer, and what a caller learns when none comes.
 
-use beasync::{block_on, join, join_all, race, Either, Handle, Runtime};
+use std::time::Duration;
+
+use beasync::time::sleep;
+use beasync::{join, join_all, race, Either, Handle};
 use rattlebell__redis_async::{commands, AnswerError, Cause, Client, Error, ReplyLimits, Request};
 
 use super::server::{bulk, drop_at, hurried, plain, request, Door, Server, WELCOME};
-use crate::runtime::{poll_once, run_on_runtime, within_patience};
+use crate::runtime::{poll_once, run_on_runtime};
 
 /// How many requests the client leaves unanswered on the shared connection before it holds further ones back.
 const UNANSWERED_MOST: usize = 1024;
@@ -22,7 +25,8 @@ pub fn run() {
     run_on_runtime(timeout_behind_a_stuck_write);
     run_on_runtime(end_during_a_stuck_write);
     run_on_runtime(call_behind_a_write_that_ends);
-    error_during_a_stuck_write();
+    run_on_runtime(error_during_a_stuck_write);
+    run_on_runtime(answer_during_a_stuck_write);
     run_on_runtime(server_that_never_answers);
     run_on_runtime(end_with_a_command_unanswered);
     run_on_runtime(repeatable_request);
@@ -230,23 +234,35 @@ async fn call_behind_a_write_that_ends(handle: Handle) {
 }
 
 /// A server that refuses a command may close before it has read all of it, and the caller still learns why.
-///
-/// The server runs as a task beside that of the client, on a single worker. So it answers and drops the connection in
-/// one step, and the client meets both at once, never the end of its write alone.
-fn error_during_a_stuck_write() {
-    let runtime = Runtime::with_workers(1).unwrap();
-    let handle = runtime.handle();
-    let (server, client) = Server::with_client(handle, plain());
+async fn error_during_a_stuck_write(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
     server.set_room(64);
-    let refusing = handle.spawn(async move {
+    let refusing = async {
         let mut peer = server.greet().await;
         peer.reads_bytes().await;
         peer.says("-ERR too large\r\n").await;
-    });
-    let calls = join(client.run(commands::set(b"a", &[b'x'; 10_000])), refusing);
-    let (result, refused) = block_on(within_patience(handle, "an answer", calls));
-    refused.unwrap();
+    };
+    let (result, ()) = join(client.run(commands::set(b"a", &[b'x'; 10_000])), refusing).await;
     assert!(matches!(result, Err(Error::Answer(AnswerError::Server(fault))) if fault.code() == "ERR"));
+}
+
+/// A server that answers a command it has not read, and takes no more bytes, owes nothing. Its connection is given up
+/// all the same, so that the calls behind those bytes go out on another one.
+async fn answer_during_a_stuck_write(handle: Handle) {
+    let milliseconds = 500;
+    let (server, client) = Server::with_client(&handle, hurried(milliseconds));
+    server.set_room(64);
+    let answering = async {
+        let mut peer = server.greet().await;
+        peer.reads_bytes().await;
+        peer.says("+OK\r\n").await;
+        peer
+    };
+    let (set, _peer) = join(client.run(commands::set(b"a", &[b'x'; 10_000])), answering).await;
+    set.unwrap();
+    sleep(&handle, Duration::from_millis(milliseconds)).await;
+    expect_service(&server, &client).await;
+    assert_eq!(server.dials(), 2);
 }
 
 /// Its connection is given up, so that the next caller does not wait behind the dead one.
