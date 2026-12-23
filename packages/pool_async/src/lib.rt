@@ -1,0 +1,18 @@
+//! A pool of connections of any kind on the runtime `beasync`. A program says through the trait `Manager` how a
+//! connection to its server is opened, judged, and closed; `Pool::take` lends one out, in the order the callers came
+//! and never more than `Limits` allows, and takes it back when the `Pooled` drops. `ledger` holds the rules, without a
+//! clock and without IO.
+
+mod error;
+mod limits;
+mod manager;
+mod pool;
+mod retiring;
+mod shared;
+
+pub mod ledger;
+
+pub use error::TakeError;
+pub use limits::Limits;
+pub use manager::Manager;
+pub use pool::{Pool, Pooled};

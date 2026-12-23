@@ -1,0 +1,10 @@
+use rattlebell__pool_async::TakeError;
+
+use crate::lawful;
+
+pub fn run() {
+    assert_eq!(TakeError::<&str>::TimedOut.to_string(), "no connection was free in time");
+    assert_eq!(TakeError::<&str>::Closed.to_string(), "the pool is closed");
+    assert_eq!(TakeError::Open("no route").to_string(), "no connection could be opened: no route");
+    assert!(lawful::holds_laws(&TakeError::Open(1), &TakeError::Open(1), &TakeError::Open(2)));
+}

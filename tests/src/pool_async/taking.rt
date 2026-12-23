@@ -1,0 +1,359 @@
+//! How connections are lent out: reuse, the limit, the line, the deadlines, callers that are dropped, and connections
+//! that break or do not open.
+
+use std::future::pending;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use beasync::sync::oneshot;
+use beasync::{join, join_all, yield_now, Handle, Runtime};
+use rattlebell__pool_async::{Limits, Pool, TakeError};
+
+use super::server::{patient, poll_once, take, Refused, Server, Step};
+use crate::runtime::{patience, run_on_runtime, within_patience};
+
+/// How long the pool gives `Manager::close`.
+const CLOSE_SECONDS: u64 = 5;
+
+pub fn run() {
+    run_on_runtime(reuse);
+    limit_under_many_tasks();
+    run_on_runtime(waiting_in_order);
+    run_on_runtime(newcomer_behind_an_unseen_grant);
+    run_on_runtime(timeout_in_the_line);
+    run_on_runtime(timeout_in_the_open);
+    run_on_runtime(caller_dropped_in_the_line);
+    run_on_runtime(caller_dropped_with_an_unseen_connection);
+    run_on_runtime(caller_dropped_with_an_unseen_place);
+    run_on_runtime(caller_dropped_during_the_open);
+    run_on_runtime(caller_dropped_during_the_close_of_a_broken_one);
+    run_on_runtime(caller_dropped_with_a_connection);
+    run_on_runtime(connection_given_back_broken);
+    run_on_runtime(every_idle_connection_broken);
+    run_on_runtime(failing_open);
+    run_on_runtime(hanging_closes);
+    run_on_runtime(extreme_limits);
+}
+
+async fn reuse(handle: Handle) {
+    let server = Server::new(Step::AtOnce, Step::AtOnce);
+    let pool = Pool::new(&handle, patient(3), server.clone());
+    for _ in 0..3 {
+        assert_eq!(take(&handle, &pool).await.number, 0);
+    }
+    let first = take(&handle, &pool).await;
+    let second = take(&handle, &pool.clone()).await;
+    assert_eq!((first.number, second.number), (0, 1));
+    drop(first);
+    drop(second);
+    assert_eq!(take(&handle, &pool).await.number, 1);
+    assert_eq!(server.closed(), [0; 0]);
+}
+
+/// More tasks than places, on one worker and on many, with connections that break now and then.
+fn limit_under_many_tasks() {
+    for workers in [1, 8] {
+        let runtime = Runtime::with_workers(workers).unwrap();
+        let handle = runtime.handle().clone();
+        let server = Server::new(Step::Slow, Step::Slow);
+        let pool = Pool::new(&handle, patient(4), server.clone());
+        beasync::block_on(async {
+            let tasks: Vec<_> = (0..64).map(|task| handle.spawn(use_often(pool.clone(), task))).collect();
+            for task in tasks {
+                within_patience(&handle, "the end of a task", task).await.unwrap();
+            }
+            assert_eq!(server.with(|record| record.most_standing), 4);
+            within_patience(&handle, "the end of the pool", pool.close()).await;
+        });
+        server.with(|record| {
+            assert!(record.opened > 4);
+            assert_eq!((record.standing, record.closed.len()), (0, record.opened));
+        });
+    }
+}
+
+async fn use_often(pool: Pool<Server>, task: usize) {
+    for turn in 0..20 {
+        let mut connection = pool.take().await.unwrap();
+        yield_now().await;
+        connection.is_broken = (task + turn) % 7 == 0;
+    }
+}
+
+async fn waiting_in_order(handle: Handle) {
+    let server = Server::new(Step::Slow, Step::Slow);
+    let pool = Pool::new(&handle, patient(1), server.clone());
+    let held = take(&handle, &pool).await;
+    let served = Mutex::new(Vec::new());
+    let (pool, served) = (&pool, &served);
+    let callers = (0..6).map(|caller| async move {
+        let mut connection = pool.take().await.unwrap();
+        served.lock().unwrap().push((caller, connection.number));
+        connection.is_broken = caller % 2 == 1;
+    });
+    // The first poll puts them in the line, one after another, and then the connection comes back.
+    let serving = join(join_all(callers.collect()), async move { drop(held) });
+    within_patience(&handle, "the end of the line", serving).await;
+    assert_eq!(*served.lock().unwrap(), [(0, 0), (1, 0), (2, 1), (3, 1), (4, 2), (5, 2)]);
+}
+
+async fn newcomer_behind_an_unseen_grant(handle: Handle) {
+    let server = Server::new(Step::AtOnce, Step::AtOnce);
+    let pool = Pool::new(&handle, patient(1), server.clone());
+    let held = take(&handle, &pool).await;
+    let mut first = Box::pin(pool.take());
+    assert!(poll_once(&mut first).await.is_none());
+    drop(held);
+    let mut second = Box::pin(pool.take());
+    assert!(poll_once(&mut second).await.is_none());
+    let connection = poll_once(&mut first).await.unwrap().unwrap();
+    assert!(poll_once(&mut second).await.is_none());
+    drop(connection);
+    assert_eq!(poll_once(&mut second).await.unwrap().unwrap().number, 0);
+}
+
+async fn timeout_in_the_line(handle: Handle) {
+    let wait = Duration::from_millis(50);
+    let server = Server::new(Step::AtOnce, Step::AtOnce);
+    let pool = Pool::new(&handle, Limits { wait, ..patient(1) }, server.clone());
+    let held = take(&handle, &pool).await;
+    let start = Instant::now();
+    let refused = within_patience(&handle, "the deadline", pool.take()).await;
+    assert_eq!(refused.err(), Some(TakeError::TimedOut));
+    assert!(start.elapsed() >= wait);
+    // The line is empty again, so the connection waits for the next caller.
+    drop(held);
+    assert_eq!(take(&handle, &pool).await.number, 0);
+}
+
+async fn timeout_in_the_open(handle: Handle) {
+    let server = Server::new(Step::Never, Step::AtOnce);
+    let limits = Limits { wait: Duration::from_millis(50), ..patient(1) };
+    let pool = Pool::new(&handle, limits, server.clone());
+    for _ in 0..2 {
+        let refused = within_patience(&handle, "the deadline", pool.take()).await;
+        assert_eq!(refused.err(), Some(TakeError::TimedOut));
+        assert_eq!(server.with(|record| record.standing), 0);
+    }
+    server.with(|record| record.open = Step::AtOnce);
+    assert_eq!(take(&handle, &pool).await.number, 2);
+}
+
+async fn caller_dropped_in_the_line(handle: Handle) {
+    let server = Server::new(Step::AtOnce, Step::AtOnce);
+    let pool = Pool::new(&handle, patient(1), server.clone());
+    let held = take(&handle, &pool).await;
+    let mut gone = Box::pin(pool.take());
+    let mut next = Box::pin(pool.take());
+    assert!(poll_once(&mut gone).await.is_none());
+    assert!(poll_once(&mut next).await.is_none());
+    drop(gone);
+    drop(held);
+    assert_eq!(poll_once(&mut next).await.unwrap().unwrap().number, 0);
+}
+
+async fn caller_dropped_with_an_unseen_connection(handle: Handle) {
+    let server = Server::new(Step::AtOnce, Step::AtOnce);
+    let pool = Pool::new(&handle, patient(1), server.clone());
+    let held = take(&handle, &pool).await;
+    let mut gone = Box::pin(pool.take());
+    let mut next = Box::pin(pool.take());
+    assert!(poll_once(&mut gone).await.is_none());
+    assert!(poll_once(&mut next).await.is_none());
+    drop(held);
+    assert!(poll_once(&mut next).await.is_none());
+    drop(gone);
+    assert_eq!(poll_once(&mut next).await.unwrap().unwrap().number, 0);
+    assert_eq!(server.closed(), [0; 0]);
+}
+
+async fn caller_dropped_with_an_unseen_place(handle: Handle) {
+    let server = Server::new(Step::Held, Step::AtOnce);
+    let pool = Pool::new(&handle, patient(1), server.clone());
+    let mut opening = Box::pin(pool.take());
+    let mut gone = Box::pin(pool.take());
+    let mut next = Box::pin(pool.take());
+    assert!(poll_once(&mut opening).await.is_none());
+    assert!(poll_once(&mut gone).await.is_none());
+    assert!(poll_once(&mut next).await.is_none());
+    // The place goes to the second caller with this drop.
+    drop(opening);
+    assert!(poll_once(&mut next).await.is_none());
+    assert_eq!(server.with(|record| record.opened), 1);
+    drop(gone);
+    server.release();
+    assert_eq!(within_patience(&handle, "a connection", next).await.unwrap().number, 1);
+}
+
+async fn caller_dropped_during_the_open(handle: Handle) {
+    let server = Server::new(Step::Held, Step::AtOnce);
+    let pool = Pool::new(&handle, patient(1), server.clone());
+    let mut gone = Box::pin(pool.take());
+    let mut next = Box::pin(pool.take());
+    assert!(poll_once(&mut gone).await.is_none());
+    assert!(poll_once(&mut next).await.is_none());
+    assert_eq!(server.with(|record| record.opened), 1);
+    drop(gone);
+    assert_eq!(server.with(|record| record.standing), 0);
+    assert!(poll_once(&mut next).await.is_none());
+    server.release();
+    assert_eq!(within_patience(&handle, "a connection", next).await.unwrap().number, 1);
+    assert_eq!(server.with(|record| record.most_standing), 1);
+}
+
+async fn caller_dropped_during_the_close_of_a_broken_one(handle: Handle) {
+    let server = Server::new(Step::AtOnce, Step::Held);
+    let pool = Pool::new(&handle, patient(1), server.clone());
+    drop(take(&handle, &pool).await);
+    server.restart();
+    let mut gone = Box::pin(pool.take());
+    assert!(poll_once(&mut gone).await.is_none());
+    server.until(&handle, "the close", |server| server.with(|record| record.closing) == 1).await;
+    drop(gone);
+    // The close goes on without its caller, and the place counts until its end.
+    let mut next = Box::pin(pool.take());
+    assert!(poll_once(&mut next).await.is_none());
+    assert_eq!(server.with(|record| (record.opened, record.standing)), (1, 1));
+    server.release();
+    assert_eq!(within_patience(&handle, "a connection", next).await.unwrap().number, 1);
+    assert_eq!(server.closed(), [0]);
+    assert_eq!(server.with(|record| record.most_standing), 1);
+}
+
+async fn caller_dropped_with_a_connection(handle: Handle) {
+    let server = Server::new(Step::AtOnce, Step::AtOnce);
+    let pool = Pool::new(&handle, patient(1), server.clone());
+    let (taken, taking) = oneshot::channel();
+    let of_task = pool.clone();
+    let holding = handle.spawn(async move {
+        let _connection = of_task.take().await.unwrap();
+        taken.send(()).unwrap();
+        pending::<()>().await;
+    });
+    within_patience(&handle, "a connection in the task", taking).await.unwrap();
+    holding.cancel();
+    assert_eq!(take(&handle, &pool).await.number, 0);
+}
+
+async fn connection_given_back_broken(handle: Handle) {
+    let server = Server::new(Step::AtOnce, Step::Held);
+    let pool = Pool::new(&handle, patient(1), server.clone());
+    take(&handle, &pool).await.is_broken = true;
+    let mut next = Box::pin(pool.take());
+    server.until(&handle, "the close", |server| server.with(|record| record.closing) == 1).await;
+    assert!(poll_once(&mut next).await.is_none());
+    assert_eq!(server.with(|record| record.opened), 1);
+    server.release();
+    assert_eq!(within_patience(&handle, "a connection", next).await.unwrap().number, 1);
+    assert_eq!(server.with(|record| record.most_standing), 1);
+}
+
+/// As after a restart of the server: each caller gets a new connection, in the order they came.
+async fn every_idle_connection_broken(handle: Handle) {
+    let server = Server::new(Step::Slow, Step::Slow);
+    let pool = Pool::new(&handle, patient(3), server.clone());
+    let lent = [take(&handle, &pool).await, take(&handle, &pool).await, take(&handle, &pool).await];
+    drop(lent);
+    server.restart();
+    let callers = (0..5).map(|_| async { pool.take().await.unwrap().number });
+    let numbers = within_patience(&handle, "a connection for each", join_all(callers.collect())).await;
+    assert!(numbers.iter().all(|number| (3..6).contains(number)), "{:?}", numbers);
+    let mut closed = server.closed();
+    closed.sort();
+    assert_eq!(closed, [0, 1, 2]);
+    assert_eq!(server.with(|record| (record.opened, record.most_standing)), (6, 3));
+}
+
+async fn failing_open(handle: Handle) {
+    let server = Server::new(Step::Fails, Step::AtOnce);
+    let pool = Pool::new(&handle, patient(1), server.clone());
+    // More callers than places, so a place that did not come back would leave one waiting.
+    let callers = (0..3).map(|_| async { pool.take().await.err() });
+    let errors = within_patience(&handle, "an error for each", join_all(callers.collect())).await;
+    assert_eq!(errors, [Some(TakeError::Open(Refused)); 3]);
+    server.with(|record| record.open = Step::AtOnce);
+    assert_eq!(take(&handle, &pool).await.number, 3);
+}
+
+/// Each way to a close that never ends, side by side, since each takes the whole 5 seconds.
+async fn hanging_closes(handle: Handle) {
+    let given_back = async {
+        let server = Server::new(Step::AtOnce, Step::Never);
+        let pool = Pool::new(&handle, patient(1), server.clone());
+        let mut connection = take(&handle, &pool).await;
+        connection.is_broken = true;
+        let start = Instant::now();
+        drop(connection);
+        assert_eq!(take(&handle, &pool).await.number, 1);
+        assert!(start.elapsed() >= Duration::from_secs(CLOSE_SECONDS));
+        assert_eq!(server.with(|record| record.most_standing), 1);
+    };
+    let handed_on = async {
+        let server = Server::new(Step::AtOnce, Step::Never);
+        let pool = Pool::new(&handle, patient(1), server.clone());
+        drop(take(&handle, &pool).await);
+        server.restart();
+        let start = Instant::now();
+        assert_eq!(take(&handle, &pool).await.number, 1);
+        assert!(start.elapsed() >= Duration::from_secs(CLOSE_SECONDS));
+        assert_eq!(server.with(|record| record.most_standing), 1);
+    };
+    // The deadline of the caller goes before the bound of the close.
+    let impatient = async {
+        let server = Server::new(Step::AtOnce, Step::Never);
+        let pool = Pool::new(&handle, Limits { wait: Duration::from_secs(1), ..patient(1) }, server.clone());
+        drop(take(&handle, &pool).await);
+        server.restart();
+        let refused = within_patience(&handle, "the deadline", pool.take()).await;
+        assert_eq!(refused.err(), Some(TakeError::TimedOut));
+        assert_eq!(server.with(|record| record.standing), 1);
+        server.until(&handle, "the bound", |server| server.with(|record| record.standing) == 0).await;
+        assert_eq!(take(&handle, &pool).await.number, 1);
+    };
+    let closed = async {
+        let server = Server::new(Step::AtOnce, Step::Never);
+        let pool = Pool::new(&handle, patient(1), server.clone());
+        drop(take(&handle, &pool).await);
+        let start = Instant::now();
+        within_patience(&handle, "the end of the pool", pool.close()).await;
+        assert!(start.elapsed() >= Duration::from_secs(CLOSE_SECONDS));
+        assert_eq!(server.with(|record| record.standing), 0);
+    };
+    join(join(given_back, handed_on), join(impatient, closed)).await;
+}
+
+async fn extreme_limits(handle: Handle) {
+    let short = Duration::from_millis(50);
+    let server = Server::new(Step::AtOnce, Step::AtOnce);
+    let pool = Pool::new(&handle, Limits { wait: short, ..patient(0) }, server.clone());
+    let refused = within_patience(&handle, "the deadline", pool.take()).await;
+    assert_eq!((refused.err(), server.with(|record| record.opened)), (Some(TakeError::TimedOut), 0));
+
+    // Without a wait there is what comes at once, and nothing else.
+    let pool = Pool::new(&handle, Limits { wait: Duration::ZERO, ..patient(1) }, server.clone());
+    let held = pool.take().await.unwrap();
+    assert_eq!(pool.take().await.err(), Some(TakeError::TimedOut));
+    drop(held);
+    assert!(pool.take().await.is_ok());
+
+    let far = patience() * 1000;
+    let endless = Limits { idle: usize::MAX, ..patient(usize::MAX) };
+    for limits in [endless, Limits { wait: far, life: far, idle_time: far, ..endless }] {
+        let pool = Pool::new(&handle, limits, server.clone());
+        let number = take(&handle, &pool).await.number;
+        assert_eq!(take(&handle, &pool).await.number, number);
+    }
+
+    // With none idle, or none for longer than a moment, a connection ends as it comes back.
+    let none_idle = Limits { idle: 0, ..patient(1) };
+    let lent_once = Limits { life: Duration::ZERO, ..patient(1) };
+    let never_idle = Limits { idle_time: Duration::ZERO, ..patient(1) };
+    for limits in [none_idle, lent_once, never_idle] {
+        let server = Server::new(Step::AtOnce, Step::AtOnce);
+        let pool = Pool::new(&handle, limits, server.clone());
+        for number in 0..3 {
+            assert_eq!(take(&handle, &pool).await.number, number);
+        }
+        server.until(&handle, "the last close", |server| server.closed() == [0, 1, 2]).await;
+    }
+}

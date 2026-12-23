@@ -1,0 +1,197 @@
+#![dialect(Rust)]
+
+//! What every handle, lease, and task of one pool stands on: the ledger behind its lock, and the one place that carries
+//! out what the ledger decides.
+//!
+//! The lock never leaves this module, and it is held for a change of the ledger alone. The manager is called, a caller
+//! is woken, and a connection or a caller is dropped only after it, since each of them may come back here.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use beasync::sync::{oneshot, Semaphore};
+use beasync::time::timeout;
+use beasync::Handle;
+
+use crate::error::TakeError;
+use crate::ledger::{Aged, Grant, Ledger, Moves};
+use crate::limits::Limits;
+use crate::manager::Manager;
+
+/// How long a connection may take to close before its call is dropped.
+const CLOSE_SECONDS: u64 = 5;
+
+/// How a caller in the line learns of its turn. Dropped without a lease, it tells that the pool is closed.
+type Waiter<M> = oneshot::Sender<Lease<M>>;
+
+type PoolLedger<M> = Ledger<Waiter<M>, <M as Manager>::Connection>;
+type PoolMoves<M> = Moves<Waiter<M>, <M as Manager>::Connection>;
+
+pub(crate) struct Shared<M: Manager> {
+    pub(crate) handle: Handle,
+    pub(crate) limits: Limits,
+    manager: M,
+    began: Instant,
+    books: Mutex<Books<M>>,
+    /// Gets a permit when an idle connection ends before the retiring task looks next. Closed, it ends that task.
+    pub(crate) sooner: Arc<Semaphore>,
+    /// Closed with the pool. It never has a permit, nor has the next one, so whoever waits for one waits for the close.
+    pub(crate) closed: Semaphore,
+    /// Closed once the pool is closed and its last connection is gone.
+    pub(crate) gone: Semaphore,
+}
+
+struct Books<M: Manager> {
+    ledger: PoolLedger<M>,
+    /// When the retiring task looks next at the latest, or `Duration::MAX` for never.
+    looks_at: Duration,
+}
+
+impl<M: Manager> Shared<M> {
+    #[unconfined]
+    pub(crate) fn new(handle: &Handle, limits: Limits, manager: M) -> Shared<M> {
+        Shared {
+            handle: handle.clone(),
+            limits,
+            manager,
+            began: Instant::now(),
+            books: Mutex::new(Books { ledger: Ledger::new(limits), looks_at: Duration::MAX }),
+            sooner: Arc::new(Semaphore::new(0)),
+            closed: Semaphore::new(0),
+            gone: Semaphore::new(0),
+        }
+    }
+
+    /// Makes one change of the ledger at the present time, and carries out what follows from it. `change` runs under
+    /// the lock, so it does nothing else, and hands out through its output what is to be dropped.
+    #[unconfined]
+    pub(crate) fn update<T>(
+        self: &Arc<Self>,
+        change: impl FnOnce(&mut PoolLedger<M>, Duration) -> (T, PoolMoves<M>),
+    ) -> T {
+        let (output, moves, is_sooner, is_over) = {
+            let mut books = self.books.lock().unwrap();
+            let (output, moves) = change(&mut books.ledger, self.began.elapsed());
+            let end = books.ledger.next_end().unwrap_or(Duration::MAX);
+            let is_sooner = end < books.looks_at;
+            books.looks_at = books.looks_at.min(end);
+            (output, moves, is_sooner, books.ledger.is_over())
+        };
+        if is_sooner {
+            self.sooner.add_permits(1);
+        }
+        if is_over {
+            self.gone.close();
+        }
+        self.carry_out(moves);
+        output
+    }
+
+    /// Closes the idle connections whose time has come, and gives how long to wait for the next. `Duration::MAX` is for
+    /// ever.
+    #[unconfined]
+    pub(crate) fn retire(self: &Arc<Self>) -> Duration {
+        let (moves, pause) = {
+            let mut books = self.books.lock().unwrap();
+            let now = self.began.elapsed();
+            let moves = books.ledger.settle(now);
+            books.looks_at = books.ledger.next_end().unwrap_or(Duration::MAX);
+            (moves, books.looks_at.saturating_sub(now))
+        };
+        self.carry_out(moves);
+        pause
+    }
+
+    /// Ends the retiring task, and refuses the callers who have a place and no connection yet. Close the ledger first,
+    /// which refuses those in the line and those who come.
+    #[unconfined]
+    pub(crate) fn signal_close(&self) {
+        self.sooner.close();
+        self.closed.close();
+    }
+
+    #[unconfined]
+    fn carry_out(self: &Arc<Self>, moves: PoolMoves<M>) {
+        for (waiter, grant) in moves.grants {
+            let connection = match grant {
+                Grant::Idle(aged) => Some(aged),
+                Grant::Place => None,
+            };
+            // A caller that is gone gives the lease back, and its drop passes it on.
+            let _ = waiter.send(Lease { shared: self.clone(), connection });
+        }
+        for connection in moves.closing {
+            let lease = Lease { shared: self.clone(), connection: None };
+            self.handle.spawn(close_in_place(connection, lease));
+        }
+        // A refused caller wakes as its waiter drops.
+        drop(moves.refused);
+    }
+}
+
+/// One place under `Limits::connections`, with or without a connection in it. All that is granted travels as a lease,
+/// and its drop gives back what it holds. So nothing leaks, wherever its owner is dropped.
+pub(crate) struct Lease<M: Manager> {
+    shared: Arc<Shared<M>>,
+    connection: Option<Aged<M::Connection>>,
+}
+
+impl<M: Manager> Lease<M> {
+    /// Sees to it that the lease holds a good connection. One that broke while it lay idle is closed first, and a new
+    /// one is opened in its place, so the caller keeps its turn and the server never has one too many.
+    #[unconfined]
+    pub(crate) async fn fill(self) -> Result<Lease<M>, TakeError<M::Error>> {
+        let mut lease = self;
+        if lease.is_good() {
+            return Ok(lease);
+        }
+        if let Some(broken) = lease.connection.take() {
+            let handle = lease.shared.handle.clone();
+            // A task of its own closes it to the end, also where this caller is dropped meanwhile.
+            let closing = handle.spawn(close_in_place(broken.connection, lease));
+            lease = closing.await.map_err(|_| TakeError::Closed)?;
+        }
+        let connection = lease.shared.manager.open().await.map_err(TakeError::Open)?;
+        lease.connection = Some(Aged { connection, opened_at: lease.shared.began.elapsed() });
+        Ok(lease)
+    }
+
+    /// The connection, which is there from the end of `fill` on.
+    pub(crate) fn connection(&self) -> Option<&M::Connection> {
+        self.connection.as_ref().map(|aged| &aged.connection)
+    }
+
+    pub(crate) fn connection_mut(&mut self) -> Option<&mut M::Connection> {
+        self.connection.as_mut().map(|aged| &mut aged.connection)
+    }
+
+    #[unconfined]
+    fn is_good(&mut self) -> bool {
+        match &mut self.connection {
+            Some(aged) => self.shared.manager.is_good(&mut aged.connection),
+            None => false,
+        }
+    }
+}
+
+impl<M: Manager> Drop for Lease<M> {
+    #[unconfined]
+    fn drop(&mut self) {
+        let is_good = self.is_good();
+        let connection = self.connection.take();
+        self.shared.update(|ledger, now| match connection {
+            Some(aged) => ((), ledger.give_back(aged, is_good, now)),
+            None => ((), ledger.free_place(now)),
+        });
+    }
+}
+
+/// Closes a connection that has left the ledger, and gives back the lease of its place. The place is free once the
+/// lease drops, so it counts until the close ended or its time ran out. The connection comes first, so that it also
+/// drops first where the runtime has ended and this never runs.
+#[unconfined]
+async fn close_in_place<M: Manager>(connection: M::Connection, lease: Lease<M>) -> Lease<M> {
+    let closing = lease.shared.manager.close(connection);
+    let _ = timeout(&lease.shared.handle, Duration::from_secs(CLOSE_SECONDS), closing).await;
+    lease
+}
