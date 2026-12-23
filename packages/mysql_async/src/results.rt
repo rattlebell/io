@@ -21,14 +21,16 @@ impl<S: Socket> Session<S> {
         self.read_completion().await
     }
 
-    /// Runs `sql` with `values` and gives the rows of its first result. Those of a further one are left out.
+    /// Runs `sql` with `values` and gives the rows of its first result. Those of a further one are read and left out.
     ///
-    /// Rows that take more memory than `Settings::max_result_bytes` are `Error::ResultTooLarge`; `stream` has no such
-    /// bound.
+    /// Rows of the first result that take more memory than `Settings::max_result_bytes` are `Error::ResultTooLarge`;
+    /// `stream` has no such bound.
     #[unconfined]
     pub async fn fetch_all(&mut self, sql: &str, values: &[Value]) -> Result<Vec<Row>, Error> {
-        let results = self.fetch_results(sql, values).await?;
-        Ok(results.into_iter().next().map(|result| result.rows).unwrap_or_default())
+        let mut results = self.stream(sql, values).await?;
+        let rows = results.collect_rows(&mut 0).await?;
+        results.finish().await?;
+        Ok(rows)
     }
 
     /// Runs `sql` with `values` and gives the first row of its first result, or `None` where it has none. The others
@@ -67,7 +69,7 @@ impl<S: Socket> Session<S> {
     /// The bound of `fetch_results` holds here too.
     #[unconfined]
     pub async fn run_text(&mut self, statement: &str) -> Result<Vec<ResultSet>, Error> {
-        self.start(|machine| machine.query(statement)).await?;
+        self.start_text(statement).await?;
         Results::begin(self).await?.collect().await
     }
 
@@ -79,10 +81,16 @@ impl<S: Socket> Session<S> {
     pub async fn run_script(&mut self, script: &str) -> Result<(), ScriptError> {
         let statements = cut_statements(script).map_err(ScriptError::Unclosed)?;
         for (index, statement) in statements.into_iter().enumerate() {
-            let result = self.complete(|machine| machine.query(statement)).await;
+            let result = self.complete_text(statement).await;
             result.map_err(|error| ScriptError::Statement { number: index + 1, error })?;
         }
         Ok(())
+    }
+
+    #[unconfined]
+    async fn complete_text(&mut self, statement: &str) -> Result<Completion, Error> {
+        self.start_text(statement).await?;
+        self.read_completion().await
     }
 
     /// The warnings of the last statement, whose count its `Completion` has. The server keeps as many of them as its
@@ -91,26 +99,19 @@ impl<S: Socket> Session<S> {
     pub async fn warnings(&mut self) -> Result<Vec<Warning>, Error> {
         let results = self.run_text("SHOW WARNINGS").await?;
         let rows = results.into_iter().flat_map(|result| result.rows);
-        rows.map(|row| read_warning(row).ok_or_else(|| self.refuse_event())).collect()
+        rows.map(|row| read_warning(&row).ok_or_else(|| self.refuse_event())).collect()
     }
 }
 
 /// The level, the code, and the text of a row of `SHOW WARNINGS`.
-fn read_warning(row: Row) -> Option<Warning> {
-    let [level, code, message] = <[Value; 3]>::try_from(row.into_values()).ok()?;
-    let (Value::Text(level), Value::Text(message)) = (level, message) else { return None };
-    let level = match level.as_str() {
+fn read_warning(row: &Row) -> Option<Warning> {
+    let level = match row.get::<String>(0).ok()?.as_str() {
         "Note" => WarningLevel::Note,
         "Warning" => WarningLevel::Warning,
         "Error" => WarningLevel::Error,
         _ => return None,
     };
-    let code = match code {
-        Value::Int(code) => u16::try_from(code).ok()?,
-        Value::UInt(code) => u16::try_from(code).ok()?,
-        _ => return None,
-    };
-    Some(Warning { level, code, message })
+    Some(Warning { level, code: row.get(1).ok()?, message: row.get(2).ok()? })
 }
 
 /// A cursor over the results of one call of `Session::stream`: the rows of the first result, then those of the next one
@@ -195,29 +196,37 @@ impl<S: Socket> Results<'_, S> {
 
     #[unconfined]
     async fn collect(mut self) -> Result<Vec<ResultSet>, Error> {
-        let limit = self.session.max_result_bytes();
         let mut results = Vec::new();
         let mut size = 0;
         loop {
-            size += size_of_columns(&self.columns);
-            let mut rows = Vec::new();
-            while let Some(row) = self.next_row().await? {
-                size += row.size();
-                if size > limit {
-                    return Err(Error::ResultTooLarge { limit });
-                }
-                rows.push(row);
-            }
+            let rows = self.collect_rows(&mut size).await?;
             if let State::Ended(completion) = &self.state {
                 results.push(ResultSet { columns: self.columns.to_vec(), rows, completion: completion.clone() });
-            }
-            if size > limit {
-                return Err(Error::ResultTooLarge { limit });
             }
             if !self.next_result().await? {
                 return Ok(results);
             }
         }
+    }
+
+    /// The rows of the current result. `size` is the memory of the results collected before it, and has that of this
+    /// one after the call. All of them together are held to `Settings::max_result_bytes`.
+    #[unconfined]
+    async fn collect_rows(&mut self, size: &mut usize) -> Result<Vec<Row>, Error> {
+        let limit = self.session.max_result_bytes();
+        *size += size_of_columns(&self.columns);
+        let mut rows = Vec::new();
+        while let Some(row) = self.next_row().await? {
+            *size += row.size();
+            if *size > limit {
+                return Err(Error::ResultTooLarge { limit });
+            }
+            rows.push(row);
+        }
+        if *size > limit {
+            return Err(Error::ResultTooLarge { limit });
+        }
+        Ok(rows)
     }
 
     /// Reads up to the first row of the next result.

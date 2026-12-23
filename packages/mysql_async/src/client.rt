@@ -5,7 +5,6 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
-use std::time::Duration;
 
 use beasync::time::timeout;
 use beasync::Handle;
@@ -16,13 +15,13 @@ use rattlebell__tls_async::{read_roots, read_system_roots, ClientConfig, ServerN
 
 use crate::connection::Connection;
 use crate::error::{ConnectError, SetupError};
-use crate::login::log_in;
+use crate::login::{log_in, Protection, ServerProof};
 use crate::protocol::{KeySource, Login, PublicKey};
 use crate::session::{Bounds, Session};
-use crate::settings::{Password, ServerKey, Settings, SslMode, Trust};
+use crate::settings::{ServerKey, Settings, SslMode, Trust};
 
 /// The most bytes of the file of a server key. One of 8192 bits has about 1.5 KiB.
-const KEY_FILE_MAX: u64 = 64 * 1024;
+const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
 
 /// One server with one login. It opens connections by `connect`, and a `Pool` is made of it.
 ///
@@ -30,17 +29,11 @@ const KEY_FILE_MAX: u64 = 64 * 1024;
 pub struct Client<C> {
     handle: Handle,
     connector: C,
-    host: String,
-    port: u16,
+    pub(crate) settings: Settings,
+    // What was made of the settings once, for every connection.
     options: Options,
-    password: Password,
-    ssl_mode: SslMode,
     key: KeySource,
-    /// `None` for `SslMode::Disabled`.
-    tls: Option<(ClientConfig, ServerName)>,
-    connect_timeout: Duration,
-    bounds: Bounds,
-    ping_after: Duration,
+    protection: Protection,
 }
 
 impl<C: Connector> Client<C> {
@@ -52,43 +45,17 @@ impl<C: Connector> Client<C> {
     #[unconfined]
     pub fn new(handle: &Handle, connector: C, settings: Settings) -> Result<Client<C>, SetupError> {
         let options = options_of(&settings).map_err(|_| SetupError::NulByte)?;
-        let tls = match settings.ssl_mode {
-            SslMode::Disabled => None,
-            SslMode::Preferred | SslMode::Verified => {
-                let name = ServerName::parse(&settings.host).map_err(SetupError::Host)?;
-                Some((read_config(settings.trust)?, name))
-            }
+        let protection = match settings.ssl_mode {
+            SslMode::Disabled => Protection::Plain,
+            SslMode::Preferred => Protection::Preferred(read_proof(&settings)?),
+            SslMode::Verified => Protection::Verified(read_proof(&settings)?),
         };
-        Ok(Client {
-            handle: handle.clone(),
-            connector,
-            host: settings.host,
-            port: settings.port,
-            options,
-            password: settings.password,
-            ssl_mode: settings.ssl_mode,
-            key: read_key(settings.server_key)?,
-            tls,
-            connect_timeout: settings.connect_timeout,
-            bounds: Bounds {
-                answer_timeout: settings.answer_timeout,
-                statement_cache: settings.statement_cache,
-                max_result_bytes: settings.max_result_bytes,
-            },
-            ping_after: settings.ping_after,
-        })
+        let key = read_key(&settings.server_key)?;
+        Ok(Client { handle: handle.clone(), connector, settings, options, key, protection })
     }
 
     pub(crate) fn handle(&self) -> &Handle {
         &self.handle
-    }
-
-    pub(crate) fn connect_timeout(&self) -> Duration {
-        self.connect_timeout
-    }
-
-    pub(crate) fn ping_after(&self) -> Duration {
-        self.ping_after
     }
 
     /// Opens a connection within `Settings::connect_timeout`, logs in, and puts the session into the known state.
@@ -96,7 +63,7 @@ impl<C: Connector> Client<C> {
     /// A call that is dropped before it is ready closes what it opened.
     #[unconfined]
     pub async fn connect(&self) -> Result<Connection<C::Socket>, ConnectError> {
-        match timeout(&self.handle, self.connect_timeout, self.open()).await {
+        match timeout(&self.handle, self.settings.connect_timeout, self.open()).await {
             Ok(result) => result,
             Err(_) => Err(ConnectError::TimedOut),
         }
@@ -104,18 +71,23 @@ impl<C: Connector> Client<C> {
 
     #[unconfined]
     async fn open(&self) -> Result<Connection<C::Socket>, ConnectError> {
-        let most = self.connect_timeout;
-        let connecting = net::connect(&self.handle, &self.connector, &self.host, self.port, most);
+        let settings = &self.settings;
+        let most = settings.connect_timeout;
+        let connecting = net::connect(&self.handle, &self.connector, &settings.host, settings.port, most);
         let socket = connecting.await.map_err(ConnectError::Unreachable)?;
         let login = Login {
             options: self.options.clone(),
-            ssl_mode: self.ssl_mode,
-            password: self.password.clone(),
+            password: settings.password.clone(),
             key: self.key.clone(),
             seed: array().map_err(ConnectError::Random)?,
         };
-        let (link, accepted) = log_in(&self.handle, socket, login, self.tls.as_ref(), most).await?;
-        let mut session = Session::new(&self.handle, link, self.bounds);
+        let (link, accepted) = log_in(&self.handle, socket, login, &self.protection, most).await?;
+        let bounds = Bounds {
+            answer_timeout: settings.answer_timeout,
+            statement_cache: settings.statement_cache,
+            max_result_bytes: settings.max_result_bytes,
+        };
+        let mut session = Session::new(&self.handle, link, bounds);
         session.set_up().await.map_err(ConnectError::Failed)?;
         Ok(Connection::new(session, accepted))
     }
@@ -131,22 +103,23 @@ fn options_of(settings: &Settings) -> Result<Options, NulByte> {
 }
 
 #[unconfined]
-fn read_config(trust: Trust) -> Result<ClientConfig, SetupError> {
-    let anchors = match trust {
+fn read_proof(settings: &Settings) -> Result<ServerProof, SetupError> {
+    let name = ServerName::parse(&settings.host).map_err(SetupError::Host)?;
+    let anchors = match &settings.trust {
         Trust::System => read_system_roots().map_err(SetupError::Roots)?.anchors,
         Trust::File(path) => read_roots(path).map_err(SetupError::Roots)?.anchors,
-        Trust::Anchors(anchors) => anchors,
+        Trust::Anchors(anchors) => anchors.clone(),
     };
-    ClientConfig::new(anchors).map_err(SetupError::Config)
+    Ok(ServerProof { config: ClientConfig::new(anchors).map_err(SetupError::Config)?, name })
 }
 
 #[unconfined]
-fn read_key(key: ServerKey) -> Result<KeySource, SetupError> {
+fn read_key(key: &ServerKey) -> Result<KeySource, SetupError> {
     let pem = match key {
         ServerKey::Unused => return Ok(KeySource::None),
         ServerKey::Asked => return Ok(KeySource::Asked),
-        ServerKey::File(path) => read_key_file(&path).map_err(SetupError::KeyFile)?,
-        ServerKey::Pem(text) => text.into_bytes(),
+        ServerKey::File(path) => read_key_file(path).map_err(SetupError::KeyFile)?,
+        ServerKey::Pem(text) => text.as_bytes().to_vec(),
     };
     Ok(KeySource::Given(PublicKey::from_pem(&pem).map_err(SetupError::ServerKey)?))
 }
@@ -155,6 +128,6 @@ fn read_key(key: ServerKey) -> Result<KeySource, SetupError> {
 #[unconfined]
 fn read_key_file(path: &Path) -> io::Result<Vec<u8>> {
     let mut text = Vec::new();
-    File::open(path)?.take(KEY_FILE_MAX).read_to_end(&mut text)?;
+    File::open(path)?.take(MAX_KEY_FILE_BYTES).read_to_end(&mut text)?;
     Ok(text)
 }

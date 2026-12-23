@@ -115,12 +115,14 @@ pub enum Error {
         limit: usize,
     },
     /// The server has ended the transaction the statement belongs to: a deadlock rolled it back, or a statement such as
-    /// `CREATE TABLE` committed it. The statement was not sent, since it would have run outside of any transaction.
+    /// `CREATE TABLE` committed it. The statement was not sent, since it would have run outside of any transaction. For
+    /// `Transaction::rollback` it means that the rollback came too late to undo anything.
     TransactionLost,
     /// The server gave neither the lock nor an error, as MariaDB does for an empty name.
     LockRefused,
-    /// A reset found another database than the one of the login, which a `USE` selected and no reset takes back.
-    DatabaseChanged,
+    /// A reset found another database, role, or account than after the login. A `USE`, a `SET ROLE`, or a
+    /// `SET SESSION AUTHORIZATION` changed it, and no reset takes those back.
+    SessionChanged,
 }
 
 impl fmt::Display for Error {
@@ -139,7 +141,7 @@ impl fmt::Display for Error {
             Error::ResultTooLarge { limit } => write!(f, "the rows take more than {} bytes", limit),
             Error::TransactionLost => write!(f, "the server has ended the transaction before"),
             Error::LockRefused => write!(f, "the server refused the lock"),
-            Error::DatabaseChanged => write!(f, "the session has selected another database"),
+            Error::SessionChanged => write!(f, "the session has another database, role, or account than at its login"),
         }
     }
 }

@@ -14,7 +14,9 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
 
    **Differs:** a function that does IO, or calls one that does, is marked `#[unconfined]`, and no other is. The plain
    root keeps the rest of the crate confined, so the compiler itself holds a module without the mark to no IO. Every
-   function of `beasync` counts as IO, a clone of a `Handle` too.
+   function of `beasync` counts as IO, a clone of a `Handle` too. The verified build also counts a function that names a
+   type which holds a TLS stream or a `Handle`, though it does no IO, such as a method of `Session` in `mysql_async`
+   that takes `&mut self` and only sets a field. Where it asks for the mark, such a function has it.
 
    **Differs:** a trait here has methods that wait. Rattle makes a provided method final that is `async` or gives an
    `impl` type, so one that an implementer may have to override gives a boxed future, as `Socket::flush` of `net_async`

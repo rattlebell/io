@@ -22,9 +22,10 @@ use crate::error::ConnectError;
 /// pool.
 ///
 /// - No caller gets anything of the one before: a connection that comes back is reset as `Connection::reset` does it,
-///   and one whose reset fails is closed. That happens at once, so a transaction and a lock that were left open end
-///   when their holder gives the connection back, and not when the next one comes. In its reset a connection still
-///   counts under `PoolLimits::connections`.
+///   and one whose reset fails is closed, such as after a `USE`, a `SET ROLE`, or a `SET SESSION AUTHORIZATION`, which
+///   no reset takes back. That happens at once, so a transaction and a lock that were left open end when their holder
+///   gives the connection back, and not when the next one comes. In its reset a connection still counts under
+///   `PoolLimits::connections`.
 /// - A connection that lay idle for `Settings::ping_after` is asked for a sign of life before it is lent out.
 /// - Both have `Settings::connect_timeout`, since a new connection is there in that time.
 ///
@@ -54,7 +55,7 @@ impl<S: Socket> Pool<S> {
     #[unconfined]
     pub fn new<C: Connector<Socket = S>>(limits: Limits, client: Client<C>) -> Pool<S> {
         let handle = client.handle().clone();
-        let ping_after = client.ping_after();
+        let ping_after = client.settings.ping_after;
         let connections = pool_async::Pool::new(&handle, limits, Lifecycle { client });
         Pool { handle, wait: limits.wait, ping_after, connections: Arc::new(connections) }
     }
@@ -142,7 +143,7 @@ impl<C: Connector> ConnectionLifecycle for Lifecycle<C> {
         let connection = self.client.connect().await?;
         Ok(Kept {
             handle: self.client.handle().clone(),
-            most: self.client.connect_timeout(),
+            most: self.client.settings.connect_timeout,
             connection,
             is_fresh: true,
             answered_at: Instant::now(),
@@ -231,14 +232,12 @@ pub struct PooledConnection<S: 'static> {
 impl<S: 'static> Deref for PooledConnection<S> {
     type Target = Connection<S>;
 
-    #[unconfined]
     fn deref(&self) -> &Connection<S> {
         &self.lent.as_ref().unwrap().kept().connection
     }
 }
 
 impl<S: 'static> DerefMut for PooledConnection<S> {
-    #[unconfined]
     fn deref_mut(&mut self) -> &mut Connection<S> {
         &mut self.lent.as_mut().unwrap().kept_mut().connection
     }

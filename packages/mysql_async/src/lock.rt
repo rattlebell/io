@@ -5,11 +5,10 @@
 use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
-use rattlebell__mysql::{Event, Value};
 use rattlebell__net_async::Socket;
 
 use crate::error::Error;
-use crate::ledger::text_literal;
+use crate::ledger::{text_literal, LockAnswer};
 use crate::session::Session;
 use crate::transaction::{begin, Transaction, TransactionOptions};
 
@@ -45,34 +44,23 @@ pub(crate) async fn lock<'a, S: Socket>(
     // Where this call is dropped now, the session reads the answer, and releases what it gives.
     session.ledger().ask_lock(name);
     let most = Duration::from_secs(seconds).saturating_add(session.answer_timeout());
-    let answer = read_answer(session, most).await;
+    let row = session.read_first_row(most).await;
     session.ledger().end_ask();
-    match answer? {
-        Value::Int(1) => {
+    match LockAnswer::read(&row?) {
+        Some(LockAnswer::Given) => {
             let lock = NamedLock { session, name: Some(String::from(name)) };
             lock.session.read_completion().await?;
             Ok(Some(lock))
         }
-        Value::Int(0) => {
+        Some(LockAnswer::Held) => {
             session.read_completion().await?;
             Ok(None)
         }
-        Value::Null => {
+        Some(LockAnswer::Refused) => {
             session.read_completion().await?;
             Err(Error::LockRefused)
         }
-        _ => Err(session.refuse_event()),
-    }
-}
-
-/// The value of the one row the server gives once it has decided, within `most`.
-#[unconfined]
-async fn read_answer<S: Socket>(session: &mut Session<S>, most: Duration) -> Result<Value, Error> {
-    let Event::Columns(_) = session.next_event_within(most).await? else { return Err(session.refuse_event()) };
-    let Event::Row(values) = session.next_event_within(most).await? else { return Err(session.refuse_event()) };
-    match <[Value; 1]>::try_from(values) {
-        Ok([value]) => Ok(value),
-        Err(_) => Err(session.refuse_event()),
+        None => Err(session.refuse_event()),
     }
 }
 

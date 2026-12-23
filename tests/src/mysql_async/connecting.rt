@@ -8,239 +8,203 @@ use rattlebell__mysql_async::session_state::KNOWN_STATE;
 use rattlebell__mysql_async::{Client, ConnectError, Error, ProtocolError, Settings, SetupError, SslMode, Trust};
 use rattlebell__tls_async::pem::parse_roots;
 
-use super::server::{error, ok, switch, Answer, Server, NONCE};
+use super::server::{error, is_protocol, ok, reset_log, switch, Answer, Server, FAST_PATH, FULL_PATH, IDENTITY, NONCE};
 use crate::certificates::STRANGER;
-use crate::runtime::{run_on_runtime, within_patience};
-
-/// The packet by which `caching_sha2_password` says that it knows the password.
-const FAST_PATH: [u8; 2] = [1, 3];
-/// The packet by which it asks for the password itself.
-const FULL_PATH: [u8; 2] = [1, 4];
+use crate::runtime::run_on_runtime;
 
 /// What `mysql_native_password` answers for the password `open sesame` to `NONCE`: SHA1(password) XOR SHA1(nonce,
 /// SHA1(SHA1(password))), made once by python3 `hashlib`.
-const NATIVE_ANSWER: [u8; 20] = [
+const NATIVE_ANSWER: &[u8] = &[
     0x56, 0xa3, 0x3b, 0x30, 0xa8, 0x12, 0xb9, 0x66, 0x5d, 0xb3, 0x6e, 0xdc, 0x36, 0xad, 0x01, 0x3e, 0x35, 0xa6, 0x2c,
     0xe1,
 ];
 
 pub fn run() {
-    known_state();
-    modes_of_tls();
-    server_that_does_not_prove_itself();
-    password_over_tls();
-    password_stays_here_without_tls();
-    change_of_the_method();
-    refusals();
-    hostile_logins();
-    deadline();
-    setup();
+    run_on_runtime(known_state);
+    run_on_runtime(modes_of_tls);
+    run_on_runtime(server_that_does_not_prove_itself);
+    run_on_runtime(password_over_tls);
+    run_on_runtime(password_stays_here_without_tls);
+    run_on_runtime(change_of_the_method);
+    run_on_runtime(refusals);
+    run_on_runtime(hostile_logins);
+    run_on_runtime(deadline);
+    run_on_runtime(setup);
 }
 
 /// Each session starts in the known state, whatever the server is set to.
-fn known_state() {
-    run_on_runtime(|handle| async move {
-        let server = Server::new();
-        let client = server.client(&handle, Server::settings());
-        let mut connection = client.connect().await.unwrap();
-        assert_eq!(connection.server_version(), "8.4.13");
-        assert_eq!(connection.connection_id(), 25);
-        let set_up = [format!("query {}", KNOWN_STATE), String::from("query SELECT DATABASE()")];
-        assert_eq!(server.take_log(), set_up);
-        assert!(connection.fetch_first("SELECT 1", &[]).await.unwrap().is_none());
-    });
+async fn known_state(handle: Handle) {
+    let server = Server::new();
+    let client = server.client(&handle, Server::settings());
+    let mut connection = client.connect().await.unwrap();
+    assert_eq!(connection.server_version(), "8.4.13");
+    assert_eq!(connection.connection_id(), 25);
+    assert_eq!(server.take_log(), reset_log()[1..]);
+    assert!(connection.fetch_first("SELECT 1", &[]).await.unwrap().is_none());
 }
 
 /// Which modes come through, to a server with TLS and to one without, and whether the login went over TLS.
-fn modes_of_tls() {
-    run_on_runtime(|handle| async move {
-        for (mode, over_tls, over_plain) in [
-            (SslMode::Disabled, Some(false), Some(false)),
-            (SslMode::Preferred, Some(true), Some(false)),
-            (SslMode::Verified, Some(true), None),
-        ] {
-            for (server, expected) in [(Server::new(), over_tls), (Server::plain(), over_plain)] {
-                let result = try_connect(&handle, &server, with_mode(mode)).await;
-                match (expected, result) {
-                    (Some(is_protected), Ok(())) => {
-                        // The bit by which the login says that it runs over TLS.
-                        assert_eq!(server.logins()[0][1] & 0x08 != 0, is_protected, "{:?}", mode);
-                    }
-                    (None, Err(ConnectError::TlsUnavailable)) => assert!(server.logins().is_empty()),
-                    (_, other) => panic!("{:?}: {:?}", mode, other),
+async fn modes_of_tls(handle: Handle) {
+    for (mode, over_tls, over_plain) in [
+        (SslMode::Disabled, Some(false), Some(false)),
+        (SslMode::Preferred, Some(true), Some(false)),
+        (SslMode::Verified, Some(true), None),
+    ] {
+        for (server, expected) in [(Server::new(), over_tls), (Server::plain(), over_plain)] {
+            let result = server.try_connect(&handle, Server::settings_with(mode)).await;
+            match (expected, result) {
+                (Some(is_protected), Ok(())) => {
+                    // The bit by which the login says that it runs over TLS.
+                    assert_eq!(server.logins()[0][1] & 0x08 != 0, is_protected, "{:?}", mode);
                 }
+                (None, Err(ConnectError::TlsUnavailable)) => assert!(server.logins().is_empty()),
+                (_, other) => panic!("{:?}: {:?}", mode, other),
             }
         }
-    });
+    }
 }
 
 /// A server with TLS and a certificate of nobody gets no login, also where TLS is only preferred.
-fn server_that_does_not_prove_itself() {
-    run_on_runtime(|handle| async move {
-        for mode in [SslMode::Preferred, SslMode::Verified] {
-            let server = Server::new();
-            let mut settings = with_mode(mode);
-            settings.trust = Trust::Anchors(parse_roots(STRANGER.as_bytes()).anchors);
-            assert!(matches!(try_connect(&handle, &server, settings).await, Err(ConnectError::Tls(_))));
-            assert!(server.logins().is_empty());
-        }
-    });
+async fn server_that_does_not_prove_itself(handle: Handle) {
+    for mode in [SslMode::Preferred, SslMode::Verified] {
+        let server = Server::new();
+        let mut settings = Server::settings_with(mode);
+        settings.trust = Trust::Anchors(parse_roots(STRANGER.as_bytes()).anchors);
+        assert!(matches!(server.try_connect(&handle, settings).await, Err(ConnectError::Tls(_))));
+        assert!(server.logins().is_empty());
+    }
 }
 
-fn password_over_tls() {
-    run_on_runtime(|handle| async move {
-        let server = Server::new();
-        server.takes_login(|before, _| if before == 0 { vec![FULL_PATH.to_vec()] } else { vec![ok(0)] });
-        try_connect(&handle, &server, with_password(SslMode::Verified)).await.unwrap();
-        assert_eq!(server.logins()[1], b"open sesame\0");
-    });
+async fn password_over_tls(handle: Handle) {
+    let server = Server::new();
+    server.asks_for_password();
+    server.try_connect(&handle, with_password(SslMode::Verified)).await.unwrap();
+    assert_eq!(server.logins()[1], b"open sesame\0");
 }
 
 /// Nothing that holds the password leaves for a server without TLS, whatever that one asks for.
-fn password_stays_here_without_tls() {
-    run_on_runtime(|handle| async move {
-        let server = Server::plain();
-        server.takes_login(|_, _| vec![FULL_PATH.to_vec()]);
-        for mode in [SslMode::Disabled, SslMode::Preferred] {
-            let result = try_connect(&handle, &server, with_password(mode)).await;
-            assert!(matches!(result, Err(ConnectError::PasswordNeedsTls)));
-        }
-        server.takes_login(|_, _| vec![FAST_PATH.to_vec(), ok(0)]);
-        try_connect(&handle, &server, with_password(SslMode::Disabled)).await.unwrap();
-        assert_eq!(server.logins().len(), 3);
-        for packet in server.logins() {
-            assert!(!packet.windows(6).any(|window| window == b"sesame"));
-        }
-    });
+async fn password_stays_here_without_tls(handle: Handle) {
+    let server = Server::plain();
+    server.takes_login(|_, _| vec![FULL_PATH.to_vec()]);
+    for (mode, packets) in [(SslMode::Disabled, 1), (SslMode::Preferred, 2)] {
+        let result = server.try_connect(&handle, with_password(mode)).await;
+        assert!(matches!(result, Err(ConnectError::PasswordNeedsTls)), "{:?}", result);
+        // One packet for each login, and none behind it.
+        server.wait_for(&handle, "end").await;
+        server.take_log();
+        assert_eq!(server.logins().len(), packets);
+    }
+    server.takes_login(|_, _| vec![FAST_PATH.to_vec(), ok()]);
+    server.try_connect(&handle, with_password(SslMode::Disabled)).await.unwrap();
+    assert_eq!(server.logins().len(), 3);
+    // What a login under a key encrypts is the password XORed with the nonce.
+    let masked: Vec<u8> = b"open sesame".iter().zip(NONCE).map(|(byte, mask)| byte ^ mask).collect();
+    for packet in server.logins() {
+        assert!(!packet.windows(6).any(|window| window == b"sesame"));
+        assert!(!packet.windows(masked.len()).any(|window| window == masked));
+    }
 }
 
-fn change_of_the_method() {
-    run_on_runtime(|handle| async move {
-        for server in [Server::new(), Server::plain()] {
-            server.takes_login(|before, _| {
-                vec![if before == 0 { switch("mysql_native_password", NONCE) } else { ok(0) }]
-            });
-            try_connect(&handle, &server, with_password(SslMode::Preferred)).await.unwrap();
-            assert_eq!(server.logins()[1], NATIVE_ANSWER);
-        }
-        let server = Server::new();
-        let name = "x".repeat(100);
-        server.takes_login(move |_, _| vec![switch(&name, NONCE)]);
-        match try_connect(&handle, &server, Server::settings()).await {
-            Err(ConnectError::UnsupportedAuthentication { method }) => assert_eq!(method, "x".repeat(64)),
-            other => panic!("{:?}", other),
-        }
-    });
+async fn change_of_the_method(handle: Handle) {
+    for server in [Server::new(), Server::plain()] {
+        server.takes_login(|before, _| vec![if before == 0 { switch("mysql_native_password", NONCE) } else { ok() }]);
+        server.try_connect(&handle, with_password(SslMode::Preferred)).await.unwrap();
+        assert_eq!(server.logins()[1], NATIVE_ANSWER);
+    }
+    let server = Server::new();
+    let name = "x".repeat(100);
+    server.takes_login(move |_, _| vec![switch(&name, NONCE)]);
+    match server.try_connect(&handle, Server::settings()).await {
+        Err(ConnectError::UnsupportedAuthentication { method }) => assert_eq!(method, "x".repeat(64)),
+        other => panic!("{:?}", other),
+    }
 }
 
 /// The text of a server is asked for by name, and no other text shows it.
-fn refusals() {
-    run_on_runtime(|handle| async move {
-        for server in [Server::new(), Server::plain()] {
-            server.takes_login(|_, _| vec![error(1045, "28000", "Access denied for user 'app'")]);
-            match try_connect(&handle, &server, with_password(SslMode::Preferred)).await {
-                Err(error) => {
-                    let text = format!("{} {:?}", error, error);
-                    assert!(text.contains("1045") && text.contains("28000") && !text.contains("denied"), "{}", text);
-                    let ConnectError::Refused(error) = error else { panic!("{:?}", error) };
-                    assert_eq!((error.code, error.sql_state.as_str()), (1045, "28000"));
-                    assert_eq!(error.message, "Access denied for user 'app'");
-                }
-                Ok(()) => panic!("no refusal"),
+async fn refusals(handle: Handle) {
+    for server in [Server::new(), Server::plain()] {
+        server.takes_login(|_, _| vec![error(1045, "28000", "Access denied for user 'app'")]);
+        match server.try_connect(&handle, with_password(SslMode::Preferred)).await {
+            Err(error) => {
+                let text = format!("{} {:?}", error, error);
+                assert!(text.contains("1045") && text.contains("28000") && !text.contains("denied"), "{}", text);
+                let ConnectError::Refused(error) = error else { panic!("{:?}", error) };
+                assert_eq!((error.code, error.sql_state.as_str()), (1045, "28000"));
+                assert_eq!(error.message, "Access denied for user 'app'");
             }
+            Ok(()) => panic!("no refusal"),
         }
+    }
+    let server = Server::new();
+    server.answers(KNOWN_STATE, Answer::Fails(1231, "42000", "no such mode"));
+    let result = server.try_connect(&handle, Server::settings()).await;
+    assert!(matches!(result, Err(ConnectError::Failed(Error::EndedByServer(error))) if error.code == 1231));
+}
+
+async fn hostile_logins(handle: Handle) {
+    // Bytes before TLS, which may be those of someone on the way. The ones that come after the greeting was read are no
+    // record of TLS.
+    for mode in [SslMode::Preferred, SslMode::Verified] {
         let server = Server::new();
-        server.answers(KNOWN_STATE, Answer::Fails(1231, "42000", "no such mode"));
-        let result = try_connect(&handle, &server, Server::settings()).await;
-        assert!(matches!(result, Err(ConnectError::Failed(Error::EndedByServer(error))) if error.code == 1231));
-    });
+        server.sends_behind_greeting(&[7, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0]);
+        let result = server.try_connect(&handle, Server::settings_with(mode)).await;
+        let is_refused_by_tls = matches!(result, Err(ConnectError::Tls(_)));
+        assert!(is_refused_by_tls || is_protocol(&result, ProtocolError::PlainBytesBeforeTls), "{:?}", result);
+        assert!(server.logins().is_empty());
+    }
+    // A packet that would grow and grow.
+    let server = Server::plain();
+    server.sends_behind_greeting(&[0xff, 0xff, 0xff, 2]);
+    let result = server.try_connect(&handle, Server::settings_with(SslMode::Disabled)).await;
+    assert!(is_protocol(&result, ProtocolError::PacketTooLarge { limit: 65536 }), "{:?}", result);
+    // Answers that are none, on both ways.
+    for (server, mode) in [(Server::new(), SslMode::Verified), (Server::plain(), SslMode::Disabled)] {
+        for answer in [vec![], vec![1], vec![1, 9], vec![7, 7, 7]] {
+            server.takes_login(move |_, _| vec![answer.clone()]);
+            let result = server.try_connect(&handle, Server::settings_with(mode)).await;
+            assert!(is_protocol(&result, ProtocolError::UnexpectedPacket), "{:?}", result);
+        }
+    }
+    // More than was asked for, behind the end of a login.
+    for (server, mode) in [(Server::new(), SslMode::Verified), (Server::plain(), SslMode::Disabled)] {
+        server.takes_login(|_, _| vec![ok(), ok()]);
+        let result = server.try_connect(&handle, Server::settings_with(mode)).await;
+        assert!(matches!(result, Err(ConnectError::Failed(Error::Protocol(_)))), "{:?}", result);
+    }
 }
 
-fn hostile_logins() {
-    run_on_runtime(|handle| async move {
-        // Bytes before TLS, which may be those of someone on the way. The ones that come after the greeting was read
-        // are no record of TLS.
-        for mode in [SslMode::Preferred, SslMode::Verified] {
-            let server = Server::new();
-            server.sends_behind_greeting(&[7, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0]);
-            let result = try_connect(&handle, &server, with_mode(mode)).await;
-            let is_refused_by_tls = matches!(result, Err(ConnectError::Tls(_)));
-            assert!(is_refused_by_tls || is_protocol(&result, ProtocolError::PlainBytesBeforeTls), "{:?}", result);
-            assert!(server.logins().is_empty());
-        }
-        // A packet that would grow and grow.
-        let server = Server::plain();
-        server.sends_behind_greeting(&[0xff, 0xff, 0xff, 2]);
-        let result = try_connect(&handle, &server, with_mode(SslMode::Disabled)).await;
-        assert!(is_protocol(&result, ProtocolError::PacketTooLarge { limit: 65536 }), "{:?}", result);
-        // Answers that are none, on both ways.
-        for (server, mode) in [(Server::new(), SslMode::Verified), (Server::plain(), SslMode::Disabled)] {
-            for answer in [vec![], vec![1], vec![1, 9], vec![7, 7, 7]] {
-                server.takes_login(move |_, _| vec![answer.clone()]);
-                let result = try_connect(&handle, &server, with_mode(mode)).await;
-                assert!(is_protocol(&result, ProtocolError::UnexpectedPacket), "{:?}", result);
-            }
-        }
-        // More than was asked for, behind the end of a login.
-        for (server, mode) in [(Server::new(), SslMode::Verified), (Server::plain(), SslMode::Disabled)] {
-            server.takes_login(|_, _| vec![ok(0), ok(0)]);
-            let result = try_connect(&handle, &server, with_mode(mode)).await;
-            assert!(matches!(result, Err(ConnectError::Failed(Error::Protocol(_)))), "{:?}", result);
-        }
-    });
+async fn deadline(handle: Handle) {
+    // The login that is never answered, and the first statement.
+    let silent_login = Server::new();
+    silent_login.takes_login(|_, _| Vec::new());
+    let silent_session = Server::plain();
+    silent_session.answers(IDENTITY, Answer::Silence);
+    for (server, mode) in [(silent_login, SslMode::Verified), (silent_session, SslMode::Disabled)] {
+        let mut settings = Server::settings_with(mode);
+        settings.connect_timeout = Duration::from_millis(50);
+        assert!(matches!(server.try_connect(&handle, settings).await, Err(ConnectError::TimedOut)));
+    }
 }
 
-fn deadline() {
-    run_on_runtime(|handle| async move {
-        // The login that is never answered, and the first statement.
-        let silent_login = Server::new();
-        silent_login.takes_login(|_, _| Vec::new());
-        let silent_session = Server::plain();
-        silent_session.answers("SELECT DATABASE()", Answer::Silence);
-        for (server, mode) in [(silent_login, SslMode::Verified), (silent_session, SslMode::Disabled)] {
-            let mut settings = with_mode(mode);
-            settings.connect_timeout = Duration::from_millis(50);
-            assert!(matches!(try_connect(&handle, &server, settings).await, Err(ConnectError::TimedOut)));
-        }
-    });
-}
-
-fn setup() {
-    run_on_runtime(|handle| async move {
-        let set_up = |settings: Settings| Client::new(&handle, Server::new(), settings).err();
-        let mut settings = Server::settings();
-        settings.database = Some(String::from("a\0b"));
-        assert!(matches!(set_up(settings), Some(SetupError::NulByte)));
-        let mut settings = Server::settings();
-        settings.trust = Trust::File(PathBuf::from("/nowhere/ca.pem"));
-        assert!(matches!(set_up(settings), Some(SetupError::Roots(_))));
-        let mut settings = Server::settings();
-        settings.host = String::from("no host");
-        assert!(matches!(set_up(settings), Some(SetupError::Host(_))));
-        // Without TLS nothing of it is read.
-        let mut settings = with_mode(SslMode::Disabled);
-        settings.trust = Trust::File(PathBuf::from("/nowhere/ca.pem"));
-        assert!(set_up(settings).is_none());
-    });
-}
-
-fn with_mode(mode: SslMode) -> Settings {
+async fn setup(handle: Handle) {
+    let set_up = |settings: Settings| Client::new(&handle, Server::new(), settings).err();
     let mut settings = Server::settings();
-    settings.ssl_mode = mode;
-    settings
+    settings.database = Some(String::from("a\0b"));
+    assert!(matches!(set_up(settings), Some(SetupError::NulByte)));
+    let mut settings = Server::settings();
+    settings.trust = Trust::File(PathBuf::from("/nowhere/ca.pem"));
+    assert!(matches!(set_up(settings), Some(SetupError::Roots(_))));
+    let mut settings = Server::settings();
+    settings.host = String::from("no host");
+    assert!(matches!(set_up(settings), Some(SetupError::Host(_))));
+    // Without TLS nothing of it is read.
+    let mut settings = Server::settings_with(SslMode::Disabled);
+    settings.trust = Trust::File(PathBuf::from("/nowhere/ca.pem"));
+    assert!(set_up(settings).is_none());
 }
 
 fn with_password(mode: SslMode) -> Settings {
-    let mut settings = with_mode(mode);
+    let mut settings = Server::settings_with(mode);
     settings.password = "open sesame".into();
     settings
-}
-
-async fn try_connect(handle: &Handle, server: &Server, settings: Settings) -> Result<(), ConnectError> {
-    let client = server.client(handle, settings);
-    within_patience(handle, "the end of a login", client.connect()).await.map(|_| ())
-}
-
-fn is_protocol(result: &Result<(), ConnectError>, expected: ProtocolError) -> bool {
-    matches!(result, Err(ConnectError::Failed(Error::Protocol(error))) if *error == expected)
 }

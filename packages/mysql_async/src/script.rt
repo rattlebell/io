@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
-//! Cuts the text of a script into its statements, as the client `mysql` does, since the server takes one statement at a
-//! time.
+//! What the text of a statement tells without the server: where it ends in a script, which is cut as the client `mysql`
+//! does it, since the server takes one statement at a time, and whether it changes how others are read.
 
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
@@ -9,7 +9,10 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 const DELIMITER_COMMAND: &str = "DELIMITER";
 /// The client keeps no more of a delimiter either. The bound also keeps the cut linear, since the delimiter is looked
 /// for at every byte.
-const MOST_DELIMITER_BYTES: usize = 15;
+const MAX_DELIMITER_BYTES: usize = 15;
+
+/// The mark that editors on Windows write at the start of a file in UTF-8.
+const BYTE_ORDER_MARK: char = '\u{feff}';
 
 /// A quote or a comment that has no end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -25,7 +28,8 @@ impl fmt::Display for Unclosed {
 }
 
 /// The statements of `script` in their order, each without its delimiter and without the blanks around it. Comments
-/// before and inside a statement stay in it. The last statement needs no delimiter.
+/// before and inside a statement stay in it. The last statement needs no delimiter. A byte order mark at the start of
+/// the script is left out.
 ///
 /// The delimiter is `;` until a line that starts with the word `DELIMITER`, in any case, sets it to the next word of
 /// that line. It cuts outside of quotes and comments alone:
@@ -56,6 +60,7 @@ impl fmt::Display for Unclosed {
 /// The backslash counts as in the SQL mode of a session that is in its known state. A script that sets
 /// `NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES` is cut by the same rules after it.
 pub fn cut_statements(script: &str) -> Result<Vec<&str>, Unclosed> {
+    let script = script.strip_prefix(BYTE_ORDER_MARK).unwrap_or(script);
     let bytes = script.as_bytes();
     let unclosed = |start: usize| Unclosed { line: 1 + bytes[..start].iter().filter(|byte| **byte == b'\n').count() };
     let mut statements = Vec::new();
@@ -77,7 +82,7 @@ pub fn cut_statements(script: &str) -> Result<Vec<&str>, Unclosed> {
             index += 1;
             continue;
         }
-        if is_blank(byte) {
+        if is_blank(char::from(byte)) {
             index += 1;
             continue;
         }
@@ -103,7 +108,7 @@ pub fn cut_statements(script: &str) -> Result<Vec<&str>, Unclosed> {
             index = end_of_quote(bytes, index).ok_or_else(|| unclosed(index))?;
         } else if starts_line_comment(rest) {
             index = end_of_line(bytes, index);
-        } else if rest.starts_with(b"/*!") || rest.starts_with(b"/*M!") {
+        } else if starts_run_comment(rest) {
             has_text = true;
             run_comment = run_comment.or(Some(index));
             // Past the mark, so that its `*` starts no end.
@@ -127,18 +132,58 @@ pub fn cut_statements(script: &str) -> Result<Vec<&str>, Unclosed> {
     Ok(statements)
 }
 
+/// Whether `statement` may change how the server reads a statement it has prepared before, so that each of those has to
+/// be prepared anew: whether its first word is `USE` or `SET`, in any case. The first word stands behind blanks and
+/// comments, by the rules of `cut_statements`. A leading `/*! … */` or `/*M! … */` counts as well, whatever it holds,
+/// since the server may run that.
+///
+/// It sees no change inside of another statement, such as an `EXECUTE IMMEDIATE` of MariaDB.
+pub fn outdates_prepared(statement: &str) -> bool {
+    let bytes = statement.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let rest = &bytes[index..];
+        if is_blank(char::from(bytes[index])) {
+            index += 1;
+        } else if starts_line_comment(rest) {
+            index = end_of_line(bytes, index);
+        } else if starts_run_comment(rest) {
+            return true;
+        } else if rest.starts_with(b"/*") {
+            // The server refuses one without an end.
+            let Some(end) = end_of_comment(bytes, index) else { return false };
+            index = end;
+        } else {
+            return starts_with_word(rest, b"USE") || starts_with_word(rest, b"SET");
+        }
+    }
+    false
+}
+
+/// Whether `rest` starts with the keyword `word`, and not with a longer name.
+fn starts_with_word(rest: &[u8], word: &[u8]) -> bool {
+    let is_part_of_name = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(*byte, b'_' | b'$') || !byte.is_ascii();
+    rest.get(..word.len()).is_some_and(|start| start.eq_ignore_ascii_case(word))
+        && !rest.get(word.len()).is_some_and(is_part_of_name)
+}
+
 /// Whether `rest` starts with the word `DELIMITER`.
 fn starts_with_command(rest: &[u8]) -> bool {
     let length = DELIMITER_COMMAND.len();
     rest.len() >= length
         && rest[..length].eq_ignore_ascii_case(DELIMITER_COMMAND.as_bytes())
-        && rest.get(length).is_none_or(|byte| is_blank(*byte))
+        && rest.get(length).is_none_or(|byte| is_blank(char::from(*byte)))
 }
 
 /// The delimiter that `line`, which starts with the command, sets.
 fn read_delimiter(line: &str) -> Option<&str> {
-    let mut words = line.split(is_blank_char).filter(|word| !word.is_empty());
-    words.nth(1).filter(|word| word.len() <= MOST_DELIMITER_BYTES)
+    let mut words = line.split(is_blank).filter(|word| !word.is_empty());
+    words.nth(1).filter(|word| word.len() <= MAX_DELIMITER_BYTES)
+}
+
+/// Whether `rest` starts with a comment whose text the server may run.
+fn starts_run_comment(rest: &[u8]) -> bool {
+    rest.starts_with(b"/*!") || rest.starts_with(b"/*M!")
 }
 
 /// Whether `rest` starts with a comment that the line ends.
@@ -177,14 +222,10 @@ fn end_of_comment(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 fn trim_blanks(text: &str) -> &str {
-    text.trim_matches(is_blank_char)
+    text.trim_matches(is_blank)
 }
 
-/// Whether the server takes `byte` for a blank between words.
-fn is_blank(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t'..=b'\r')
-}
-
-fn is_blank_char(character: char) -> bool {
+/// Whether the server takes `character` for a blank between words.
+fn is_blank(character: char) -> bool {
     matches!(character, ' ' | '\t'..='\r')
 }

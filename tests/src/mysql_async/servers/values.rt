@@ -10,9 +10,9 @@ const TABLE: &str = "CREATE TEMPORARY TABLE kinds (
     words TEXT CHARACTER SET utf8mb4, document JSON
 )";
 
-pub async fn run(server: Server) {
+pub async fn run(server: &Server) {
     for mode in server.modes() {
-        there_and_back(&server, &mut server.connect(*mode).await).await;
+        there_and_back(server, &mut server.connect(*mode).await).await;
     }
 }
 

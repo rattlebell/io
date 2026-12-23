@@ -1,6 +1,7 @@
 //! The cut of a script into its statements.
 
-use rattlebell__mysql_async::script::{cut_statements, Unclosed};
+use rattlebell__mysql_async::script::{cut_statements, outdates_prepared, Unclosed};
+use rattlebell__rand::Xoshiro256StarStar;
 
 use crate::lawful::holds_laws;
 
@@ -13,6 +14,8 @@ pub fn run() {
     open_ends();
     generated_scripts();
     hostile_scripts();
+    byte_order_mark();
+    first_words();
     assert!(holds_laws(&Unclosed { line: 1 }, &Unclosed { line: 1 }, &Unclosed { line: 2 }));
 }
 
@@ -144,16 +147,6 @@ fn open_ends() {
     assert!(Unclosed { line: 7 }.to_string().contains("line 7"));
 }
 
-/// The numbers of a fixed generator, so that each run has the same scripts.
-struct Numbers(u64);
-
-impl Numbers {
-    fn below(&mut self, limit: usize) -> usize {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (self.0 >> 33) as usize % limit
-    }
-}
-
 /// Scripts made of pieces whose statements are known: nothing but blanks, comments on their own, and delimiters goes.
 fn generated_scripts() {
     let texts = [
@@ -173,27 +166,29 @@ fn generated_scripts() {
     let comments = ["/* ; // $$ ' */", "/*/ \" */", "-- ; // $$ `\n", "# ; // $$ '\n", "--\n", "/*+ ; */"];
     let delimiters = [";", "//", "$$", "€;"];
     let blanks = [" ", "\n", "\t", "\r\n"];
-    let mut numbers = Numbers(1);
+    // A fixed seed, so that a failure comes back.
+    let mut generator = Xoshiro256StarStar::from_seed(1);
+    let mut draw = move |below: usize| generator.in_range(0, below as u64).unwrap() as usize;
     let mut count = 0;
     for _ in 0..400 {
         let mut delimiter = ";";
         let mut script = String::new();
         let mut expected = Vec::new();
-        for _ in 0..numbers.below(8) {
-            if numbers.below(4) == 0 {
-                delimiter = delimiters[numbers.below(delimiters.len())];
+        for _ in 0..draw(8) {
+            if draw(4) == 0 {
+                delimiter = delimiters[draw(delimiters.len())];
                 script.push_str(&format!("\n DeLimiter {}\n", delimiter));
             }
             let mut piece = String::new();
             let mut has_text = false;
-            for _ in 0..numbers.below(6) {
-                if numbers.below(3) == 0 {
-                    piece.push_str(comments[numbers.below(comments.len())]);
+            for _ in 0..draw(6) {
+                if draw(3) == 0 {
+                    piece.push_str(comments[draw(comments.len())]);
                 } else {
-                    piece.push_str(texts[numbers.below(texts.len())]);
+                    piece.push_str(texts[draw(texts.len())]);
                     has_text = true;
                 }
-                piece.push_str(blanks[numbers.below(blanks.len())]);
+                piece.push_str(blanks[draw(blanks.len())]);
             }
             script.push_str(&piece);
             script.push_str(delimiter);
@@ -230,4 +225,68 @@ fn hostile_scripts() {
     let long = fill("a");
     assert_eq!(count(&format!("DELIMITER {}b\n{}", long, long)), Ok(1));
     assert_eq!(count(&format!("DELIMITER aaaaaaaaaaaaaab\n{}", long)), Ok(1));
+}
+
+/// Editors on Windows write it, and the client `mysql` skips it at the start of its input. Anywhere else it is text.
+fn byte_order_mark() {
+    let mark = char::from_u32(0xfeff).unwrap();
+    check(&format!("{}SELECT 1;", mark), &["SELECT 1"]);
+    check(&format!("{}DELIMITER //\nSELECT 1; SELECT 2//", mark), &["SELECT 1; SELECT 2"]);
+    check(&String::from(mark), &[]);
+    let second = format!("{}SELECT 1", mark);
+    check(&format!("{};{}", second, second), &["SELECT 1", second.as_str()]);
+    assert_eq!(cut_statements(&format!("{}\n'", mark)), Err(Unclosed { line: 2 }));
+}
+
+/// Behind which statements each kept one is prepared anew.
+fn first_words() {
+    let outdating = [
+        "USE shop",
+        "use`shop`",
+        "Set @a = 1",
+        "SET@a = 1",
+        "SET/**/ROLE reader",
+        "SET",
+        " \t\r\n\x0b\x0cSET ROLE reader",
+        "/* a */ # b\n-- c\n--\nUSE shop",
+        "/*/ USE */ USE shop",
+        "/*!80000 SET @a = 1 */",
+        "/* a */ /*M! SET @a = 1 */",
+        // What it holds is not read.
+        "/*!80000 SELECT 1 */",
+    ];
+    for statement in outdating {
+        assert!(outdates_prepared(statement), "{}", statement);
+    }
+    let others = [
+        "",
+        " ",
+        "SELECT 1",
+        "SELECT 'x'; USE shop",
+        "SELECT /*! 1 */",
+        "USER",
+        "SETS",
+        "set_1",
+        "USE$",
+        "SETä",
+        "SE",
+        "--SET @a = 1",
+        "-- SET @a = 1",
+        "# USE shop",
+        "/* USE shop */",
+        "/* USE shop",
+        "/*/ USE shop",
+        "(SET)",
+        "ä",
+    ];
+    for statement in others {
+        assert!(!outdates_prepared(statement), "{}", statement);
+    }
+    // Megabytes that take no more work than their length.
+    for piece in ["/**/", "#\n", "--\n", " "] {
+        let blanks = piece.repeat((1 << 21) / piece.len());
+        assert!(!outdates_prepared(&blanks));
+        assert!(outdates_prepared(&(blanks + "USE shop")));
+    }
+    assert!(!outdates_prepared(&"/*".repeat(1 << 20)));
 }

@@ -6,14 +6,13 @@
 
 use std::sync::Arc;
 
-use rattlebell__base64::decode;
 use rattlebell__modular::Modulus;
 use rattlebell__net_async::{write_all, Socket};
 use rattlebell__sha2::{Digest, Sha512};
 use rattlebell__tls_keys::{CipherSuite, HandshakeKeys, TrafficKeys, Transcript, TAG_LEN};
 use rattlebell__x25519::{PrivateKey, PublicKey};
 
-use crate::certificates::{EXPIRED, KEY, LOCAL, SERVER};
+use crate::certificates::{der, EXPIRED, KEY, LOCAL, SERVER};
 use crate::memory::MemorySocket;
 
 pub const CHANGE_CIPHER_SPEC: u8 = 20;
@@ -353,12 +352,6 @@ pub fn randoms_of(client_hello: &[u8]) -> [Vec<u8>; 3] {
 
 fn asks_for(client_hello: &[u8], name: &[u8]) -> bool {
     find_extension(client_hello, SERVER_NAME).is_some_and(|names| names.ends_with(name))
-}
-
-/// The bytes a PEM text holds.
-fn der(pem: &str) -> Vec<u8> {
-    let body: String = pem.lines().filter(|line| !line.starts_with("-----")).collect();
-    decode(&body).unwrap()
 }
 
 /// The Ed25519 signature of the server over the messages of `transcript_hash`, RFC 8446, 4.4.3, and RFC 8032, 5.1.6.

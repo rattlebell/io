@@ -3,151 +3,142 @@
 use std::mem::forget;
 use std::time::Duration;
 
-use rattlebell__mysql_async::{Connection, Error, Isolation, TransactionOptions, Value};
+use beasync::Handle;
+use rattlebell__mysql_async::{Connection, Error, Isolation, TransactionOptions};
 
-use super::dropping::run_for;
-use super::server::{Answer, Server};
+use super::server::{check_next, rows_of, Answer, Server};
 use crate::lawful::holds_laws;
 use crate::memory::MemorySocket;
-use crate::runtime::{poll_once, run_on_runtime, wait_until, within_patience};
+use crate::runtime::{poll_once, run_for, run_on_runtime, wait_until, within_patience};
 
 pub fn run() {
-    options();
-    ends();
-    savepoints();
-    rollback_that_leaves_at_once();
-    calls_dropped_anywhere();
-    forgotten_guards();
-    transaction_the_server_ended();
-    savepoint_that_fails();
-    rollback_that_fails();
+    run_on_runtime(options);
+    run_on_runtime(ends);
+    run_on_runtime(savepoints);
+    run_on_runtime(rollback_that_leaves_at_once);
+    run_on_runtime(calls_dropped_anywhere);
+    run_on_runtime(forgotten_guards);
+    run_on_runtime(transaction_the_server_ended);
+    run_on_runtime(rollback_that_comes_too_late);
+    run_on_runtime(rollback_behind_an_error);
+    run_on_runtime(rollback_dropped_anywhere);
+    run_on_runtime(savepoint_that_fails);
+    run_on_runtime(rollback_that_fails);
 }
 
-fn options() {
-    run_on_runtime(|handle| async move {
-        let server = Server::new();
-        let mut connection = server.connect(&handle).await;
-        connection.begin().await.unwrap().commit().await.unwrap();
-        assert_eq!(server.take_log(), ["query START TRANSACTION", "query COMMIT"]);
+async fn options(handle: Handle) {
+    let server = Server::new();
+    let mut connection = server.connect(&handle).await;
+    connection.begin().await.unwrap().commit().await.unwrap();
+    assert_eq!(server.take_log(), ["query START TRANSACTION", "query COMMIT"]);
 
-        let levels = [
-            (Isolation::ReadUncommitted, "READ UNCOMMITTED"),
-            (Isolation::ReadCommitted, "READ COMMITTED"),
-            (Isolation::RepeatableRead, "REPEATABLE READ"),
-            (Isolation::Serializable, "SERIALIZABLE"),
-        ];
-        for (isolation, name) in levels {
-            let options = TransactionOptions { isolation: Some(isolation), is_read_only: true };
-            let mut transaction = connection.begin_with(options).await.unwrap();
-            transaction.execute("DO 1", &[]).await.unwrap();
-            transaction.commit().await.unwrap();
-            let log = server.take_log();
-            assert_eq!(log[0], format!("query SET TRANSACTION ISOLATION LEVEL {}", name));
-            assert_eq!(log[1], "query START TRANSACTION READ ONLY");
-        }
-        assert!(holds_laws(&Isolation::ReadCommitted, &Isolation::ReadCommitted, &Isolation::Serializable));
-        let read_only = TransactionOptions { isolation: None, is_read_only: true };
-        assert!(holds_laws(&TransactionOptions::default(), &TransactionOptions::default(), &read_only));
-    });
+    let levels = [
+        (Isolation::ReadUncommitted, "READ UNCOMMITTED"),
+        (Isolation::ReadCommitted, "READ COMMITTED"),
+        (Isolation::RepeatableRead, "REPEATABLE READ"),
+        (Isolation::Serializable, "SERIALIZABLE"),
+    ];
+    for (isolation, name) in levels {
+        let options = TransactionOptions { isolation: Some(isolation), is_read_only: true };
+        let mut transaction = connection.begin_with(options).await.unwrap();
+        transaction.execute("DO 1", &[]).await.unwrap();
+        transaction.commit().await.unwrap();
+        let log = server.take_log();
+        assert_eq!(log[0], format!("query SET TRANSACTION ISOLATION LEVEL {}", name));
+        assert_eq!(log[1], "query START TRANSACTION READ ONLY");
+    }
+    assert!(holds_laws(&Isolation::ReadCommitted, &Isolation::ReadCommitted, &Isolation::Serializable));
+    let read_only = TransactionOptions { isolation: None, is_read_only: true };
+    assert!(holds_laws(&TransactionOptions::default(), &TransactionOptions::default(), &read_only));
 }
 
 /// Each way a transaction ends, and what the server hears before the next statement.
-fn ends() {
-    run_on_runtime(|handle| async move {
-        let server = Server::new();
-        let mut connection = server.connect(&handle).await;
-        for (way, last) in [(0, "query COMMIT"), (1, "query ROLLBACK"), (2, "query ROLLBACK")] {
-            let mut transaction = connection.begin().await.unwrap();
-            transaction.run_text("INSERT").await.unwrap();
-            match way {
-                0 => transaction.commit().await.unwrap(),
-                1 => transaction.rollback().await.unwrap(),
-                _ => drop(transaction),
-            }
-            connection.run_text("SELECT 1").await.unwrap();
-            assert_eq!(server.take_log(), ["query START TRANSACTION", "query INSERT", last, "query SELECT 1"]);
+async fn ends(handle: Handle) {
+    let server = Server::new();
+    let mut connection = server.connect(&handle).await;
+    for (way, last) in [(0, "query COMMIT"), (1, "query ROLLBACK"), (2, "query ROLLBACK")] {
+        let mut transaction = connection.begin().await.unwrap();
+        transaction.run_text("INSERT").await.unwrap();
+        match way {
+            0 => transaction.commit().await.unwrap(),
+            1 => transaction.rollback().await.unwrap(),
+            _ => drop(transaction),
         }
-    });
+        connection.run_text("SELECT 1").await.unwrap();
+        assert_eq!(server.take_log(), ["query START TRANSACTION", "query INSERT", last, "query SELECT 1"]);
+    }
 }
 
-fn savepoints() {
-    run_on_runtime(|handle| async move {
-        let server = Server::new();
-        let mut connection = server.connect(&handle).await;
-        let mut transaction = connection.begin().await.unwrap();
-        let mut outer = transaction.savepoint().await.unwrap();
-        outer.savepoint().await.unwrap().commit().await.unwrap();
-        // The savepoint goes too, since the server keeps one it rolled back to.
-        let mut inner = outer.savepoint().await.unwrap();
-        inner.run_text("INSERT").await.unwrap();
-        inner.rollback().await.unwrap();
-        outer.commit().await.unwrap();
-        drop(transaction.savepoint().await.unwrap());
-        transaction.commit().await.unwrap();
-        let expected = [
-            "query START TRANSACTION",
-            "query SAVEPOINT sp1",
-            "query SAVEPOINT sp2",
-            "query RELEASE SAVEPOINT sp2",
-            "query SAVEPOINT sp2",
-            "query INSERT",
-            "query ROLLBACK TO SAVEPOINT sp2",
-            "query RELEASE SAVEPOINT sp2",
-            "query RELEASE SAVEPOINT sp1",
-            "query SAVEPOINT sp1",
-            "query ROLLBACK TO SAVEPOINT sp1",
-            "query RELEASE SAVEPOINT sp1",
-            "query COMMIT",
-        ];
-        assert_eq!(server.take_log(), expected);
+async fn savepoints(handle: Handle) {
+    let server = Server::new();
+    let mut connection = server.connect(&handle).await;
+    let mut transaction = connection.begin().await.unwrap();
+    let mut outer = transaction.savepoint().await.unwrap();
+    outer.savepoint().await.unwrap().commit().await.unwrap();
+    // The savepoint goes too, since the server keeps one it rolled back to.
+    let mut inner = outer.savepoint().await.unwrap();
+    inner.run_text("INSERT").await.unwrap();
+    inner.rollback().await.unwrap();
+    outer.commit().await.unwrap();
+    drop(transaction.savepoint().await.unwrap());
+    transaction.commit().await.unwrap();
+    let expected = [
+        "query START TRANSACTION",
+        "query SAVEPOINT sp1",
+        "query SAVEPOINT sp2",
+        "query RELEASE SAVEPOINT sp2",
+        "query SAVEPOINT sp2",
+        "query INSERT",
+        "query ROLLBACK TO SAVEPOINT sp2",
+        "query RELEASE SAVEPOINT sp2",
+        "query RELEASE SAVEPOINT sp1",
+        "query SAVEPOINT sp1",
+        "query ROLLBACK TO SAVEPOINT sp1",
+        "query RELEASE SAVEPOINT sp1",
+        "query COMMIT",
+    ];
+    assert_eq!(server.take_log(), expected);
 
-        // Dropped together, the outermost one counts.
-        let mut transaction = connection.begin().await.unwrap();
-        let mut outer = transaction.savepoint().await.unwrap();
-        let mut inner = outer.savepoint().await.unwrap();
-        server.answers("INSERT", Answer::Held(Box::new(Answer::Done(1, 0, 0))));
-        assert!(poll_once(inner.run_text("INSERT")).await.is_none());
-        drop(inner);
-        drop(outer);
-        drop(transaction);
-        server.release();
-        connection.ping().await.unwrap();
-        assert_eq!(server.take_log()[3..], ["query INSERT", "query ROLLBACK", "ping"]);
-    });
+    // Dropped together, the outermost one counts.
+    let mut transaction = connection.begin().await.unwrap();
+    let mut outer = transaction.savepoint().await.unwrap();
+    let mut inner = outer.savepoint().await.unwrap();
+    server.answers("INSERT", Answer::Held(Box::new(Answer::Done(1, 0, 0))));
+    assert!(poll_once(inner.run_text("INSERT")).await.is_none());
+    drop(inner);
+    drop(outer);
+    drop(transaction);
+    server.release();
+    connection.ping().await.unwrap();
+    assert_eq!(server.take_log()[3..], ["query INSERT", "query ROLLBACK", "ping"]);
 }
 
 /// Nobody has to use the connection again for the rollback to be sent.
-fn rollback_that_leaves_at_once() {
-    run_on_runtime(|handle| async move {
-        let server = Server::new();
-        let mut connection = server.connect(&handle).await;
-        drop(connection.begin().await.unwrap());
-        server.wait_for(&handle, "query ROLLBACK").await;
-        connection.ping().await.unwrap();
-        assert_eq!(server.take_log(), ["query START TRANSACTION", "query ROLLBACK", "ping"]);
-    });
+async fn rollback_that_leaves_at_once(handle: Handle) {
+    let server = Server::new();
+    let mut connection = server.connect(&handle).await;
+    drop(connection.begin().await.unwrap());
+    server.wait_for(&handle, "query ROLLBACK").await;
+    connection.ping().await.unwrap();
+    assert_eq!(server.take_log(), ["query START TRANSACTION", "query ROLLBACK", "ping"]);
 }
 
 /// A transaction that is dropped after no turn, after one, and so on: the statement after it runs outside of it, and
 /// gets its own answer.
-fn calls_dropped_anywhere() {
-    run_on_runtime(|handle| async move {
-        let server = Server::new();
-        server.holds(30);
-        server.answers("SELECT 1", Answer::Rows(vec!["number"], vec![vec![Value::Int(1)]; 5]));
-        server.answers("SELECT 2", Answer::Rows(vec!["number"], vec![vec![Value::Int(2)]; 5]));
-        let mut connection = server.connect(&handle).await;
-        for turns in 0.. {
-            let ended = run_for(turns, work_in_transaction(&mut connection)).await;
-            let next = connection.fetch_all("SELECT 2", &[]);
-            let rows = within_patience(&handle, "the next answer", next).await.unwrap();
-            assert!(rows.len() == 5 && rows.iter().all(|row| row.values() == [Value::Int(2)]));
-            check_order(&server.take_log());
-            if ended.is_some() {
-                break;
-            }
+async fn calls_dropped_anywhere(handle: Handle) {
+    let server = Server::new();
+    server.holds(30);
+    server.answers("SELECT 1", rows_of(1));
+    server.answers("SELECT 2", rows_of(2));
+    let mut connection = server.connect(&handle).await;
+    for turns in 0.. {
+        let ended = run_for(turns, work_in_transaction(&mut connection)).await;
+        check_next(&handle, &mut connection).await;
+        check_order(&server.take_log());
+        if ended.is_some() {
+            break;
         }
-    });
+    }
 }
 
 async fn work_in_transaction(connection: &mut Connection<MemorySocket>) {
@@ -171,129 +162,185 @@ fn check_order(log: &[String]) {
 }
 
 /// A guard whose drop never ran. What came after it was never committed, so it does not stay.
-fn forgotten_guards() {
-    run_on_runtime(|handle| async move {
-        let server = Server::new();
-        let mut connection = server.connect(&handle).await;
-        forget(connection.begin().await.unwrap());
-        connection.begin().await.unwrap().commit().await.unwrap();
-        let expected = ["query START TRANSACTION", "query ROLLBACK", "query START TRANSACTION", "query COMMIT"];
-        assert_eq!(server.take_log(), expected);
+async fn forgotten_guards(handle: Handle) {
+    let server = Server::new();
+    let mut connection = server.connect(&handle).await;
+    forget(connection.begin().await.unwrap());
+    connection.begin().await.unwrap().commit().await.unwrap();
+    let expected = ["query START TRANSACTION", "query ROLLBACK", "query START TRANSACTION", "query COMMIT"];
+    assert_eq!(server.take_log(), expected);
 
-        // A forgotten savepoint belongs to the transaction around it.
-        let mut transaction = connection.begin().await.unwrap();
-        forget(transaction.savepoint().await.unwrap());
-        transaction.run_text("INSERT").await.unwrap();
-        transaction.commit().await.unwrap();
-        connection.ping().await.unwrap();
-        let log = server.take_log();
-        assert_eq!(log[2..], ["query INSERT", "query COMMIT", "ping"]);
-    });
+    // A forgotten savepoint belongs to the transaction around it.
+    let mut transaction = connection.begin().await.unwrap();
+    forget(transaction.savepoint().await.unwrap());
+    transaction.run_text("INSERT").await.unwrap();
+    transaction.commit().await.unwrap();
+    connection.ping().await.unwrap();
+    let log = server.take_log();
+    assert_eq!(log[2..], ["query INSERT", "query COMMIT", "ping"]);
 }
 
 /// A deadlock rolls all of it back, and a `CREATE TABLE` commits it. Nothing runs outside of the transaction then.
-fn transaction_the_server_ended() {
-    run_on_runtime(|handle| async move {
-        let server = Server::new();
-        server.answers("UPDATE", Answer::Fails(1213, "40001", "Deadlock found"));
-        server.answers("INSERT", Answer::Fails(1062, "23000", "Duplicate entry"));
-        for sql in ["UPDATE", "CREATE TABLE a"] {
-            let mut connection = server.connect(&handle).await;
-            let mut transaction = connection.begin().await.unwrap();
-            let mut savepoint = transaction.savepoint().await.unwrap();
-            let _ = savepoint.run_text(sql).await;
-            assert!(matches!(savepoint.execute("DO 1", &[]).await, Err(Error::TransactionLost)));
-            assert!(matches!(savepoint.commit().await, Err(Error::TransactionLost)));
-            assert!(matches!(transaction.savepoint().await, Err(Error::TransactionLost)));
-            assert!(matches!(transaction.commit().await, Err(Error::TransactionLost)));
-            connection.execute("DO 2", &[]).await.unwrap();
-            let log = server.take_log();
-            assert!(!log.iter().any(|line| line.contains("DO 1") || line.contains("COMMIT")), "{:?}", log);
-        }
-        // Any other error leaves it open, which a ping tells.
+async fn transaction_the_server_ended(handle: Handle) {
+    let server = Server::new();
+    server.answers("UPDATE", Answer::Fails(1213, "40001", "Deadlock found"));
+    server.answers("INSERT", Answer::Fails(1062, "23000", "Duplicate entry"));
+    for sql in ["UPDATE", "CREATE TABLE a"] {
         let mut connection = server.connect(&handle).await;
         let mut transaction = connection.begin().await.unwrap();
-        assert!(matches!(transaction.run_text("INSERT").await, Err(Error::Server(error)) if error.code == 1062));
-        transaction.run_text("DO 1").await.unwrap();
-        transaction.commit().await.unwrap();
-        let expected = ["query START TRANSACTION", "query INSERT", "ping", "query DO 1", "query COMMIT"];
-        assert_eq!(server.take_log(), expected);
-    });
+        let mut savepoint = transaction.savepoint().await.unwrap();
+        let _ = savepoint.run_text(sql).await;
+        assert!(matches!(savepoint.execute("DO 1", &[]).await, Err(Error::TransactionLost)));
+        assert!(matches!(savepoint.commit().await, Err(Error::TransactionLost)));
+        assert!(matches!(transaction.savepoint().await, Err(Error::TransactionLost)));
+        assert!(matches!(transaction.commit().await, Err(Error::TransactionLost)));
+        connection.execute("DO 2", &[]).await.unwrap();
+        let log = server.take_log();
+        assert!(!log.iter().any(|line| line.contains("DO 1") || line.contains("COMMIT")), "{:?}", log);
+    }
+    // Any other error leaves it open, which a ping tells.
+    let mut connection = server.connect(&handle).await;
+    let mut transaction = connection.begin().await.unwrap();
+    assert!(matches!(transaction.run_text("INSERT").await, Err(Error::Server(error)) if error.code == 1062));
+    transaction.run_text("DO 1").await.unwrap();
+    transaction.commit().await.unwrap();
+    let expected = ["query START TRANSACTION", "query INSERT", "ping", "query DO 1", "query COMMIT"];
+    assert_eq!(server.take_log(), expected);
+}
+
+/// Where the server has ended the transaction, a rollback takes back nothing, and says so. The connection goes on.
+async fn rollback_that_comes_too_late(handle: Handle) {
+    let server = Server::new();
+    server.answers("UPDATE", Answer::Fails(1213, "40001", "Deadlock found"));
+    for sql in ["UPDATE", "CREATE TABLE a"] {
+        let mut connection = server.connect(&handle).await;
+        let mut transaction = connection.begin().await.unwrap();
+        let _ = transaction.run_text(sql).await;
+        assert!(matches!(transaction.rollback().await, Err(Error::TransactionLost)), "{}", sql);
+        connection.execute("DO 1", &[]).await.unwrap();
+
+        let mut transaction = connection.begin().await.unwrap();
+        let mut savepoint = transaction.savepoint().await.unwrap();
+        let _ = savepoint.run_text(sql).await;
+        assert!(matches!(savepoint.rollback().await, Err(Error::TransactionLost)), "{}", sql);
+        assert!(matches!(transaction.run_text("DO 2").await, Err(Error::TransactionLost)), "{}", sql);
+        assert!(matches!(transaction.rollback().await, Err(Error::TransactionLost)), "{}", sql);
+        connection.begin().await.unwrap().rollback().await.unwrap();
+        assert!(!server.take_log().contains(&String::from("query DO 2")));
+    }
+
+    // Only the answer to a dropped call tells it.
+    server.answers("CREATE TABLE b", Answer::Held(Box::new(Answer::Done(0, 0, 0))));
+    let mut connection = server.connect(&handle).await;
+    let mut transaction = connection.begin().await.unwrap();
+    assert!(poll_once(transaction.run_text("CREATE TABLE b")).await.is_none());
+    server.release();
+    assert!(matches!(transaction.rollback().await, Err(Error::TransactionLost)));
+    connection.ping().await.unwrap();
+}
+
+/// An error does not tell whether the transaction survived it, and a ping does.
+async fn rollback_behind_an_error(handle: Handle) {
+    let server = Server::new();
+    server.answers("INSERT", Answer::Fails(1062, "23000", "Duplicate entry"));
+    let mut connection = server.connect(&handle).await;
+    let mut transaction = connection.begin().await.unwrap();
+    assert!(transaction.run_text("INSERT").await.is_err());
+    transaction.rollback().await.unwrap();
+    assert_eq!(server.take_log(), ["query START TRANSACTION", "query INSERT", "ping", "query ROLLBACK"]);
+}
+
+/// A rollback that is dropped after no turn, after one, and so on is still done, and once, before the next statement.
+async fn rollback_dropped_anywhere(handle: Handle) {
+    let server = Server::new();
+    server.holds(10);
+    server.answers("INSERT", Answer::Fails(1062, "23000", "Duplicate entry"));
+    let mut connection = server.connect(&handle).await;
+    for turns in 0.. {
+        let mut transaction = connection.begin().await.unwrap();
+        assert!(transaction.run_text("INSERT").await.is_err());
+        server.take_log();
+        let ended = run_for(turns, transaction.rollback()).await;
+        within_patience(&handle, "the next answer", connection.run_text("DO 1")).await.unwrap();
+        let mut log = server.take_log();
+        log.retain(|line| line != "ping");
+        assert_eq!(log, ["query ROLLBACK", "query DO 1"]);
+        if let Some(result) = ended {
+            result.unwrap();
+            break;
+        }
+    }
 }
 
 /// One that was never set takes back nothing of what ran before it, also where its name was in use before.
-fn savepoint_that_fails() {
-    run_on_runtime(|handle| async move {
-        let server = Server::new();
-        let mut connection = server.connect(&handle).await;
-        let mut transaction = connection.begin().await.unwrap();
-        transaction.savepoint().await.unwrap().rollback().await.unwrap();
-        transaction.run_text("INSERT").await.unwrap();
-        server.take_log();
-        server.answers("SAVEPOINT sp1", Answer::Fails(1317, "70100", "Query execution was interrupted"));
-        assert!(matches!(transaction.savepoint().await, Err(Error::Server(error)) if error.code == 1317));
-        transaction.commit().await.unwrap();
-        // The ping tells whether the error left the transaction open.
-        let expected = [
-            "query SAVEPOINT sp1",
-            "query ROLLBACK TO SAVEPOINT sp1",
-            "unknown savepoint",
-            "query RELEASE SAVEPOINT sp1",
-            "unknown savepoint",
-            "ping",
-            "query COMMIT",
-        ];
-        assert_eq!(server.take_log(), expected);
-    });
+async fn savepoint_that_fails(handle: Handle) {
+    let server = Server::new();
+    let mut connection = server.connect(&handle).await;
+    let mut transaction = connection.begin().await.unwrap();
+    transaction.savepoint().await.unwrap().rollback().await.unwrap();
+    transaction.run_text("INSERT").await.unwrap();
+    server.take_log();
+    server.answers("SAVEPOINT sp1", Answer::Fails(1317, "70100", "Query execution was interrupted"));
+    assert!(matches!(transaction.savepoint().await, Err(Error::Server(error)) if error.code == 1317));
+    transaction.commit().await.unwrap();
+    // The ping tells whether the error left the transaction open.
+    let expected = [
+        "query SAVEPOINT sp1",
+        "query ROLLBACK TO SAVEPOINT sp1",
+        "unknown savepoint",
+        "query RELEASE SAVEPOINT sp1",
+        "unknown savepoint",
+        "ping",
+        "query COMMIT",
+    ];
+    assert_eq!(server.take_log(), expected);
 }
 
 /// A server that does not take the work back ends the connection, which takes it back.
-fn rollback_that_fails() {
-    run_on_runtime(|handle| async move {
-        let expected: [(Answer, fn(&Error) -> bool); 3] = [
-            (Answer::Fails(1105, "HY000", "no"), |error| matches!(error, Error::EndedByServer(_))),
-            (Answer::Silence, |error| matches!(error, Error::TimedOut)),
-            (Answer::Hangup, |error| matches!(error, Error::Socket(_))),
-        ];
-        for (answer, is_expected) in expected {
-            let server = Server::new();
-            server.answers("ROLLBACK", answer);
-            for is_dropped in [true, false] {
-                let mut connection = server.connect(&handle).await;
-                connection.set_answer_timeout(Duration::from_millis(50));
-                let transaction = connection.begin().await.unwrap();
-                let error = if is_dropped {
-                    drop(transaction);
-                    connection.run_text("SELECT 1").await.unwrap_err()
-                } else {
-                    transaction.rollback().await.unwrap_err()
-                };
-                assert!(is_expected(&error), "{:?}", error);
-                assert!(matches!(connection.run_text("SELECT 1").await, Err(Error::Closed)));
-                assert!(!server.take_log().contains(&String::from("query SELECT 1")));
-            }
-        }
-
-        // So it is with a savepoint. Where the drop of the outer guard meets the end, it can tell nobody, so the next
-        // call does.
-        let expected: [(Answer, fn(&Error) -> bool); 2] = [
-            (Answer::Fails(1105, "HY000", "no"), |error| matches!(error, Error::EndedByServer(_))),
-            (Answer::Hangup, |error| matches!(error, Error::Socket(_))),
-        ];
-        for (answer, is_expected) in expected {
-            let is_hangup = matches!(answer, Answer::Hangup);
-            let server = Server::new();
-            server.answers("ROLLBACK TO SAVEPOINT sp1", answer);
+async fn rollback_that_fails(handle: Handle) {
+    let expected: [(Answer, fn(&Error) -> bool); 3] = [
+        (Answer::Fails(1105, "HY000", "no"), |error| matches!(error, Error::EndedByServer(_))),
+        (Answer::Silence, |error| matches!(error, Error::TimedOut)),
+        (Answer::Hangup, |error| matches!(error, Error::Socket(_))),
+    ];
+    for (answer, is_expected) in expected {
+        let server = Server::new();
+        server.answers("ROLLBACK", answer);
+        for is_dropped in [true, false] {
             let mut connection = server.connect(&handle).await;
-            let mut transaction = connection.begin().await.unwrap();
-            drop(transaction.savepoint().await.unwrap());
-            if is_hangup {
-                wait_until(&handle, "the end of the connection", || server.standing() == 0).await;
-            }
-            drop(transaction);
-            let error = connection.run_text("SELECT 1").await.unwrap_err();
+            connection.set_answer_timeout(Duration::from_millis(50));
+            let transaction = connection.begin().await.unwrap();
+            let error = if is_dropped {
+                drop(transaction);
+                connection.run_text("SELECT 1").await.unwrap_err()
+            } else {
+                transaction.rollback().await.unwrap_err()
+            };
             assert!(is_expected(&error), "{:?}", error);
             assert!(matches!(connection.run_text("SELECT 1").await, Err(Error::Closed)));
+            assert!(!server.take_log().contains(&String::from("query SELECT 1")));
         }
-    });
+    }
+
+    // So it is with a savepoint. Where the drop of the outer guard meets the end, it can tell nobody, so the next call
+    // does.
+    let expected: [(Answer, fn(&Error) -> bool); 2] = [
+        (Answer::Fails(1105, "HY000", "no"), |error| matches!(error, Error::EndedByServer(_))),
+        (Answer::Hangup, |error| matches!(error, Error::Socket(_))),
+    ];
+    for (answer, is_expected) in expected {
+        let is_hangup = matches!(answer, Answer::Hangup);
+        let server = Server::new();
+        server.answers("ROLLBACK TO SAVEPOINT sp1", answer);
+        let mut connection = server.connect(&handle).await;
+        let mut transaction = connection.begin().await.unwrap();
+        drop(transaction.savepoint().await.unwrap());
+        if is_hangup {
+            wait_until(&handle, "the end of the connection", || server.standing() == 0).await;
+        }
+        drop(transaction);
+        let error = connection.run_text("SELECT 1").await.unwrap_err();
+        assert!(is_expected(&error), "{:?}", error);
+        assert!(matches!(connection.run_text("SELECT 1").await, Err(Error::Closed)));
+    }
 }

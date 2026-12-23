@@ -11,6 +11,11 @@ use rattlebell__url::{form_decode, parse, percent_decode, FormDecodeError, Host,
 
 use crate::settings::{Password, ServerKey, Settings, SslMode, Trust};
 
+// What `SettingsError::Parameter` says of the value of more than one parameter, or in a long line.
+const NO_MODE: &str = "is none of DISABLED, PREFERRED, REQUIRED, VERIFY_CA, and VERIFY_IDENTITY";
+const NO_FILE: &str = "names no file";
+const NO_SECONDS: &str = "is no whole number of seconds from 1 on";
+
 /// Why a text is no URL of a server.
 ///
 /// It holds no part of the text and no position in it, since a password that is badly escaped can end up in any part,
@@ -37,22 +42,15 @@ pub enum SettingsError {
     UnknownParameter,
     /// A parameter stands there twice.
     RepeatedParameter,
-    /// `ssl-mode` is none of the five modes.
-    SslMode,
-    /// `ssl-ca` names no file.
-    SslCa,
-    /// `get-server-public-key` is neither `true` nor `false`.
-    GetServerPublicKey,
-    /// `server-public-key-path` names no file.
-    ServerPublicKeyPath,
+    /// A parameter has a value it does not take.
+    Parameter {
+        /// The name of the parameter, one of those `Settings::from_url` lists.
+        name: &'static str,
+        /// What is wrong with the value, which is not shown, such as "names no file".
+        fault: &'static str,
+    },
     /// Both `get-server-public-key` and `server-public-key-path` stand there.
     TwoServerKeys,
-    /// `connect-timeout` is no whole number of seconds from 1 on.
-    ConnectTimeout,
-    /// `answer-timeout` is no whole number of seconds from 1 on.
-    AnswerTimeout,
-    /// `statement-cache` is no whole number.
-    StatementCache,
 }
 
 impl fmt::Display for SettingsError {
@@ -72,18 +70,10 @@ impl fmt::Display for SettingsError {
             }
             SettingsError::UnknownParameter => "the URL has a parameter with an unknown name",
             SettingsError::RepeatedParameter => "the URL has a parameter twice",
-            SettingsError::SslMode => {
-                "ssl-mode is none of DISABLED, PREFERRED, REQUIRED, VERIFY_CA, and VERIFY_IDENTITY"
-            }
-            SettingsError::SslCa => "ssl-ca names no file",
-            SettingsError::GetServerPublicKey => "get-server-public-key is neither true nor false",
-            SettingsError::ServerPublicKeyPath => "server-public-key-path names no file",
+            SettingsError::Parameter { name, fault } => return write!(f, "{} {}", name, fault),
             SettingsError::TwoServerKeys => {
                 "the URL has both get-server-public-key and server-public-key-path, of which only one can hold"
             }
-            SettingsError::ConnectTimeout => "connect-timeout is no whole number of seconds from 1 on",
-            SettingsError::AnswerTimeout => "answer-timeout is no whole number of seconds from 1 on",
-            SettingsError::StatementCache => "statement-cache is no whole number",
         };
         write!(f, "{}", text)
     }
@@ -168,26 +158,30 @@ fn read_parameters(settings: &mut Settings, query: &str) -> Result<(), SettingsE
         if names.contains(&name.as_str()) {
             return Err(SettingsError::RepeatedParameter);
         }
+        let refused = |name, fault| SettingsError::Parameter { name, fault };
         match name.as_str() {
-            "ssl-mode" => settings.ssl_mode = read_ssl_mode(value).ok_or(SettingsError::SslMode)?,
-            "ssl-ca" => settings.trust = Trust::File(read_path(value).ok_or(SettingsError::SslCa)?),
+            "ssl-mode" => settings.ssl_mode = read_ssl_mode(value).ok_or(refused("ssl-mode", NO_MODE))?,
+            "ssl-ca" => settings.trust = Trust::File(read_path(value).ok_or(refused("ssl-ca", NO_FILE))?),
             "get-server-public-key" => {
                 settings.server_key = match value.as_str() {
                     "true" => ServerKey::Asked,
                     "false" => ServerKey::Unused,
-                    _ => return Err(SettingsError::GetServerPublicKey),
+                    _ => return Err(refused("get-server-public-key", "is neither true nor false")),
                 };
             }
             "server-public-key-path" => {
-                settings.server_key = ServerKey::File(read_path(value).ok_or(SettingsError::ServerPublicKeyPath)?);
+                let path = read_path(value).ok_or(refused("server-public-key-path", NO_FILE))?;
+                settings.server_key = ServerKey::File(path);
             }
             "connect-timeout" => {
-                settings.connect_timeout = read_seconds(value).ok_or(SettingsError::ConnectTimeout)?;
+                settings.connect_timeout = read_seconds(value).ok_or(refused("connect-timeout", NO_SECONDS))?;
             }
-            "answer-timeout" => settings.answer_timeout = read_seconds(value).ok_or(SettingsError::AnswerTimeout)?,
+            "answer-timeout" => {
+                settings.answer_timeout = read_seconds(value).ok_or(refused("answer-timeout", NO_SECONDS))?;
+            }
             "statement-cache" => {
                 let count = read_number(value).and_then(|count| usize::try_from(count).ok());
-                settings.statement_cache = count.ok_or(SettingsError::StatementCache)?;
+                settings.statement_cache = count.ok_or(refused("statement-cache", "is no whole number"))?;
             }
             _ => return Err(SettingsError::UnknownParameter),
         }

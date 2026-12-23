@@ -50,8 +50,8 @@ impl Isolation {
 /// - A drop without a commit takes back all that ran in it. The rollback leaves at once where the connection is free,
 ///   and nothing else runs on the connection before the server has done it.
 /// - Where the server has ended the transaction by itself, each further statement and the commit are
-///   `Error::TransactionLost`, since they would run outside of it. A deadlock (1213) rolls it back, and a statement
-///   such as `CREATE TABLE` commits it.
+///   `Error::TransactionLost`, since they would run outside of it, and so is `rollback`, which comes too late. A
+///   deadlock (1213) rolls it back, and a statement such as `CREATE TABLE` commits it.
 /// - A guard that never drops, as after `mem::forget`, leaves its transaction open. The next `begin` takes that one
 ///   back.
 ///
@@ -97,10 +97,20 @@ impl<S: Socket> Transaction<'_, S> {
 
     /// Takes back all that ran in the transaction, as a drop does it, and waits until the server has done it. The
     /// transaction around a savepoint goes on.
+    ///
+    /// `Error::TransactionLost` means that there was nothing left to take back, since the server had ended the
+    /// transaction by itself. Whether the work was undone depends on what ended it: a deadlock undid it, and a
+    /// statement such as `CREATE TABLE` kept what ran before. The connection goes on.
     #[unconfined]
     pub async fn rollback(self) -> Result<(), Error> {
+        // First, so that the rollback is owed wherever this call is dropped.
         self.session.ledger().owe_rollback(self.depth);
-        self.session.settle().await
+        let is_lost = self.session.has_lost_transaction().await?;
+        self.session.settle().await?;
+        if is_lost {
+            return Err(Error::TransactionLost);
+        }
+        Ok(())
     }
 
     /// Sets a savepoint: a part of this transaction that can be taken back alone.

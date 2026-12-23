@@ -3,18 +3,19 @@
 use std::mem::forget;
 use std::time::Duration;
 
-use beasync::{join, race, Either};
+use beasync::join;
 use rattlebell__mysql_async::{Error, Isolation, Session, Transaction, TransactionOptions, Value};
 
 use super::sessions::{wait_for_state, SLEEPS};
 use super::{Connection, Server, Stream};
+use crate::runtime::drop_at;
 
 /// How long a lock may take that nobody else has any more.
 fn soon() -> Duration {
     Duration::from_secs(10)
 }
 
-pub async fn run(server: Server) {
+pub async fn run(server: &Server) {
     let mut connection = server.connect(server.modes()[0]).await;
     let mut other = server.connect(server.modes()[0]).await;
     connection.run_text("DROP TABLE IF EXISTS accounts").await.unwrap();
@@ -23,12 +24,12 @@ pub async fn run(server: Server) {
 
     ends(&mut connection, &mut other).await;
     savepoints(&mut connection, &mut other).await;
-    isolation_levels(&server, &mut connection, &mut other).await;
-    serializable(&server, &mut connection, &mut other).await;
+    isolation_levels(server, &mut connection, &mut other).await;
+    serializable(server, &mut connection, &mut other).await;
     read_only(&mut connection).await;
-    committed_by_the_server(&server, &mut connection, &mut other).await;
-    deadlock(&server, &mut connection, &mut other).await;
-    named_locks(&server, &mut connection, &mut other).await;
+    committed_by_the_server(server, &mut connection, &mut other).await;
+    deadlock(server, &mut connection, &mut other).await;
+    named_locks(server, &mut connection, &mut other).await;
     lock_nobody_waits_for(&mut connection, &mut other).await;
 }
 
@@ -45,7 +46,7 @@ async fn ends(connection: &mut Connection, other: &mut Connection) {
             2 => transaction.commit().await.unwrap(),
             3 => {
                 let running = transaction.execute("UPDATE accounts SET amount = SLEEP(0.3) + 7 WHERE id = 2", &[]);
-                assert!(matches!(race(running, wait_for_state(other, id, SLEEPS)).await, Either::Second(())));
+                drop_at(wait_for_state(other, id, SLEEPS), running).await;
                 drop(transaction);
             }
             4 => {
@@ -134,17 +135,26 @@ async fn read_only(connection: &mut Connection) {
     set_amount(&mut transaction, 1, 1).await;
 }
 
-/// DDL commits what ran before it, and nothing after it may run as if the transaction still stood.
+/// DDL commits what ran before it. Nothing after it may run as if the transaction still stood, and a rollback says that
+/// it takes nothing back.
 async fn committed_by_the_server(server: &Server, connection: &mut Connection, other: &mut Connection) {
-    for is_commit in [false, true] {
+    let table = "CREATE TABLE IF NOT EXISTS digests (id INT)";
+    for way in 0..4 {
         set_amounts(other, 0).await;
         let result = {
             let mut transaction = connection.begin().await.unwrap();
             set_amount(&mut transaction, 1, 3).await;
-            transaction.run_text("CREATE TABLE IF NOT EXISTS digests (id INT)").await.unwrap();
-            match is_commit {
-                true => transaction.commit().await,
-                false => transaction.execute("UPDATE accounts SET amount = 4", &[]).await.map(drop),
+            if way == 0 {
+                let mut savepoint = transaction.savepoint().await.unwrap();
+                savepoint.run_text(table).await.unwrap();
+                savepoint.rollback().await
+            } else {
+                transaction.run_text(table).await.unwrap();
+                match way {
+                    1 => transaction.rollback().await,
+                    2 => transaction.commit().await,
+                    _ => transaction.execute("UPDATE accounts SET amount = 4", &[]).await.map(drop),
+                }
             }
         };
         assert!(matches!(&result, Err(Error::TransactionLost)), "{}: {:?}", server.known.name, result);
@@ -220,25 +230,20 @@ async fn named_locks(server: &Server, connection: &mut Connection, other: &mut C
 async fn lock_nobody_waits_for(connection: &mut Connection, other: &mut Connection) {
     let id = connection.connection_id();
     let mut held = other.lock("dropped", Duration::ZERO).await.unwrap().unwrap();
-    let is_waiting = async {
-        let sql = "SELECT 1 FROM information_schema.PROCESSLIST WHERE ID = ? AND STATE = 'User lock'";
-        while held.fetch_first(sql, &[Value::from(id)]).await.unwrap().is_none() {}
-    };
-    let waiting = connection.lock("dropped", soon());
-    assert!(matches!(race(waiting, is_waiting).await, Either::Second(())));
+    drop_at(wait_for_state(&mut held, id, "User lock"), connection.lock("dropped", soon())).await;
     held.release().await.unwrap();
     connection.ping().await.unwrap();
     assert!(other.lock("dropped", Duration::ZERO).await.unwrap().is_some());
 }
 
 /// The amounts of the two accounts, in the order of their ids.
-pub async fn amounts(session: &mut Session<Stream>) -> Vec<i64> {
+async fn amounts(session: &mut Session<Stream>) -> Vec<i64> {
     let rows = session.fetch_all("SELECT amount FROM accounts ORDER BY id", &[]).await.unwrap();
     rows.iter().map(|row| row.get(0).unwrap()).collect()
 }
 
 /// Sets both to `amount`.
-pub async fn set_amounts(session: &mut Session<Stream>, amount: i64) {
+async fn set_amounts(session: &mut Session<Stream>, amount: i64) {
     session.execute("UPDATE accounts SET amount = ?", &[Value::Int(amount)]).await.unwrap();
 }
 

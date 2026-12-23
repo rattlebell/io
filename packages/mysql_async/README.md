@@ -157,7 +157,7 @@ None of them loses a part of a value: what a type cannot hold as a whole is a `R
 
 - `Error`, of a statement. After `Server`, which has the error of the server, and after `ParameterCount`,
   `CommandTooLarge`, `ResultTooLarge`, `TransactionLost`, and `LockRefused` the connection goes on. After
-  `EndedByServer`, `Protocol`, `Socket`, `TimedOut`, `Closed`, and `DatabaseChanged` it has ended, and a statement
+  `EndedByServer`, `Protocol`, `Socket`, `TimedOut`, `Closed`, and `SessionChanged` it has ended, and a statement
   without its answer may have run or not.
 - `ServerError` has `code`, such as 1062 for a duplicate key, and `sql_state`, such as `23000`. Its text can hold a
   value of the statement, so no `Debug` or `Display` shows it: take it from `message`, and mind where it goes. A
@@ -179,6 +179,8 @@ SET NAMES utf8mb4, time_zone = '+00:00', autocommit = 1, sql_mode =
   `session_state::KNOWN_STATE` is the statement.
 - **Your own `SET` lasts until the next reset**, which the pool does before the next caller. Leave `SET NAMES` alone,
   since the client reads and writes utf8mb4.
+- **No reset takes back a `USE`, a `SET ROLE`, or a `SET SESSION AUTHORIZATION`.** So the client asks for the database,
+  the role, and the account after the login and after each reset, and ends a session where one of them has changed.
 - The collation is the default of the server for utf8mb4, and those differ between the servers.
 
 ## TLS and the password
@@ -232,16 +234,22 @@ mysql://app:secret@localhost/shop?ssl-mode=DISABLED&server-public-key-path=/etc/
   the release, so nobody gets a lock while the work under it is still being undone.
 - **`Error::TransactionLost` means that the server has ended the transaction.** A deadlock rolls all of it back, and a
   statement such as `CREATE TABLE` commits it. The next statement, or the `commit`, is then refused and not sent, since
-  it would run outside of any transaction. A migration that has DDL in a transaction meets this first: run DDL outside
-  of one.
+  it would run outside of any transaction. A `rollback()` gives it too, since it came too late to take anything back:
+  after a deadlock the work is undone, and after a `CREATE TABLE` what ran before it stays. A migration that has DDL in
+  a transaction meets this first: run DDL outside of one.
 - **The pool resets a session when it comes back**, in a task of its own: an open transaction, locks, variables,
   temporary tables, prepared statements, and the answer timeout are gone, and the state above is set again. What fails
   or is cancelled there closes the connection. Until the reset ends the connection keeps its place under the limit. One
   that lay idle for `ping_after` or longer gets a ping before it goes out. The reset and the ping each have
   `connect_timeout`, since a new connection is there in that time.
-- **A `USE` ends a pooled connection.** No reset takes it back, so a session with another database than after its login
-  is closed, and `Connection::reset` gives `Error::DatabaseChanged`. Name the database in the statement, or hold a pool
-  for each.
+- **A `USE` ends a pooled connection**, and so do a `SET ROLE` and a `SET SESSION AUTHORIZATION`. No reset takes them
+  back, so a session with another database, role, or account than after its login is closed, and `Connection::reset`
+  gives `Error::SessionChanged`. Name the database in the statement, or hold a pool for each, and for each role.
+- **A `USE` or a `SET` has the statements behind it prepared anew**, which costs each of them one more round trip. The
+  server runs a prepared statement in the database, and reads its quotes by the SQL mode, of the time it was prepared.
+  So every kept statement is closed before a statement whose first word is one of the two, or that starts with a
+  `/*! … */`. The client does not see such a change inside of another statement, such as an `EXECUTE IMMEDIATE` of
+  MariaDB: send it on its own.
 - **Everything is bounded:**
 
   | What                                                          | Bound                                              |

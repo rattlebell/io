@@ -1,5 +1,5 @@
-# What the scripts share that run the test program beside a foreign peer: with-tls-peer.sh, with-redis-peers.sh,
-# with-postgres-peers.sh, and check-autobahn.sh. They source it in the place of common.sh, as that says.
+# What the scripts share that run a test program beside a foreign peer. They source it in the place of common.sh, as
+# that says.
 . "$(dirname "$0")/common.sh"
 
 # The process in the background that `set_up` ends with the script, or nothing.

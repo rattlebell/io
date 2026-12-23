@@ -8,19 +8,19 @@ use super::{Server, PASSWORD};
 use crate::certificates::STRANGER;
 use crate::mysql_async::server_keys::private_key::KEY_2048;
 
-pub async fn run(server: Server) {
-    without_password(&server).await;
+pub async fn run(server: &Server) {
+    without_password(server).await;
     match server.is_mariadb() {
-        true => wrong_root(&server).await,
-        false => refused_handshake(&server).await,
+        true => wrong_root(server).await,
+        false => refused_handshake(server).await,
     }
-    if server.known.accounts.contains(&"sha2") {
-        password_under_the_key(&server).await;
-        fast_path(&server).await;
+    if server.accounts.iter().any(|account| account == "sha2") {
+        password_under_the_key(server).await;
+        fast_path(server).await;
     }
-    for account in server.known.accounts {
+    for account in &server.accounts {
         for mode in server.modes() {
-            password_of(&server, account, *mode).await;
+            password_of(server, account, *mode).await;
         }
     }
 }

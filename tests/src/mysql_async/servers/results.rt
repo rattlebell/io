@@ -1,16 +1,16 @@
 //! The results of a real server: several of one call, a long one, and those nobody reads to their end.
 
-use beasync::{race, Either};
 use rattlebell__mysql_async::{ResultSet, Value};
 
 use super::sessions::{wait_for_state, SLEEPS};
 use super::{Connection, Server};
+use crate::runtime::drop_at;
 
 /// 100 000 rows of a number and a text, out of the ten rows of `digits`.
 const MANY: &str = "SELECT a.n + 10 * b.n + 100 * c.n + 1000 * d.n + 10000 * e.n AS number, REPEAT('x', 20) AS text \
     FROM digits a, digits b, digits c, digits d, digits e";
 
-pub async fn run(server: Server) {
+pub async fn run(server: &Server) {
     let mut connection = server.connect(server.modes()[0]).await;
     let script = [
         "DROP TABLE IF EXISTS digits",
@@ -75,7 +75,7 @@ async fn result_left_early(connection: &mut Connection) {
 async fn dropped_while_it_runs(connection: &mut Connection, other: &mut Connection) {
     let id = connection.connection_id();
     let running = connection.execute("DO SLEEP(0.5)", &[]);
-    assert!(matches!(race(running, wait_for_state(other, id, SLEEPS)).await, Either::Second(())));
+    drop_at(wait_for_state(other, id, SLEEPS), running).await;
     check_next(connection).await;
 }
 

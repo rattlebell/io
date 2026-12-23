@@ -8,14 +8,14 @@ use std::time::Duration;
 
 use beasync::time::timeout;
 use beasync::{yield_now, Handle};
-use rattlebell__mysql::{Connection, ConnectionError, Event, SendError, TransactionState};
+use rattlebell__mysql::{Connection as Machine, ConnectionError, Event, SendError, TransactionState};
 use rattlebell__net_async::{is_quiet, write_all, Socket};
 
 use crate::error::Fault;
 use crate::protocol::Protocol;
 
 /// How many bytes one read of the socket takes at most.
-const READ_MAX: usize = 16 * 1024;
+const MAX_READ_BYTES: usize = 16 * 1024;
 
 /// The error for a command above `max_allowed_packet` of the server, which reads no more after it and closes the
 /// connection.
@@ -26,11 +26,10 @@ pub struct Link<S> {
     handle: Handle,
     socket: S,
     protocol: Protocol,
-    /// What is on its way to the socket, of which the socket has the first `sent` bytes.
+    /// What is on its way to the socket, of which the socket has the first `sent` bytes. It stays here until the socket
+    /// is flushed too, which may hold back bytes that it took.
     outgoing: Vec<u8>,
     sent: usize,
-    /// Whether the socket may still hold bytes back that it took.
-    needs_flush: bool,
     /// Where the socket reads into.
     buffer: Vec<u8>,
     is_ended: bool,
@@ -46,8 +45,7 @@ impl<S: Socket> Link<S> {
             protocol,
             outgoing: Vec::new(),
             sent: 0,
-            needs_flush: false,
-            buffer: vec![0; READ_MAX],
+            buffer: vec![0; MAX_READ_BYTES],
             is_ended: false,
         }
     }
@@ -76,8 +74,7 @@ impl<S: Socket> Link<S> {
     /// one. After a `false` give the connection up.
     #[unconfined]
     pub fn is_quiet(&mut self) -> bool {
-        let owes_bytes = self.sent < self.outgoing.len() || self.needs_flush;
-        let is_silent = !self.is_ended && !owes_bytes && self.is_idle();
+        let is_silent = !self.is_ended && self.outgoing.is_empty() && self.is_idle();
         is_silent && matches!(self.protocol.next_event(), Ok(None)) && is_quiet(&self.socket)
     }
 
@@ -85,7 +82,7 @@ impl<S: Socket> Link<S> {
     /// dropped.
     pub fn start<F>(&mut self, command: F) -> Result<(), SendError>
     where
-        F: FnOnce(&mut Connection) -> Result<(), SendError>,
+        F: FnOnce(&mut Machine) -> Result<(), SendError>,
     {
         command(self.protocol.machine())?;
         self.take_output();
@@ -188,7 +185,7 @@ impl<S: Socket> Link<S> {
     async fn read_last_word(&mut self, most: Duration) -> Option<Fault> {
         // What is still to be sent would only fail again.
         self.outgoing = Vec::new();
-        (self.sent, self.needs_flush) = (0, false);
+        self.sent = 0;
         let handle = self.handle.clone();
         match timeout(&handle, most, self.read_event()).await {
             Ok(Ok(Event::Failed(error))) => Some(Fault::Connection(ConnectionError::ClosedByServer(error))),
@@ -214,17 +211,15 @@ impl<S: Socket> Link<S> {
                 return Err(io::Error::from(io::ErrorKind::WriteZero));
             }
             self.sent += count;
-            self.needs_flush = true;
             if self.sent < self.outgoing.len() {
                 yield_now().await;
             }
         }
-        // A long command keeps no memory once it is sent.
-        self.outgoing = Vec::new();
-        self.sent = 0;
-        if self.needs_flush {
+        if !self.outgoing.is_empty() {
             self.socket.flush().await?;
-            self.needs_flush = false;
+            // A long command keeps no memory once it is sent.
+            self.outgoing = Vec::new();
+            self.sent = 0;
         }
         Ok(())
     }

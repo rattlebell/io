@@ -12,6 +12,21 @@ use rattlebell__tls_async::{connect, ClientConfig, MaybeTls, ServerName};
 use crate::error::{ConnectError, Fault};
 use crate::link::Link;
 use crate::protocol::{Login, Protocol};
+use crate::settings::SslMode;
+
+/// How a login is protected: an `SslMode` with what the server proves itself by where it may come to TLS.
+pub enum Protection {
+    Plain,
+    Preferred(ServerProof),
+    Verified(ServerProof),
+}
+
+/// What the certificate of a server is held to.
+pub struct ServerProof {
+    pub config: ClientConfig,
+    /// The name it has to be for.
+    pub name: ServerName,
+}
 
 /// What a server says about a connection when it accepts the login.
 pub struct Accepted {
@@ -19,8 +34,7 @@ pub struct Accepted {
     pub connection_id: u32,
 }
 
-/// Logs in over `socket`, each wait within `most`. `tls` is what a server proves itself by, or `None` where the login
-/// asks for no TLS.
+/// Logs in over `socket`, protected by `protection`, each wait within `most`.
 ///
 /// A call that is dropped before it is ready closes the socket.
 #[unconfined]
@@ -28,14 +42,19 @@ pub async fn log_in<S: Socket>(
     handle: &Handle,
     socket: S,
     login: Login,
-    tls: Option<&(ClientConfig, ServerName)>,
+    protection: &Protection,
     most: Duration,
 ) -> Result<(Link<MaybeTls<S>>, Accepted), ConnectError> {
-    let mut link = Link::new(handle, socket, Protocol::new(login));
+    let (ssl_mode, proof) = match protection {
+        Protection::Plain => (SslMode::Disabled, None),
+        Protection::Preferred(proof) => (SslMode::Preferred, Some(proof)),
+        Protection::Verified(proof) => (SslMode::Verified, Some(proof)),
+    };
+    let mut link = Link::new(handle, socket, Protocol::new(login, ssl_mode));
     let first = link.next_event(most).await?;
-    if let (Event::StartTls, Some((config, name))) = (&first, tls) {
+    if let (Event::StartTls, Some(ServerProof { config, name })) = (&first, proof) {
         link.send_all(most).await?;
-        let (socket, mut protocol) = link.into_parts();
+        let (socket, protocol) = link.into_parts();
         let stream = connect(handle, config, name.clone(), socket, most).await.map_err(ConnectError::Tls)?;
         let mut link = Link::new(handle, MaybeTls::Tls(stream), protocol);
         link.start(|machine| machine.tls_established()).map_err(|error| match error {

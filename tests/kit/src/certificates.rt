@@ -1,4 +1,4 @@
-//! The certificates of both test servers, the one in memory and the one of `openssl`, as PEM texts.
+//! The certificates of the test servers, the one in memory and those a script starts, as PEM texts.
 //!
 //! They were made once with python3 `cryptography`: three roots, and three certificates for one server key, all of
 //! Ed25519, with a subjectAltName and the use serverAuth in those of the server. They are valid from 2025-01-01 to
@@ -10,6 +10,8 @@
 //!
 //! `scripts/peer.sh` takes the texts out of this file: each constant starts at `pub const <NAME>:` and ends at a line
 //! of `";`, with the lines of the PEM text between them.
+
+use rattlebell__base64::decode;
 
 /// The root of `SERVER` and `EXPIRED`.
 pub const ROOT: &str = "\
@@ -92,3 +94,9 @@ pub const KEY: &str = "\
 MC4CAQAwBQYDK2VwBCIEIOJt8OpMZVbGRU8C+YAmzFHatRVDxpm2K/tIXsxJTLKb
 -----END PRIVATE KEY-----
 ";
+
+/// The bytes a PEM text holds.
+pub fn der(pem: &str) -> Vec<u8> {
+    let body: String = pem.lines().filter(|line| !line.starts_with("-----")).collect();
+    decode(&body).unwrap()
+}

@@ -2,6 +2,7 @@
 
 use std::fmt::Debug;
 
+use beasync::Handle;
 use rattlebell__mysql_async::{Date, DateTime, Decimal, FromValue, ReadError, Time, Value, ValueError};
 
 use super::server::{Answer, Server};
@@ -15,7 +16,7 @@ pub fn run() {
     kinds();
     contents();
     options();
-    columns_of_a_row();
+    run_on_runtime(columns_of_a_row);
 }
 
 fn read<T: FromValue>(value: impl Into<Value>) -> Result<T, ValueError> {
@@ -150,22 +151,20 @@ fn options() {
     assert_eq!(read::<Value>(Value::Null), Ok(Value::Null));
 }
 
-fn columns_of_a_row() {
-    run_on_runtime(|handle| async move {
-        let server = Server::new();
-        let mut connection = server.connect(&handle).await;
-        let row = vec![Value::Int(300), Value::Null, Value::from("secret")];
-        server.answers("SELECT", Answer::Rows(vec!["id", "note", "name"], vec![row]));
-        let row = connection.fetch_first("SELECT", &[]).await.unwrap().unwrap();
-        assert_eq!(row.get::<u16>(0), Ok(300));
-        assert_eq!(row.get_named::<Option<String>>("note"), Ok(None));
-        assert_eq!(row.get_named::<String>("name"), Ok(String::from("secret")));
-        let refused = |index, error| ReadError::Value { index, error };
-        assert_eq!(row.get::<u8>(0), Err(refused(0, ValueError::OutOfRange)));
-        assert_eq!(row.get::<String>(1), Err(refused(1, ValueError::Null)));
-        let error = row.get_named::<i64>("name").unwrap_err();
-        assert_eq!(error, refused(2, ValueError::WrongKind));
-        assert!(!format!("{} {:?}", error, error).contains("secret"));
-        assert!(holds_laws(&error, &refused(2, ValueError::WrongKind), &refused(2, ValueError::OutOfRange)));
-    });
+async fn columns_of_a_row(handle: Handle) {
+    let server = Server::new();
+    let mut connection = server.connect(&handle).await;
+    let row = vec![Value::Int(300), Value::Null, Value::from("secret")];
+    server.answers("SELECT", Answer::Rows(vec!["id", "note", "name"], vec![row]));
+    let row = connection.fetch_first("SELECT", &[]).await.unwrap().unwrap();
+    assert_eq!(row.get::<u16>(0), Ok(300));
+    assert_eq!(row.get_named::<Option<String>>("note"), Ok(None));
+    assert_eq!(row.get_named::<String>("name"), Ok(String::from("secret")));
+    let refused = |index, error| ReadError::Value { index, error };
+    assert_eq!(row.get::<u8>(0), Err(refused(0, ValueError::OutOfRange)));
+    assert_eq!(row.get::<String>(1), Err(refused(1, ValueError::Null)));
+    let error = row.get_named::<i64>("name").unwrap_err();
+    assert_eq!(error, refused(2, ValueError::WrongKind));
+    assert!(!format!("{} {:?}", error, error).contains("secret"));
+    assert!(holds_laws(&error, &refused(2, ValueError::WrongKind), &refused(2, ValueError::OutOfRange)));
 }

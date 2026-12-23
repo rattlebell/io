@@ -1,96 +1,89 @@
 //! A server that breaks the protocol after the login. Each case is an error that ends the connection, never a panic.
 
+use beasync::Handle;
 use rattlebell__mysql_async::{Error, ProtocolError};
 
 use super::server::{error, ok, Answer, Server};
 use crate::runtime::{run_on_runtime, wait_until};
 
 pub fn run() {
-    request_for_a_file();
-    packets_that_are_none();
-    end_of_the_connection();
-    unasked_answers();
+    run_on_runtime(request_for_a_file);
+    run_on_runtime(packets_that_are_none);
+    run_on_runtime(end_of_the_connection);
+    run_on_runtime(unasked_answers);
 }
 
 /// The server asks for a file of this machine in place of an answer, whatever the statement was.
-fn request_for_a_file() {
-    run_on_runtime(|handle| async move {
-        for sql in ["SELECT 1", "LOAD DATA LOCAL INFILE '/etc/passwd' INTO TABLE a"] {
-            for is_text in [true, false] {
-                let server = Server::new();
-                server.answers(sql, Answer::Raw(vec![b"\xfb/etc/passwd".to_vec()]));
-                let mut connection = server.connect(&handle).await;
-                let result = if is_text {
-                    connection.run_text(sql).await.map(|_| ())
-                } else {
-                    connection.execute(sql, &[]).await.map(|_| ())
-                };
-                assert!(matches!(result, Err(Error::Protocol(ProtocolError::LocalInfile))), "{:?}", result);
-                assert!(matches!(connection.ping().await, Err(Error::Closed)));
-                // Nothing went to the server behind the statement.
-                drop(connection);
-                wait_until(&handle, "the end of the connection", || server.standing() == 0).await;
-                let log = server.take_log();
-                assert!(log.last().unwrap() == "end" && log[log.len() - 2].ends_with(sql), "{:?}", log);
-            }
-        }
-    });
-}
-
-fn packets_that_are_none() {
-    run_on_runtime(|handle| async move {
-        let cases: [Vec<Vec<u8>>; 7] = [
-            // Nothing, an OK that ends early, and an error without its code.
-            vec![vec![]],
-            vec![vec![0, 0]],
-            vec![vec![0xff]],
-            // A count of columns far beyond what comes.
-            vec![vec![0xfd, 0xff, 0xff, 0xff], vec![1, 2, 3]],
-            vec![vec![0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f], vec![1]],
-            // A column that names a longer text than it has.
-            vec![vec![1], vec![0xfd, 0xff, 0xff, 0xff, 0]],
-            // The definition of a column is a text.
-            vec![vec![1], b"nothing of the kind".to_vec()],
-        ];
-        for payloads in cases {
+async fn request_for_a_file(handle: Handle) {
+    for sql in ["SELECT 1", "LOAD DATA LOCAL INFILE '/etc/passwd' INTO TABLE a"] {
+        for is_text in [true, false] {
             let server = Server::new();
-            server.answers("SELECT 1", Answer::Raw(payloads.clone()));
+            server.answers(sql, Answer::Raw(vec![b"\xfb/etc/passwd".to_vec()]));
             let mut connection = server.connect(&handle).await;
-            let result = connection.run_text("SELECT 1").await;
-            assert!(matches!(result, Err(Error::Protocol(_))), "{:?}: {:?}", payloads, result);
+            let result = if is_text {
+                connection.run_text(sql).await.map(|_| ())
+            } else {
+                connection.execute(sql, &[]).await.map(|_| ())
+            };
+            assert!(matches!(result, Err(Error::Protocol(ProtocolError::LocalInfile))), "{:?}", result);
             assert!(matches!(connection.ping().await, Err(Error::Closed)));
+            // Nothing went to the server behind the statement.
+            drop(connection);
+            wait_until(&handle, "the end of the connection", || server.standing() == 0).await;
+            let log = server.take_log();
+            assert!(log.last().unwrap() == "end" && log[log.len() - 2].ends_with(sql), "{:?}", log);
         }
-    });
+    }
 }
 
-fn end_of_the_connection() {
-    run_on_runtime(|handle| async move {
+async fn packets_that_are_none(handle: Handle) {
+    let cases: [Vec<Vec<u8>>; 7] = [
+        // Nothing, an OK that ends early, and an error without its code.
+        vec![vec![]],
+        vec![vec![0, 0]],
+        vec![vec![0xff]],
+        // A count of columns far beyond what comes.
+        vec![vec![0xfd, 0xff, 0xff, 0xff], vec![1, 2, 3]],
+        vec![vec![0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f], vec![1]],
+        // A column that names a longer text than it has.
+        vec![vec![1], vec![0xfd, 0xff, 0xff, 0xff, 0]],
+        // The definition of a column is a text.
+        vec![vec![1], b"nothing of the kind".to_vec()],
+    ];
+    for payloads in cases {
         let server = Server::new();
-        server.answers("SELECT 1", Answer::Hangup);
+        server.answers("SELECT 1", Answer::Raw(payloads.clone()));
         let mut connection = server.connect(&handle).await;
-        assert!(matches!(connection.execute("SELECT 1", &[]).await, Err(Error::Socket(_))));
-        assert!(matches!(connection.execute("SELECT 1", &[]).await, Err(Error::Closed)));
-    });
+        let result = connection.run_text("SELECT 1").await;
+        assert!(matches!(result, Err(Error::Protocol(_))), "{:?}: {:?}", payloads, result);
+        assert!(matches!(connection.ping().await, Err(Error::Closed)));
+    }
+}
+
+async fn end_of_the_connection(handle: Handle) {
+    let server = Server::new();
+    server.answers("SELECT 1", Answer::Hangup);
+    let mut connection = server.connect(&handle).await;
+    assert!(matches!(connection.execute("SELECT 1", &[]).await, Err(Error::Socket(_))));
+    assert!(matches!(connection.execute("SELECT 1", &[]).await, Err(Error::Closed)));
 }
 
 /// What the server says behind the end of an answer belongs to no statement, so the next one does not take it.
-fn unasked_answers() {
-    run_on_runtime(|handle| async move {
-        let server = Server::new();
-        server.answers("DO 1", Answer::Raw(vec![ok(0), ok(0)]));
-        let mut connection = server.connect(&handle).await;
-        connection.run_text("DO 1").await.unwrap();
-        assert!(matches!(connection.run_text("DO 2").await, Err(Error::Protocol(_))));
+async fn unasked_answers(handle: Handle) {
+    let server = Server::new();
+    server.answers("DO 1", Answer::Raw(vec![ok(), ok()]));
+    let mut connection = server.connect(&handle).await;
+    connection.run_text("DO 1").await.unwrap();
+    assert!(matches!(connection.run_text("DO 2").await, Err(Error::Protocol(_))));
 
-        // The word of a server that ends an idle connection.
-        let server = Server::new();
-        let farewell = error(4031, "HY000", "The client was disconnected by the server because of inactivity");
-        server.answers("DO 1", Answer::Raw(vec![ok(0), farewell]));
-        let mut connection = server.connect(&handle).await;
-        connection.run_text("DO 1").await.unwrap();
-        match connection.run_text("DO 2").await {
-            Err(Error::EndedByServer(error)) => assert_eq!(error.code, 4031),
-            other => panic!("{:?}", other),
-        }
-    });
+    // The word of a server that ends an idle connection.
+    let server = Server::new();
+    let farewell = error(4031, "HY000", "The client was disconnected by the server because of inactivity");
+    server.answers("DO 1", Answer::Raw(vec![ok(), farewell]));
+    let mut connection = server.connect(&handle).await;
+    connection.run_text("DO 1").await.unwrap();
+    match connection.run_text("DO 2").await {
+        Err(Error::EndedByServer(error)) => assert_eq!(error.code, 4031),
+        other => panic!("{:?}", other),
+    }
 }

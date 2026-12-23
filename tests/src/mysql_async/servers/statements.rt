@@ -4,7 +4,7 @@ use rattlebell__mysql_async::{Error, Value, WarningLevel};
 
 use super::{Connection, Server};
 
-pub async fn run(server: Server) {
+pub async fn run(server: &Server) {
     for mode in server.modes() {
         let mut connection = server.connect(*mode).await;
         connection.run_text("DROP TABLE IF EXISTS books").await.unwrap();
@@ -13,8 +13,9 @@ pub async fn run(server: Server) {
         changed_rows(&mut connection).await;
         warnings(&mut connection).await;
         locked_table(&mut connection).await;
-        file_of_this_machine(&server, &mut connection).await;
-        statement_too_long_for_the_server(&server, connection).await;
+        one_statement_in_two_databases(server, server.connect(*mode).await).await;
+        file_of_this_machine(server, &mut connection).await;
+        statement_too_long_for_the_server(server, connection).await;
     }
 }
 
@@ -64,6 +65,24 @@ async fn locked_table(connection: &mut Connection) {
     assert!(matches!(&result, Err(Error::Server(error)) if error.code == 1099), "{:?}", result);
     connection.run_text("UNLOCK TABLES").await.unwrap();
     connection.execute("DELETE FROM books", &[]).await.unwrap();
+}
+
+/// Behind a `USE` a statement that ran before runs in the new database, so each table holds the row that was meant for
+/// it.
+async fn one_statement_in_two_databases(server: &Server, mut connection: Connection) {
+    for table in ["test.places", "other.places"] {
+        connection.run_text(&format!("DROP TABLE IF EXISTS {}", table)).await.unwrap();
+        connection.run_text(&format!("CREATE TABLE {} (id INT)", table)).await.unwrap();
+    }
+    let insert = "INSERT INTO places VALUES (?)";
+    connection.execute(insert, &[Value::Int(1)]).await.unwrap();
+    connection.run_text("USE other").await.unwrap();
+    connection.execute(insert, &[Value::Int(2)]).await.unwrap();
+    for (table, id) in [("test.places", 1), ("other.places", 2)] {
+        let rows = connection.fetch_all(&format!("SELECT id FROM {}", table), &[]).await.unwrap();
+        let ids: Vec<i64> = rows.iter().map(|row| row.get(0).unwrap()).collect();
+        assert_eq!(ids, [id], "{} {}", server.known.name, table);
+    }
 }
 
 /// The server allows it, and the client never offers it. So the server refuses the statement, asks for no file, and has

@@ -58,6 +58,27 @@ pub enum Verdict {
     Lost,
 }
 
+/// What the server says to a `GET_LOCK`.
+pub enum LockAnswer {
+    Given,
+    /// Another session kept the lock for all of the wait.
+    Held,
+    /// Neither the lock nor an error.
+    Refused,
+}
+
+impl LockAnswer {
+    /// Reads the row that answers a `GET_LOCK`, or gives `None` for one that is no answer to it.
+    pub fn read(row: &[Value]) -> Option<LockAnswer> {
+        match row {
+            [Value::Int(1)] => Some(LockAnswer::Given),
+            [Value::Int(0)] => Some(LockAnswer::Held),
+            [Value::Null] => Some(LockAnswer::Refused),
+            _ => None,
+        }
+    }
+}
+
 impl Ledger {
     /// The books of a session as the login leaves it, which owes the known state alone.
     pub fn new() -> Ledger {
@@ -110,7 +131,8 @@ impl Ledger {
 
     /// Takes a row nobody waits for. Where it gives the lock of a dropped call, that one has to be released.
     pub fn judge_row(&mut self, row: &[Value]) {
-        if let (Some(lock), [Value::Int(1)]) = (self.asked_lock.take(), row) {
+        let Some(lock) = self.asked_lock.take() else { return };
+        if let Some(LockAnswer::Given) = LockAnswer::read(row) {
             self.locks.push(lock);
         }
     }
@@ -120,8 +142,8 @@ impl Ledger {
         self.locks.push(lock);
     }
 
-    /// The command that pays the next debt, which is on its way from now on: the known state, then the rollback, so that
-    /// nobody gets a lock while the work under it is undone, then the locks, the last one first.
+    /// The command that pays the next debt, which is on its way from now on: the known state, then the rollback, so
+    /// that nobody gets a lock while the work under it is undone, then the locks, the last one first.
     pub fn pay(&mut self) -> Option<String> {
         let (payment, command) = if self.owes_known_state {
             self.owes_known_state = false;

@@ -1,17 +1,18 @@
 //! The state of a session at a real server, and its end.
 
 use beasync::join;
-use rattlebell__mysql_async::{Error, Value};
+use rattlebell__mysql_async::{Error, Session, Value};
 
-use super::{Connection, Server};
+use super::{Connection, Server, Stream};
 use crate::runtime::poll_once;
 
-pub async fn run(server: Server) {
+pub async fn run(server: &Server) {
     for mode in server.modes() {
-        known_state(&server, &mut server.connect(*mode).await).await;
-        killed_while_idle(&server, server.connect(*mode).await, server.connect(*mode).await).await;
-        killed_while_it_runs(&server, server.connect(*mode).await, server.connect(*mode).await).await;
-        changed_database(server.connect(*mode).await).await;
+        known_state(server, &mut server.connect(*mode).await).await;
+        killed_while_idle(server, server.connect(*mode).await, server.connect(*mode).await).await;
+        killed_while_it_runs(server, server.connect(*mode).await, server.connect(*mode).await).await;
+        changed_session(server, "USE other", server.connect(*mode).await).await;
+        changed_session(server, "SET ROLE reader", server.connect(*mode).await).await;
     }
 }
 
@@ -84,7 +85,7 @@ async fn killed_while_it_runs(server: &Server, mut victim: Connection, mut other
 pub const SLEEPS: &str = "User sleep";
 
 /// Waits until the server says `state` of the connection `id`.
-pub async fn wait_for_state(other: &mut Connection, id: u32, state: &str) {
+pub async fn wait_for_state(other: &mut Session<Stream>, id: u32, state: &str) {
     let sql = "SELECT 1 FROM information_schema.PROCESSLIST WHERE ID = ? AND STATE = ?";
     while other.fetch_first(sql, &[Value::from(id), Value::from(state)]).await.unwrap().is_none() {}
 }
@@ -103,9 +104,10 @@ pub async fn kill(id: u32, other: &mut Connection) {
     }
 }
 
-/// Nothing takes a `USE` back, so the connection ends.
-async fn changed_database(mut connection: Connection) {
-    connection.run_text("USE information_schema").await.unwrap();
-    assert!(matches!(connection.reset().await, Err(Error::DatabaseChanged)));
+/// What no reset takes back ends the connection.
+async fn changed_session(server: &Server, change: &str, mut connection: Connection) {
+    connection.run_text(change).await.unwrap();
+    let result = connection.reset().await;
+    assert!(matches!(&result, Err(Error::SessionChanged)), "{} {}: {:?}", server.known.name, change, result);
     assert!(matches!(connection.ping().await, Err(Error::Closed)));
 }

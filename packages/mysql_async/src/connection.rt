@@ -75,8 +75,8 @@ impl<S: Socket> Connection<S> {
     /// variables, temporary tables, prepared statements, and `Session::set_answer_timeout` are gone. A pool does it by
     /// itself.
     ///
-    /// The one thing that nothing takes back is a `USE`: where the session has another database than after the login,
-    /// this is `Error::DatabaseChanged` and the connection has ended.
+    /// No reset takes back a `USE`, a `SET ROLE`, or a `SET SESSION AUTHORIZATION`: where the session has another
+    /// database, role, or account than after the login, this is `Error::SessionChanged` and the connection has ended.
     #[unconfined]
     pub async fn reset(&mut self) -> Result<(), Error> {
         self.session.reset().await

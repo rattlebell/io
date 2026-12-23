@@ -3,9 +3,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use beasync::Handle;
 use rattlebell__mysql_async::{ServerKey, Settings, SettingsError, SslMode, Trust};
 
-use super::server::{ok, Server};
+use super::server::Server;
 use crate::lawful::holds_laws;
 use crate::runtime::run_on_runtime;
 
@@ -18,8 +19,12 @@ pub fn run() {
     server_keys();
     numbers();
     faults();
-    password_reaches_the_login();
+    run_on_runtime(password_reaches_the_login);
     assert!(holds_laws(&SettingsError::Malformed, &SettingsError::Malformed, &SettingsError::NotUtf8));
+    assert!(holds_laws(&SslMode::Disabled, &SslMode::Disabled, &SslMode::Verified));
+    let file = |name: &str| PathBuf::from(name);
+    assert!(holds_laws(&Trust::File(file("a")), &Trust::File(file("a")), &Trust::File(file("b"))));
+    assert!(holds_laws(&ServerKey::File(file("a")), &ServerKey::File(file("a")), &ServerKey::File(file("b"))));
 }
 
 fn read(url: &str) -> Settings {
@@ -103,6 +108,12 @@ fn numbers() {
 
 /// Each fault has its case, and none of them shows a part of the password, wherever a badly escaped one ends up.
 fn faults() {
+    let refused = |name, fault| SettingsError::Parameter { name, fault };
+    let no_mode = refused("ssl-mode", "is none of DISABLED, PREFERRED, REQUIRED, VERIFY_CA, and VERIFY_IDENTITY");
+    let no_flag = refused("get-server-public-key", "is neither true nor false");
+    let no_connect_timeout = refused("connect-timeout", "is no whole number of seconds from 1 on");
+    let no_answer_timeout = refused("answer-timeout", "is no whole number of seconds from 1 on");
+    let no_count = refused("statement-cache", "is no whole number");
     let faults = [
         ("", SettingsError::Scheme),
         ("db.example", SettingsError::Scheme),
@@ -139,22 +150,22 @@ fn faults() {
         ("mysql://app@db?SSL-MODE=REQUIRED", SettingsError::UnknownParameter),
         ("mysql://app@db?ssl-mode=REQUIRED&ssl-mode=REQUIRED", SettingsError::RepeatedParameter),
         ("mysql://app@db?ssl-mode=REQUIRED&ssl%2Dmode=DISABLED", SettingsError::RepeatedParameter),
-        ("mysql://app@db?ssl-mode={password}", SettingsError::SslMode),
-        ("mysql://app@db?ssl-mode", SettingsError::SslMode),
-        ("mysql://app@db?ssl-ca=", SettingsError::SslCa),
-        ("mysql://app@db?get-server-public-key=TRUE", SettingsError::GetServerPublicKey),
-        ("mysql://app@db?get-server-public-key", SettingsError::GetServerPublicKey),
-        ("mysql://app@db?server-public-key-path=", SettingsError::ServerPublicKeyPath),
+        ("mysql://app@db?ssl-mode={password}", no_mode),
+        ("mysql://app@db?ssl-mode", no_mode),
+        ("mysql://app@db?ssl-ca=", refused("ssl-ca", "names no file")),
+        ("mysql://app@db?get-server-public-key=TRUE", no_flag),
+        ("mysql://app@db?get-server-public-key", no_flag),
+        ("mysql://app@db?server-public-key-path=", refused("server-public-key-path", "names no file")),
         ("mysql://app@db?get-server-public-key=false&server-public-key-path=/k", SettingsError::TwoServerKeys),
         ("mysql://app@db?server-public-key-path=/k&get-server-public-key=true", SettingsError::TwoServerKeys),
-        ("mysql://app@db?connect-timeout=0", SettingsError::ConnectTimeout),
-        ("mysql://app@db?connect-timeout=%2B1", SettingsError::ConnectTimeout),
-        ("mysql://app@db?connect-timeout=1.5", SettingsError::ConnectTimeout),
-        ("mysql://app@db?answer-timeout=0", SettingsError::AnswerTimeout),
-        ("mysql://app@db?answer-timeout=18446744073709551616", SettingsError::AnswerTimeout),
-        ("mysql://app@db?answer-timeout=", SettingsError::AnswerTimeout),
-        ("mysql://app@db?statement-cache=-1", SettingsError::StatementCache),
-        ("mysql://app@db?statement-cache=", SettingsError::StatementCache),
+        ("mysql://app@db?connect-timeout=0", no_connect_timeout),
+        ("mysql://app@db?connect-timeout=%2B1", no_connect_timeout),
+        ("mysql://app@db?connect-timeout=1.5", no_connect_timeout),
+        ("mysql://app@db?answer-timeout=0", no_answer_timeout),
+        ("mysql://app@db?answer-timeout=18446744073709551616", no_answer_timeout),
+        ("mysql://app@db?answer-timeout=", no_answer_timeout),
+        ("mysql://app@db?statement-cache=-1", no_count),
+        ("mysql://app@db?statement-cache=", no_count),
     ];
     for (url, expected) in faults {
         let error = Settings::from_url(&url.replace("{password}", "hunter2")).err();
@@ -167,16 +178,13 @@ fn faults() {
 }
 
 /// The password has no reader, so a server that asks for it over TLS tells which one the URL gave.
-fn password_reaches_the_login() {
-    run_on_runtime(|handle| async move {
-        for written in ["p%40ss%3Aw%C3%B6+rd", "p%40ss:w%C3%B6+rd"] {
-            let server = Server::new();
-            // 1 and 4 ask for the password itself.
-            server.takes_login(|before, _| if before == 0 { vec![vec![1, 4]] } else { vec![ok(0)] });
-            let mut settings = read(&format!("mysql://app:{}@localhost", written));
-            settings.trust = Server::settings().trust;
-            server.connect_with(&handle, settings).await;
-            assert_eq!(server.logins()[1], "p@ss:wö+rd\0".as_bytes());
-        }
-    });
+async fn password_reaches_the_login(handle: Handle) {
+    for written in ["p%40ss%3Aw%C3%B6+rd", "p%40ss:w%C3%B6+rd"] {
+        let server = Server::new();
+        server.asks_for_password();
+        let mut settings = read(&format!("mysql://app:{}@localhost", written));
+        settings.trust = Server::settings().trust;
+        server.connect_with(&handle, settings).await;
+        assert_eq!(server.logins()[1], "p@ss:wö+rd\0".as_bytes());
+    }
 }

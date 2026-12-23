@@ -9,7 +9,9 @@
 mod key_exchange;
 mod server_key;
 
-use rattlebell__mysql::{Connection, ConnectionError, Event, Options, ProtocolError, SendError, TransactionState};
+use rattlebell__mysql::{
+    Connection as Machine, ConnectionError, Event, Options, ProtocolError, SendError, TransactionState,
+};
 
 use crate::error::Fault;
 use crate::settings::{Password, SslMode};
@@ -34,7 +36,6 @@ const NONCE_BYTES: usize = 20;
 pub struct Login {
     /// They demand TLS and hold the password too, which no other package reads out of them.
     pub options: Options,
-    pub ssl_mode: SslMode,
     pub password: Password,
     pub key: KeySource,
     /// Random bytes to encrypt the password with, new for each login.
@@ -43,7 +44,7 @@ pub struct Login {
 
 /// The client side of a connection, without its socket.
 pub struct Protocol {
-    machine: Connection,
+    machine: Machine,
     /// The login where no TLS protects it, or the greeting has yet to tell. Its packets are read here first.
     plain_login: Option<PlainLogin>,
     /// What goes to the server behind the output of the machine.
@@ -52,6 +53,8 @@ pub struct Protocol {
 
 struct PlainLogin {
     login: Login,
+    /// Whether it goes over TLS where the server offers that.
+    prefers_tls: bool,
     /// The bytes that are no whole packet yet.
     received: Vec<u8>,
     /// `None` until the greeting came.
@@ -59,18 +62,21 @@ struct PlainLogin {
 }
 
 impl Protocol {
-    /// A connection at its start.
-    pub fn new(login: Login) -> Protocol {
-        let machine = Connection::new(&login.options);
-        let plain_login = match login.ssl_mode {
+    /// A connection at its start, whose login is protected as `ssl_mode` says.
+    pub fn new(login: Login, ssl_mode: SslMode) -> Protocol {
+        let machine = Machine::new(&login.options);
+        let plain_login = match ssl_mode {
             SslMode::Verified => None,
-            SslMode::Preferred | SslMode::Disabled => Some(PlainLogin { login, received: Vec::new(), exchange: None }),
+            SslMode::Preferred | SslMode::Disabled => {
+                let prefers_tls = ssl_mode == SslMode::Preferred;
+                Some(PlainLogin { login, prefers_tls, received: Vec::new(), exchange: None })
+            }
         };
         Protocol { machine, plain_login, output: Vec::new() }
     }
 
-    /// The machine, for its commands and for `Connection::tls_established`.
-    pub fn machine(&mut self) -> &mut Connection {
+    /// The machine, for its commands and for `Machine::tls_established`.
+    pub fn machine(&mut self) -> &mut Machine {
         &mut self.machine
     }
 
@@ -87,15 +93,14 @@ impl Protocol {
     /// Has the server give the session its first state again, which `Event::Completed` answers. The statements prepared
     /// before are gone after it.
     pub fn reset(&mut self) -> Result<(), SendError> {
-        // Its answer is that of a ping, so the machine sends one, and its only byte is changed on the way.
-        let before = self.machine.take_output();
+        // Its answer is that of a ping, so the machine sends one. The only byte of that is the last one of the output,
+        // and is changed on the way.
         self.machine.ping()?;
-        let mut command = self.machine.take_output();
-        if let Some(code) = command.last_mut() {
+        let mut output = self.machine.take_output();
+        if let Some(code) = output.last_mut() {
             *code = RESET_SESSION;
         }
-        self.output.extend_from_slice(&before);
-        self.output.append(&mut command);
+        self.output.append(&mut output);
         Ok(())
     }
 
@@ -146,15 +151,14 @@ impl Protocol {
             }
             return Ok(());
         }
-        let login = &plain_login.login;
         // One that cannot be read here is no greeting for the machine either, which gives the reason.
         let greeting = Greeting::read(&payload).unwrap_or(Greeting { nonce: [0; NONCE_BYTES], offers_tls: false });
-        if login.ssl_mode == SslMode::Preferred && greeting.offers_tls {
+        if plain_login.prefers_tls && greeting.offers_tls {
             self.machine.receive(&packet(number, &payload))?;
             return self.leave_login();
         }
         // The machine has read nothing yet, so another one can take its place.
-        self.machine = Connection::new(&login.options.clone().without_tls());
+        self.machine = Machine::new(&plain_login.login.options.clone().without_tls());
         self.machine.receive(&packet(number, &payload))?;
         plain_login.exchange = Some(KeyExchange::new(&plain_login.login, greeting.nonce));
         Ok(())

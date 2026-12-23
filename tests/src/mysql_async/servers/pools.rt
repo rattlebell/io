@@ -3,14 +3,13 @@
 use std::mem::forget;
 use std::time::Duration;
 
-use beasync::{race, Either};
 use rattlebell__mysql_async::{Pool, PoolLimits, Value};
 
 use super::sessions::{kill, wait_for_state, SLEEPS};
 use super::{Connection, Server, Stream};
-use crate::runtime::within_patience;
+use crate::runtime::{drop_at, within_patience};
 
-pub async fn run(server: Server) {
+pub async fn run(server: &Server) {
     for mode in server.modes() {
         let mut settings = server.settings(*mode);
         // So each connection that lay idle is asked for a sign of life.
@@ -24,7 +23,7 @@ pub async fn run(server: Server) {
         everything_left_open(&pool, &mut other).await;
         dropped_while_it_runs(&pool, &mut other).await;
         ended_in_idle(&pool, &mut other).await;
-        other_database(&pool).await;
+        changed_session(server, &pool).await;
         within_patience(&server.handle, "the end of the pool", pool.close()).await;
     }
 }
@@ -54,7 +53,7 @@ async fn dropped_while_it_runs(pool: &Pool<Stream>, other: &mut Connection) {
     let mut connection = pool.take().await.unwrap();
     let id = connection.connection_id();
     let running = connection.fetch_first("SELECT 'before' FROM (SELECT SLEEP(0.3)) AS late", &[]);
-    assert!(matches!(race(running, wait_for_state(other, id, SLEEPS)).await, Either::Second(())));
+    drop_at(wait_for_state(other, id, SLEEPS), running).await;
     drop(connection);
     let mut connection = pool.take().await.unwrap();
     assert_eq!(connection.connection_id(), id);
@@ -73,14 +72,21 @@ async fn ended_in_idle(pool: &Pool<Stream>, other: &mut Connection) {
     connection.execute("DO 1", &[]).await.unwrap();
 }
 
-/// Nothing takes a `USE` back, so the next caller gets another connection, in the database of the settings.
-async fn other_database(pool: &Pool<Stream>) {
-    let mut connection = pool.take().await.unwrap();
-    let id = connection.connection_id();
-    connection.run_text("USE information_schema").await.unwrap();
-    drop(connection);
-    let mut connection = pool.take().await.unwrap();
-    assert!(connection.connection_id() != id);
-    let row = connection.fetch_first("SELECT DATABASE()", &[]).await.unwrap().unwrap();
-    assert_eq!(row.values(), [Value::from("test")]);
+/// No reset takes a `USE` or a `SET ROLE` back, so the next caller gets another connection, with the database and the
+/// role of the login.
+async fn changed_session(server: &Server, pool: &Pool<Stream>) {
+    let sql = "SELECT DATABASE(), CURRENT_ROLE()";
+    for change in ["USE other", "SET ROLE reader"] {
+        let mut connection = pool.take().await.unwrap();
+        let id = connection.connection_id();
+        let of_the_login = connection.fetch_first(sql, &[]).await.unwrap().unwrap();
+        connection.run_text(change).await.unwrap();
+        let changed = connection.fetch_first(sql, &[]).await.unwrap().unwrap();
+        assert!(changed.values() != of_the_login.values(), "{} {}", server.known.name, change);
+        drop(connection);
+        let mut connection = pool.take().await.unwrap();
+        assert!(connection.connection_id() != id, "{} {}", server.known.name, change);
+        let row = connection.fetch_first(sql, &[]).await.unwrap().unwrap();
+        assert_eq!(row.values(), of_the_login.values(), "{} {}", server.known.name, change);
+    }
 }

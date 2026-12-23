@@ -2,22 +2,24 @@
 
 //! Which prepared statements a connection keeps.
 
-/// Statements by their text, at most `capacity` of them. `T` is the statement as the server prepared it.
-pub struct StatementCache<T> {
+use rattlebell__mysql::Statement;
+
+/// Statements by their text, at most `capacity` of them.
+pub struct StatementCache {
     /// At least 1.
     capacity: usize,
     /// In the order of their last use, the latest at the end.
-    entries: Vec<(String, T)>,
+    entries: Vec<(String, Statement)>,
 }
 
-impl<T: Clone> StatementCache<T> {
+impl StatementCache {
     /// An empty cache for `capacity` statements, at least one.
-    pub fn new(capacity: usize) -> StatementCache<T> {
+    pub fn new(capacity: usize) -> StatementCache {
         StatementCache { capacity: capacity.max(1), entries: Vec::new() }
     }
 
     /// The statement with the text `sql`, which counts as used now.
-    pub fn use_statement(&mut self, sql: &str) -> Option<T> {
+    pub fn use_statement(&mut self, sql: &str) -> Option<Statement> {
         let index = self.entries.iter().position(|(text, _)| text == sql)?;
         let entry = self.entries.remove(index);
         let statement = entry.1.clone();
@@ -26,14 +28,14 @@ impl<T: Clone> StatementCache<T> {
     }
 
     /// Keeps `statement`, which `use_statement` did not find, and gives the one that has to go for it.
-    pub fn keep(&mut self, sql: &str, statement: T) -> Option<T> {
+    pub fn keep(&mut self, sql: &str, statement: Statement) -> Option<Statement> {
         let dropped = if self.entries.len() < self.capacity { None } else { Some(self.entries.remove(0).1) };
         self.entries.push((String::from(sql), statement));
         dropped
     }
 
-    /// Forgets every statement, since the server has forgotten them.
-    pub fn clear(&mut self) {
-        self.entries.clear();
+    /// Forgets every statement and gives them, for a server that has not forgotten them yet.
+    pub fn take_all(&mut self) -> Vec<Statement> {
+        self.entries.drain(..).map(|(_, statement)| statement).collect()
     }
 }

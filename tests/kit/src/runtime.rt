@@ -59,7 +59,12 @@ pub async fn join_tests(tests: Vec<JoinHandle<()>>) {
 }
 
 pub async fn within_patience<F: Future>(handle: &Handle, awaited: &str, future: F) -> F::Output {
-    match timeout(handle, patience(), future).await {
+    within(handle, patience(), awaited, future).await
+}
+
+/// `within_patience` for what may take another time than one test.
+pub async fn within<F: Future>(handle: &Handle, limit: Duration, awaited: &str, future: F) -> F::Output {
+    match timeout(handle, limit, future).await {
         Ok(output) => output,
         Err(_) => panic!("{} did not come", awaited),
     }
@@ -97,6 +102,29 @@ pub async fn until_ready<C: Future, W: Future>(beside: C, wanted: W) -> W::Outpu
     match race(beside, wanted).await {
         Either::First(_) => panic!("what runs beside the wanted output ended first"),
         Either::Second(output) => output,
+    }
+}
+
+/// Polls `call` until the other tasks had `turns` turns, and drops it then. It gives the output where there was one.
+pub async fn run_for<T, F: Future<Output = T>>(turns: usize, call: F) -> Option<T> {
+    match race(call, let_run(turns)).await {
+        Either::First(output) => Some(output),
+        Either::Second(()) => None,
+    }
+}
+
+/// Gives the other tasks `turns` turns.
+pub async fn let_run(turns: usize) {
+    for _ in 0..turns {
+        yield_now().await;
+    }
+}
+
+/// Lets `call` go on until `moment` is there, and drops it then. It must not have ended before.
+pub async fn drop_at<M: Future, C: Future>(moment: M, call: C) -> M::Output {
+    match race(moment, call).await {
+        Either::First(output) => output,
+        Either::Second(_) => panic!("the call ended before it was dropped"),
     }
 }
 
