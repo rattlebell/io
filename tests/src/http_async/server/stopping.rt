@@ -14,9 +14,10 @@ use rattlebell__http_async::{
 };
 
 use super::harness::{
-    ask_once, bind, far_deadlines, get, path_of, post_chunked, run_on_runtime, with_deadlines, with_state,
-    within_patience, Client, DropWitness, GreedySocket, Listening, Running, SingleListener, Stream, Work, GET,
+    answer_in_two_parts, ask_once, far_deadlines, get, path_of, post_chunked, with_deadlines, with_state, Client,
+    DropWitness, GreedySocket, Listening, Running, SingleListener, Stream, Work, GET,
 };
+use crate::runtime::{bind, run_on_runtime, within_patience};
 
 const LAST_GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
 const UPGRADE: &[u8] = b"GET /upgrade HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n";
@@ -154,15 +155,7 @@ async fn stop_with_running_handler(handle: Handle) {
 
 async fn stop_within_streamed_body(handle: Handle) {
     let work = Work::new();
-    let running = Running::start(&handle, patient_settings(), with_state(work.clone(), |work, _| async move {
-        let parts = Body::stream(move |mut writer| async move {
-            writer.write(b"first ".to_vec()).await?;
-            work.reach_gate().await;
-            writer.write(b"second".to_vec()).await?;
-            Ok(Headers::new())
-        });
-        Response::new(Status::OK, parts)
-    }));
+    let running = Running::start(&handle, patient_settings(), with_state(work.clone(), answer_in_two_parts));
     let address = running.address;
     let mut client = running.connect().await;
     client.send(GET).await;

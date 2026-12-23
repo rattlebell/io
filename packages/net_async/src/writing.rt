@@ -1,0 +1,27 @@
+#![dialect(Rust)]
+
+use std::io;
+
+use beasync::yield_now;
+
+use crate::socket::Socket;
+
+/// Writes all of `bytes`, and waits until they are on their way. If it is dropped before it is ready, the peer may have
+/// got a part.
+///
+/// The other tasks have a turn between two writes, so a peer that always takes more holds no worker for ever.
+#[unconfined]
+pub async fn write_all<S: Socket>(socket: &S, bytes: &[u8]) -> io::Result<()> {
+    let mut left = bytes;
+    while !left.is_empty() {
+        let count = socket.write(left).await?;
+        if count == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        left = &left[count..];
+        if !left.is_empty() {
+            yield_now().await;
+        }
+    }
+    socket.flush().await
+}

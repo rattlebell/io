@@ -1,0 +1,119 @@
+#![dialect(Rust)]
+
+//! How a client reaches a host: the lookup of its name, then attempts at its addresses that overlap, by RFC 8305. The
+//! order of the attempts and the delay between them are decided in `order`.
+
+use std::future::{poll_fn, Future};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+use beasync::net::resolve;
+use beasync::time::timeout;
+use beasync::Handle;
+
+use crate::error::ConnectError;
+use crate::order::{alternate_families, decide_head_start};
+use crate::socket::Connector;
+
+/// Connects to `port` of `host`, a name or an address, within `most`, which holds the lookup and every attempt.
+///
+/// The addresses of the host are tried as `connect_any` does, but closer together where `most` is short, by
+/// `order::decide_head_start`. A name is looked up as `std` does it, in `/etc/hosts` and then by DNS, on a thread where
+/// that may block. A lookup that outlasts `most` ends on its thread by itself. An address needs no lookup.
+#[unconfined]
+pub async fn connect<C: Connector>(
+    handle: &Handle,
+    connector: &C,
+    host: &str,
+    port: u16,
+    most: Duration,
+) -> Result<C::Socket, ConnectError> {
+    match timeout(handle, most, reach(handle, connector, host, port, most)).await {
+        Ok(result) => result,
+        Err(_) => Err(ConnectError::TimedOut),
+    }
+}
+
+#[unconfined]
+async fn reach<C: Connector>(
+    handle: &Handle,
+    connector: &C,
+    host: &str,
+    port: u16,
+    most: Duration,
+) -> Result<C::Socket, ConnectError> {
+    let start = Instant::now();
+    let addresses = match host.parse::<IpAddr>() {
+        Ok(address) => vec![SocketAddr::new(address, port)],
+        Err(_) => resolve(handle, host, port).await.map_err(ConnectError::Lookup)?,
+    };
+    let head_start = decide_head_start(most.saturating_sub(start.elapsed()), addresses.len());
+    connect_in_turns(handle, connector, addresses, head_start).await.map_err(ConnectError::Refused)
+}
+
+/// Connects to the first of `addresses` that answers, or gives the error of each. It has no deadline of its own.
+///
+/// The attempts start one after another, the families in turns: the next one once an attempt failed, or after 250
+/// milliseconds beside those that still run. So an address that never answers does not use up the time of the others.
+/// The attempts that lost are dropped.
+#[unconfined]
+pub async fn connect_any<C: Connector>(
+    handle: &Handle,
+    connector: &C,
+    addresses: Vec<SocketAddr>,
+) -> Result<C::Socket, Vec<(SocketAddr, io::Error)>> {
+    // Without a deadline the time that is left has no end.
+    let head_start = decide_head_start(Duration::MAX, addresses.len());
+    connect_in_turns(handle, connector, addresses, head_start).await
+}
+
+#[unconfined]
+async fn connect_in_turns<C: Connector>(
+    handle: &Handle,
+    connector: &C,
+    addresses: Vec<SocketAddr>,
+    head_start: Duration,
+) -> Result<C::Socket, Vec<(SocketAddr, io::Error)>> {
+    let mut untried = alternate_families(addresses).into_iter().peekable();
+    let mut running = Vec::new();
+    let mut failures = Vec::new();
+    loop {
+        if let Some(address) = untried.next() {
+            running.push(Attempt { address, connecting: Box::pin(connector.connect(handle, address)) });
+        }
+        if running.is_empty() {
+            return Err(failures);
+        }
+        let ended = match untried.peek() {
+            Some(_) => timeout(handle, head_start, first_ended(&mut running)).await.ok(),
+            None => Some(first_ended(&mut running).await),
+        };
+        match ended {
+            Some((_, Ok(socket))) => return Ok(socket),
+            Some((address, Err(error))) => failures.push((address, error)),
+            None => {}
+        }
+    }
+}
+
+struct Attempt<F> {
+    address: SocketAddr,
+    connecting: Pin<Box<F>>,
+}
+
+/// Waits for the first attempt that ends, and takes it out.
+#[unconfined]
+async fn first_ended<F: Future>(running: &mut Vec<Attempt<F>>) -> (SocketAddr, F::Output) {
+    poll_fn(|context| {
+        for index in 0..running.len() {
+            if let Poll::Ready(output) = running[index].connecting.as_mut().poll(context) {
+                return Poll::Ready((running.remove(index).address, output));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}

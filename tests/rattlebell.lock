@@ -34,6 +34,13 @@
         "rattlebell__url"
       ]
     },
+    "rattlebell__net_async": {
+      "source": "path",
+      "path": "../packages/net_async",
+      "dependencies": [
+        "beasync"
+      ]
+    },
     "rattlebell__rand": {
       "source": "registry",
       "version": "0.1.0",
