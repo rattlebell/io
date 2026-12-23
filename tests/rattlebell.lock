@@ -13,12 +13,19 @@
       "integrity": "sha256-g65SAHB8mCTOsJVL1cAmDJfKNoEIr5KmL98QzCfAEB8=",
       "dependencies": []
     },
+    "rattlebell__rand": {
+      "source": "registry",
+      "version": "0.1.0",
+      "integrity": "sha256-21M1lLAohonxxPsyFFstzwT1apOEkb7UASIVrvUPB5I=",
+      "dependencies": []
+    },
     "rattlebell__secure_random": {
       "source": "path",
       "path": "../packages/secure_random",
       "dependencies": [
         "rattlebell__base64",
-        "rattlebell__hex"
+        "rattlebell__hex",
+        "rattlebell__rand"
       ]
     }
   },

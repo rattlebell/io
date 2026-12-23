@@ -12,7 +12,8 @@ mod token;
 mod uniform;
 
 pub use answer::bytes_written;
-pub use error::{RangeError, SourceError, TokenError};
+pub use error::{SourceError, TokenError};
+pub use rattlebell__rand::RangeError;
 pub use source::{array, draw, fill};
 pub use token::{base64url_token, hex_token};
 pub use uniform::Uniform;

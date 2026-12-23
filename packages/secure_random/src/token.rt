@@ -12,7 +12,7 @@ use crate::source::fill;
 /// gives 32 bytes in 43. No bits are `TokenError::NoStrength`.
 #[unconfined]
 pub fn base64url_token(bits: u16) -> Result<String, TokenError> {
-    Ok(URL_SAFE_NO_PAD.encode(&secret(bits)?))
+    Ok(URL_SAFE_NO_PAD.encode(&draw_secret_bytes(bits)?))
 }
 
 /// A random token of at least `bits` bits in lower-case hexadecimal digits, for a place that takes no other text.
@@ -20,12 +20,13 @@ pub fn base64url_token(bits: u16) -> Result<String, TokenError> {
 /// `bits` is rounded up to whole bytes: 128 gives 32 digits, 256 gives 64. No bits are `TokenError::NoStrength`.
 #[unconfined]
 pub fn hex_token(bits: u16) -> Result<String, TokenError> {
-    Ok(rattlebell__hex::encode(&secret(bits)?))
+    Ok(rattlebell__hex::encode(&draw_secret_bytes(bits)?))
 }
 
-/// The fewest whole bytes that hold `bits` random bits, at most 8 KiB for a `u16`.
+/// The fewest whole bytes that hold `bits` random bits, at most 8 KiB for a `u16`. No bits are
+/// `TokenError::NoStrength`.
 #[unconfined]
-fn secret(bits: u16) -> Result<Vec<u8>, TokenError> {
+fn draw_secret_bytes(bits: u16) -> Result<Vec<u8>, TokenError> {
     if bits == 0 {
         return Err(TokenError::NoStrength);
     }
