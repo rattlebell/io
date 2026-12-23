@@ -47,18 +47,19 @@ jobs:
       - uses: ./.github/actions/setup
       - run: scripts/check-autobahn.sh
 
-  # --timeout bounds each of two runs of Bazel per program, the probe of the version of Bazel and the build, at 900
-  # seconds, so 30 minutes per program: an hour for the test program and one example. The limit of the job leaves 15
-  # minutes more for the pull of the image and the installs, so the job does not end before bell reports. A second
-  # example needs 30 more.
+  # --timeout bounds each of two runs of Bazel per program, the probe of the version of Bazel and the build, at 1800
+  # seconds, so an hour per program: two for the test program and one example. The build of the test program is the long
+  # one, 10 minutes and more, and grows with the tests of each package. The limit of the job leaves 15 minutes more for
+  # the pull of the image and the installs, so the job does not end before bell reports. A second example needs an hour
+  # more.
   verified-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 135
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: scripts/check-verified-build.sh --timeout 900
+      - run: scripts/check-verified-build.sh --timeout 1800
       # From a checkout without the test program the script has to fail, not to pass with nothing checked.
       - run: |
           mkdir -p "$RUNNER_TEMP/empty/scripts"
