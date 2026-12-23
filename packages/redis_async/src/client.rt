@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use beasync::time::timeout;
 use beasync::Handle;
 use rattlebell__net_async::Connector;
 use rattlebell__redis::Reply;
@@ -77,8 +78,8 @@ impl Client {
     /// the calls under way are answered and every connection is closed.
     ///
     /// It waits for each `Watching` that is still in use, so give back your own first. A `Subscriber` is not part of it
-    /// and goes on until it is dropped. Dropping the last clone instead closes the connections without a word to the
-    /// server.
+    /// and goes on until it is dropped. Dropping the last clone ends the connections too, but nobody learns when they are
+    /// gone.
     #[unconfined]
     pub async fn close(&self) {
         self.core.shared.close().await;
@@ -109,12 +110,13 @@ impl Core {
         loop {
             let result = match place {
                 Place::Shared => self.shared.ask(&calls, deadline.left()).await,
-                Place::Own { wait } => match self.lend().await {
-                    Ok(mut lent) => {
+                Place::Own { wait } => match timeout(&self.handle, deadline.left(), self.lend()).await {
+                    Ok(Ok(mut lent)) => {
                         let most = answer.saturating_add(wait).min(deadline.left());
                         lent.own().exchange(&calls.calls, most).await
                     }
-                    Err(error) => Err(error),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(Error::PoolExhausted),
                 },
             };
             let may_repeat = calls.is_repeatable && !deadline.left().is_zero();
