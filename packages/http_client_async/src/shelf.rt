@@ -1,43 +1,57 @@
 #![dialect(Rust)]
 
-/// A bounded map that keeps the entries asked for last. Once closed, it holds none and takes none.
+use std::sync::{Arc, Weak};
+
+/// A bounded map that keeps the entries asked for last, and knows those that left while somebody still uses them. Once
+/// closed, it takes none.
 pub(crate) struct Shelf<K, V> {
     most: usize,
-    /// The one asked for last stands at the end. `None` once the shelf is closed.
-    entries: Option<Vec<(K, V)>>,
+    /// The one asked for last stands at the end.
+    entries: Vec<(K, Arc<V>)>,
+    /// The values that made room, until nobody uses them any more.
+    evicted: Vec<Weak<V>>,
+    is_closed: bool,
 }
 
-/// What `Shelf::fetch` gives.
-pub(crate) struct Fetched<V> {
-    pub(crate) value: V,
+/// What `Shelf::get_or_make` gives.
+pub(crate) struct Gotten<V> {
+    pub(crate) value: Arc<V>,
     /// The value that left to make room.
-    pub(crate) evicted: Option<V>,
+    pub(crate) evicted: Option<Arc<V>>,
 }
 
-impl<K: Clone + PartialEq, V: Clone> Shelf<K, V> {
+impl<K: Clone + PartialEq, V> Shelf<K, V> {
     /// A shelf of `most` entries, and of one where that is 0.
     pub(crate) fn new(most: usize) -> Shelf<K, V> {
-        Shelf { most: most.max(1), entries: Some(Vec::new()) }
+        Shelf { most: most.max(1), entries: Vec::new(), evicted: Vec::new(), is_closed: false }
     }
 
     /// The value of `key`, which `make` makes where there is none, or `None` once the shelf is closed.
-    pub(crate) fn fetch(&mut self, key: &K, make: impl FnOnce() -> V) -> Option<Fetched<V>> {
-        let entries = self.entries.as_mut()?;
-        if let Some(index) = entries.iter().position(|(held, _)| held == key) {
-            let entry = entries.remove(index);
-            let value = entry.1.clone();
-            entries.push(entry);
-            return Some(Fetched { value, evicted: None });
+    pub(crate) fn get_or_make(&mut self, key: &K, make: impl FnOnce() -> V) -> Option<Gotten<V>> {
+        if self.is_closed {
+            return None;
         }
-        let evicted = if entries.len() < self.most { None } else { Some(entries.remove(0).1) };
-        let value = make();
-        entries.push((key.clone(), value.clone()));
-        Some(Fetched { value, evicted })
+        if let Some(index) = self.entries.iter().position(|(held, _)| held == key) {
+            let entry = self.entries.remove(index);
+            let value = entry.1.clone();
+            self.entries.push(entry);
+            return Some(Gotten { value, evicted: None });
+        }
+        let evicted = if self.entries.len() < self.most { None } else { Some(self.entries.remove(0).1) };
+        if let Some(evicted) = &evicted {
+            self.evicted.retain(|value| value.strong_count() > 0);
+            self.evicted.push(Arc::downgrade(evicted));
+        }
+        let value = Arc::new(make());
+        self.entries.push((key.clone(), value.clone()));
+        Some(Gotten { value, evicted })
     }
 
-    /// Closes the shelf for good, and gives the values it held.
-    pub(crate) fn close(&mut self) -> Vec<V> {
-        let entries = self.entries.take().unwrap_or_default();
-        entries.into_iter().map(|(_, value)| value).collect()
+    /// Closes the shelf for good, and gives the values it holds and those that left and are still in use. A further
+    /// call gives the same, but what nobody uses any more.
+    pub(crate) fn close(&mut self) -> Vec<Arc<V>> {
+        self.is_closed = true;
+        let held = self.entries.iter().map(|(_, value)| value.clone());
+        held.chain(self.evicted.iter().filter_map(|value| value.upgrade())).collect()
     }
 }

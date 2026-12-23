@@ -17,6 +17,7 @@ pub fn run() {
     run_on_runtime(redirect_to_the_own_machine);
     run_on_runtime(connections_refused_at_first);
     run_on_runtime(connection_lost_at_first);
+    run_on_runtime(retry_after_a_body_that_never_comes);
 }
 
 fn with_retries(max_retries: u32) -> Settings {
@@ -121,4 +122,20 @@ async fn connection_lost_at_first(handle: Handle) {
     .await;
     assert_eq!(response.unwrap().bytes(5).await.unwrap(), b"hello");
     arrivals.expect_none();
+}
+
+/// What nobody gets of a response is read beside the pause, so it takes no time of the whole.
+async fn retry_after_a_body_that_never_comes(handle: Handle) {
+    let pause = Duration::from_millis(300);
+    let mut settings = plain();
+    settings.retries = RetryPolicy { max_retries: 1, first_pause: pause, max_pause: pause };
+    settings.deadlines.whole = Duration::from_millis(500);
+    let (client, arrivals) = dialing(&handle, settings);
+    let (response, ()) = join(client.get(URL).send(), async {
+        let mut first = arrivals.next().await;
+        answer(&mut first, "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 10\r\n\r\n").await;
+        answer(&mut arrivals.next().await, HELLO).await;
+    })
+    .await;
+    assert_eq!(response.unwrap().bytes(5).await.unwrap(), b"hello");
 }

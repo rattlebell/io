@@ -55,7 +55,7 @@ impl Default for Settings {
 
 impl Settings {
     /// Whether the parts go together.
-    pub(crate) fn check(&self) -> Result<(), SettingsError> {
+    pub(crate) fn validate(&self) -> Result<(), SettingsError> {
         match (self.reach, &self.proxy) {
             (Reach::Public, Some(_)) => Err(SettingsError::GuardWithProxy),
             _ => Ok(()),
@@ -71,8 +71,8 @@ pub struct Limits {
     pub connections: usize,
     /// The most connections to one origin that lie idle.
     pub idle: usize,
-    /// The most origins the client keeps connections to. For one more, the origin asked longest ago leaves with its
-    /// idle connections. With 0 the client keeps one.
+    /// The most origins the client keeps connections to. For one more, the origin asked longest ago leaves: its
+    /// connections close once no request uses one of them any more. With 0 the client keeps one.
     pub origins: usize,
     /// How old a connection may be to take another request.
     pub life: Duration,

@@ -174,16 +174,7 @@ fn has_prefix(text: &str, prefix: &str) -> bool {
 /// a `=`, all of it and nothing.
 fn split_at_equals(piece: &[u8]) -> (&[u8], &[u8]) {
     match piece.iter().position(|byte| *byte == b'=') {
-        Some(equals) => (trim_blanks(&piece[..equals]), trim_blanks(&piece[equals + 1..])),
-        None => (trim_blanks(piece), b""),
-    }
-}
-
-/// `text` without the spaces and tabs around it.
-fn trim_blanks(text: &[u8]) -> &[u8] {
-    let is_content = |byte: &u8| !matches!(*byte, b' ' | b'\t');
-    match (text.iter().position(is_content), text.iter().rposition(is_content)) {
-        (Some(first), Some(last)) => &text[first..last + 1],
-        _ => b"",
+        Some(equals) => (piece[..equals].trim_ascii(), piece[equals + 1..].trim_ascii()),
+        None => (piece.trim_ascii(), b""),
     }
 }

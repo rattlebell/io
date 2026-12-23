@@ -9,10 +9,13 @@ pub struct Deadlines {
     /// Until a connection stands: the wait for a free one, the lookup of the name, TCP, the tunnel through a proxy, and
     /// the TLS handshake together. An idle connection of the pool is there at once.
     pub connect: Duration,
-    /// From the last byte of the request to the end of the head of its response.
+    /// From the last byte of the request to the end of the head of its response. An interim response does not begin it
+    /// anew.
     pub head: Duration,
-    /// Between two pieces of a body. For the response it runs while a caller waits for the next piece, and for the
-    /// request until the server took the next portion of at most 16 KiB.
+    /// Until the server took the next portion of the request, of at most 16 KiB, and between two pieces of the body of
+    /// the response. It runs only while a caller waits for the response or its next piece, and once the head is there,
+    /// each portion the server took begins it anew. Before the head, the function of a streamed body may take longer
+    /// for its next bytes.
     pub pause: Duration,
     /// From the call of `RequestBuilder::send` to the end of the body of the response, with every redirect and every
     /// retry in it. Raise it for a long download.

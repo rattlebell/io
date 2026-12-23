@@ -103,7 +103,24 @@ impl Error {
             | Error::TimedOut(Phase::Connect) => Some(Failure::NotSent),
             Error::Response(ResponseError::ClosedBeforeResponse | ResponseError::ClosedInsideResponse)
             | Error::TimedOut(Phase::Head | Phase::Pause) => Some(Failure::ConnectionLost),
-            _ => None,
+            Error::Url { .. }
+            | Error::Request(_)
+            | Error::Authorization(_)
+            | Error::Form(_)
+            | Error::Random(_)
+            | Error::NotPublic
+            | Error::NoRoots
+            | Error::ServerName(_)
+            | Error::ProxyRefused { .. }
+            | Error::Proxy(_)
+            | Error::Tls(_)
+            | Error::TimedOut(Phase::Whole)
+            | Error::Response(_)
+            | Error::BodyAborted
+            | Error::BodyLength(_)
+            | Error::BodyGone
+            | Error::Redirect(_)
+            | Error::Closed => None,
         }
     }
 }

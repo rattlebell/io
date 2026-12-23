@@ -3,6 +3,8 @@
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::time::Duration;
 
+use rattlebell__http_client::{Body, Failure, Request};
+
 /// How often and after which pause a request is sent again. `RetryPolicy::default()` sends none again.
 ///
 /// The client retries what may pass by itself: a connection that did not come about, one that was lost, and a response
@@ -35,8 +37,38 @@ impl RetryPolicy {
         if retried >= self.max_retries || asked > self.max_pause {
             return None;
         }
-        let doubled = 2u32.checked_pow(retried).and_then(|factor| self.first_pause.checked_mul(factor));
-        let longest = doubled.unwrap_or(Duration::MAX).min(self.max_pause);
+        let longest = self.first_pause.saturating_mul(2u32.saturating_pow(retried)).min(self.max_pause);
         Some((asked.max(longest / 2), asked.max(longest)))
     }
+}
+
+/// Whether `request` can be sent a second time: its body is none or whole, and not one a function writes once.
+pub(crate) fn is_repeatable(request: &Request) -> bool {
+    match request.body() {
+        Body::Empty | Body::Whole(_) => true,
+        Body::Sized(_) | Body::Chunked => false,
+    }
+}
+
+/// Whether `request` may go out once more after `failure`: it can, and the server may get it twice.
+pub(crate) fn may_go_again(request: &Request, failure: Failure) -> bool {
+    is_repeatable(request) && request.may_retry(failure)
+}
+
+/// The least and the longest pause before `request` goes out again after `failure`, or `None` where the outcome is
+/// what its caller gets. `retried` and `asked` are those of `RetryPolicy::pauses`.
+///
+/// The longest pause has to end within `left`, what is left of the whole, so the draw between the two decides nothing.
+pub(crate) fn pauses_before_retry(
+    policy: &RetryPolicy,
+    request: &Request,
+    failure: Failure,
+    retried: u32,
+    asked: Option<Duration>,
+    left: Duration,
+) -> Option<(Duration, Duration)> {
+    if !may_go_again(request, failure) {
+        return None;
+    }
+    policy.pauses(retried, asked).filter(|(_, longest)| *longest < left)
 }

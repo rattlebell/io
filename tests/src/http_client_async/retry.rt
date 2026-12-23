@@ -28,6 +28,9 @@ fn pauses_double_up_to_the_longest() {
     assert_eq!(endless.pauses(5, None), Some((Duration::MAX / 2, Duration::MAX)));
     let hasty = RetryPolicy { max_retries: 1, first_pause: seconds(9), max_pause: Duration::ZERO };
     assert_eq!(hasty.pauses(0, None), Some((Duration::ZERO, Duration::ZERO)));
+    // Twice nothing is nothing, also where the factor is more than a `u32` holds.
+    let restless = RetryPolicy { max_retries: 40, first_pause: Duration::ZERO, max_pause: seconds(10) };
+    assert_eq!(restless.pauses(32, None), Some((Duration::ZERO, Duration::ZERO)));
 }
 
 fn the_wait_a_server_asks_for() {

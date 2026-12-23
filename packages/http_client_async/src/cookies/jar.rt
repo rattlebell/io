@@ -93,7 +93,7 @@ impl CookieJar {
             }
         }
         // Stable, so cookies of paths of one length stay in the order of their creation.
-        sent.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
+        sent.sort_by(|left, right| right.path.len().cmp(&left.path.len()));
         let pairs: Vec<String> = sent.iter().map(|cookie| format!("{}={}", cookie.name, cookie.value)).collect();
         if pairs.is_empty() { None } else { Some(pairs.join("; ")) }
     }
@@ -151,8 +151,11 @@ fn overlays(new: &Cookie, old: &Cookie) -> bool {
 }
 
 /// Whether one of the two replaces the other (section 5.7, step 23).
-fn is_same_cookie(a: &Cookie, b: &Cookie) -> bool {
-    a.name == b.name && a.domain == b.domain && a.is_host_only == b.is_host_only && a.path == b.path
+fn is_same_cookie(left: &Cookie, right: &Cookie) -> bool {
+    left.name == right.name
+        && left.domain == right.domain
+        && left.is_host_only == right.is_host_only
+        && left.path == right.path
 }
 
 /// Whether `cookie` goes with a request to `place` (section 5.8.3, step 3).

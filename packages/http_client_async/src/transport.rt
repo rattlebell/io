@@ -6,7 +6,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use rattlebell__http_client::{Body, Headers, Request, Response};
+use rattlebell__http_client::{Headers, Request, Response};
 
 use crate::body::Produce;
 use crate::deadlines::Deadlines;
@@ -22,7 +22,8 @@ pub(crate) trait Transport: Send + Sync {
     #[unconfined]
     fn send<'a>(&'a self, order: Order<'a>) -> Waiting<'a, Result<Answer, Error>>;
 
-    /// Closes the idle connections in order, and refuses each later request with `Error::Closed`.
+    /// Closes the idle connections in order, waits for those a request still uses, and refuses each later request with
+    /// `Error::Closed`.
     #[unconfined]
     fn close(&self) -> Waiting<'_, ()>;
 }
@@ -34,14 +35,6 @@ pub(crate) struct Order<'a> {
     /// further one is `Error::BodyGone`.
     pub(crate) stream: Option<Produce>,
     pub(crate) deadlines: &'a Deadlines,
-}
-
-/// Whether `request` can be sent a second time: its body is none or whole, and not one a function writes once.
-pub(crate) fn is_repeatable(request: &Request) -> bool {
-    match request.body() {
-        Body::Empty | Body::Whole(_) => true,
-        Body::Sized(_) | Body::Chunked => false,
-    }
 }
 
 /// The head of a response, and its body to come.

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use beasync::Handle;
 use rattlebell__http_client::{
-    Connection as AfterTunnel, Endpoint, Event, Exchange as Machine, Limits as MessageLimits, ResponseError, Tunnel,
+    Connection, Endpoint, Event, Exchange, Limits as MessageLimits, ResponseError, Tunnel,
 };
 use rattlebell__net_async::{is_quiet, write_all, Connector, Socket};
 use rattlebell__pool_async::ConnectionLifecycle;
@@ -17,12 +17,12 @@ use rattlebell__url::Host;
 
 use crate::error::Error;
 use crate::exchange::next_event;
-use crate::guard;
+use crate::guard::connect_within;
 use crate::proxy::Proxy;
 use crate::settings::Reach;
 
 /// A connection to an origin, ready for a request.
-pub(crate) struct Connection<S> {
+pub(crate) struct OriginConnection<S> {
     /// Shared with the exchange the connection is lent for.
     pub(crate) socket: Arc<MaybeTls<S>>,
     /// Whether no request is open on it. The network clears it as it lends the connection, and sets it again at the
@@ -63,10 +63,10 @@ impl<C: Connector> Route<C> {
 
     /// A connection whose bytes go to the origin, straight or through the tunnel of the proxy.
     #[unconfined]
-    async fn reach(&self) -> Result<C::Socket, Error> {
+    async fn open_socket(&self) -> Result<C::Socket, Error> {
         let Way { handle, connector, reach, proxy, message_limits, .. } = &*self.way;
         let next_hop = proxy.as_ref().map_or(&self.endpoint, Proxy::endpoint);
-        let socket = guard::reach(handle, connector, *reach, &host_text(next_hop), next_hop.port()).await?;
+        let socket = connect_within(handle, connector, *reach, &host_text(next_hop), next_hop.port()).await?;
         if let Some(proxy) = proxy {
             open_tunnel(&socket, &proxy.tunnel_to(&self.endpoint), *message_limits).await?;
         }
@@ -75,14 +75,14 @@ impl<C: Connector> Route<C> {
 }
 
 impl<C: Connector> ConnectionLifecycle for Route<C> {
-    type Connection = Connection<C::Socket>;
+    type Connection = OriginConnection<C::Socket>;
     type Error = Error;
 
     #[unconfined]
-    async fn open(&self) -> Result<Connection<C::Socket>, Error> {
+    async fn open(&self) -> Result<OriginConnection<C::Socket>, Error> {
         // First, so that a request that cannot go out opens no connection.
         let protection = self.protection()?;
-        let socket = self.reach().await?;
+        let socket = self.open_socket().await?;
         let socket = match protection {
             // TLS itself refuses a server that selects another protocol than the one offered. One that selects none
             // speaks HTTP/1.1.
@@ -94,16 +94,16 @@ impl<C: Connector> ConnectionLifecycle for Route<C> {
             None => MaybeTls::Plain(socket),
         };
         // Idle from the start, since the pool keeps it for the next caller where the one it was opened for is gone.
-        Ok(Connection { socket: Arc::new(socket), is_idle: true, has_served: false })
+        Ok(OriginConnection { socket: Arc::new(socket), is_idle: true, has_served: false })
     }
 
     #[unconfined]
-    fn is_good(&self, connection: &mut Connection<C::Socket>) -> bool {
+    fn is_good(&self, connection: &mut OriginConnection<C::Socket>) -> bool {
         connection.is_idle && is_quiet(&*connection.socket)
     }
 
     #[unconfined]
-    async fn close(&self, connection: Connection<C::Socket>) {
+    async fn close(&self, connection: OriginConnection<C::Socket>) {
         // A server that is gone already needs no farewell.
         let _ = connection.socket.shutdown().await;
     }
@@ -112,7 +112,7 @@ impl<C: Connector> ConnectionLifecycle for Route<C> {
 /// Asks the proxy at the other end of `socket` for `tunnel`. After an `Ok` the socket reaches the origin.
 #[unconfined]
 async fn open_tunnel<S: Socket>(socket: &S, tunnel: &Tunnel, limits: MessageLimits) -> Result<(), Error> {
-    let (mut machine, head) = Machine::connect(tunnel, limits);
+    let (mut machine, head) = Exchange::connect(tunnel, limits);
     // A proxy that takes no byte may still have said why, and else the reading meets the end of the connection.
     let _ = write_all(socket, &head).await;
     loop {
@@ -126,7 +126,7 @@ async fn open_tunnel<S: Socket>(socket: &S, tunnel: &Tunnel, limits: MessageLimi
         }
     }
     match machine.finish() {
-        AfterTunnel::HandedOver { received } if received.is_empty() => Ok(()),
+        Connection::HandedOver { received } if received.is_empty() => Ok(()),
         // The origin says nothing before it is asked, so the proxy or someone on the way sent these bytes. The answer
         // to a CONNECT has no body, so any of them is too many.
         _ => Err(Error::Proxy(ResponseError::BodyTooLarge)),

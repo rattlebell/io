@@ -106,7 +106,7 @@ impl Response {
             match self.read_chunk().await {
                 Ok(Some(chunk)) => self.gathered.extend_from_slice(&chunk),
                 Ok(None) => return Ok(mem::take(&mut self.gathered)),
-                Err(error) => return Err(self.break_off(error)),
+                Err(error) => return Err(error),
             }
         }
         Err(self.break_off(BodyError::TooLarge))

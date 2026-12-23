@@ -4,15 +4,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use beasync::time::sleep;
 use beasync::{join, race, Either, Handle};
 use rattlebell__http_async as server;
 use rattlebell__http_client_async::{
     Body, BodyError, Client, ConnectError, Deadlines, Error, Phase, RequestBuilder, ResponseError, Settings,
 };
 
-use super::connector::{answer, dialing, expect_close, greet, open, plain, Connecting, Peer, HELLO, URL};
+use super::connector::{answer, dialing, expect_close, greet, open, plain, Connecting, Peer, HELD, HELLO, URL};
 use crate::http_async::server::harness::Running;
-use crate::runtime::{bind, poll_once, run_on_runtime, within_patience};
+use crate::runtime::{bind, poll_once, read_more, run_on_runtime, within_patience};
 
 /// The first part of a response of ten bytes.
 const HALF: &str = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nfirst";
@@ -38,6 +39,11 @@ pub fn run() {
     run_on_runtime(server_that_takes_nothing);
     run_on_runtime(closed_client);
     run_on_runtime(close_waits_for_a_response);
+    run_on_runtime(caller_that_takes_its_time);
+    run_on_runtime(response_that_stops_beside_an_open_body);
+    run_on_runtime(long_upload_behind_an_early_head);
+    run_on_runtime(answer_at_the_last_byte_of_a_body);
+    run_on_runtime(close_waits_for_an_origin_that_left);
 }
 
 fn with_connect(connect: Duration) -> Deadlines {
@@ -383,6 +389,113 @@ async fn close_waits_for_a_response(handle: Handle) {
     let (response, _) = join(client.get(URL).send(), answer(&mut peer, HALF)).await;
     let mut response = response.unwrap();
     // Each call waits, the second one too.
+    assert!(poll_once(client.close()).await.is_none());
+    assert!(poll_once(client.close()).await.is_none());
+    peer.send(b" last").await;
+    assert_eq!(response.bytes(10).await.unwrap(), b"first last");
+    within_patience(&handle, "the end of the client", client.close()).await;
+    expect_close(&mut peer).await;
+}
+
+fn with_pause(pause: Duration) -> Deadlines {
+    Deadlines { pause, ..Deadlines::default() }
+}
+
+/// A body of `length` bytes and a mark behind them.
+fn marked(length: usize) -> Body {
+    Body::from([vec![b'x'; length].as_slice(), b"end"].concat())
+}
+
+/// A part of the request still waits for the server, and no time counts in which the caller asks for nothing.
+async fn caller_that_takes_its_time(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let request = client.post(URL).with_body(marked(2 * HELD)).with_deadlines(with_pause(Duration::from_millis(50)));
+    let (response, mut peer) = join(request.send(), async {
+        let mut peer = arrivals.next().await;
+        answer(&mut peer, HALF).await;
+        peer
+    })
+    .await;
+    let mut response = response.unwrap();
+    // Calls the caller gives up. They fill the connection, so the next portion waits for the server.
+    for _ in 0..20 {
+        assert!(poll_once(response.bytes(10)).await.is_none());
+    }
+    sleep(&handle, Duration::from_millis(100)).await;
+    let (bytes, ()) = join(response.bytes(10), async {
+        peer.read_until(b"end").await;
+        peer.send(b" last").await;
+    })
+    .await;
+    assert_eq!(bytes.unwrap(), b"first last");
+}
+
+async fn response_that_stops_beside_an_open_body(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let body = Body::stream(|_writer| std::future::pending());
+    let request = client.post(URL).with_body(body).with_deadlines(with_pause(Duration::from_millis(50)));
+    let (response, _peer) = join(request.send(), async {
+        let mut peer = arrivals.next().await;
+        answer(&mut peer, HALF).await;
+        peer
+    })
+    .await;
+    assert_eq!(response.unwrap().bytes(10).await, Err(BodyError::TimedOut(Phase::Pause)));
+}
+
+/// The server takes the body for longer than the pause in all, and each portion of it well within one.
+async fn long_upload_behind_an_early_head(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let request = client.post(URL).with_body(marked(4 * HELD)).with_deadlines(with_pause(Duration::from_millis(200)));
+    let (response, mut peer) = join(request.send(), async {
+        let mut peer = arrivals.next().await;
+        answer(&mut peer, HALF).await;
+        peer
+    })
+    .await;
+    let mut response = response.unwrap();
+    let (bytes, ()) = join(response.bytes(10), async {
+        let mut read = Vec::new();
+        // A read takes at most 4 KiB, so the client still has more to send than the connection holds after these.
+        for _ in 0..40 {
+            sleep(&handle, Duration::from_millis(10)).await;
+            read_more(&handle, &peer.stream, &mut read).await.unwrap();
+        }
+        peer.read_until(b"end").await;
+        peer.send(b" last").await;
+    })
+    .await;
+    assert_eq!(bytes.unwrap(), b"first last");
+}
+
+/// The request went out whole, so its connection serves the next one, however fast the answer came.
+async fn answer_at_the_last_byte_of_a_body(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let mut peer = open(&client, &arrivals).await;
+    let body = Body::sized(4, |mut writer| async move { writer.write(b"four".to_vec()).await });
+    let (response, ()) = join(client.put(URL).with_body(body).send(), async {
+        peer.read_until(b"four").await;
+        peer.send(HELLO.as_bytes()).await;
+    })
+    .await;
+    assert_eq!(response.unwrap().bytes(5).await.unwrap(), b"hello");
+    greet(&client, &mut peer).await;
+    arrivals.expect_none();
+}
+
+async fn close_waits_for_an_origin_that_left(handle: Handle) {
+    let mut settings = plain();
+    settings.limits.origins = 1;
+    let (client, arrivals) = dialing(&handle, settings);
+    let mut peer = open(&client, &arrivals).await;
+    let (response, _) = join(client.get(URL).send(), answer(&mut peer, HALF)).await;
+    let mut response = response.unwrap();
+    let (other, _) = join(client.get("http://192.0.2.1:81/").send(), async {
+        answer(&mut arrivals.next().await, HELLO).await
+    })
+    .await;
+    assert_eq!(other.unwrap().bytes(5).await.unwrap(), b"hello");
+
     assert!(poll_once(client.close()).await.is_none());
     assert!(poll_once(client.close()).await.is_none());
     peer.send(b" last").await;

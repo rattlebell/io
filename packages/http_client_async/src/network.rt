@@ -18,10 +18,11 @@ use crate::body::Produce;
 use crate::connection::{Route, Way};
 use crate::deadlines::Deadlines;
 use crate::error::{Error, Phase, SettingsError};
-use crate::exchange::{Exchange, Lent, Outgoing};
+use crate::exchange::{run_exchange, Lent, Outgoing};
+use crate::retry::may_go_again;
 use crate::settings::{Settings, Trust};
-use crate::shelf::{Fetched, Shelf};
-use crate::transport::{is_repeatable, Answer, Order, Transport, Waiting};
+use crate::shelf::{Gotten, Shelf};
+use crate::transport::{Answer, Order, Transport, Waiting};
 
 /// The transport over the network: a pool of connections per origin.
 ///
@@ -31,7 +32,8 @@ pub(crate) struct Network<C, L: ConnectionLifecycle> {
     way: Arc<Way<C>>,
     /// Those of each pool.
     limits: PoolLimits,
-    pools: Pools<L>,
+    /// One per origin. The lock is held over no wait.
+    pools: Mutex<Shelf<Endpoint, Pool<L>>>,
 }
 
 impl<C: Connector> Network<C, Route<C>> {
@@ -57,17 +59,22 @@ impl<C: Connector> Network<C, Route<C>> {
                 life: limits.life,
                 idle_time: limits.idle_time,
             },
-            pools: Pools::new(limits.origins),
+            pools: Mutex::new(Shelf::new(limits.origins)),
         })
     }
 
-    /// The pool of the origin `endpoint`.
+    /// The pool of the origin `endpoint`. Whoever uses a connection of it holds it, since `close_pools` waits for the
+    /// pools that somebody holds.
     #[unconfined]
-    fn pool_of(&self, endpoint: &Endpoint) -> Result<Pool<Route<C>>, Error> {
-        self.pools.fetch(endpoint, || {
+    fn pool_of(&self, endpoint: &Endpoint) -> Result<Arc<Pool<Route<C>>>, Error> {
+        let gotten = self.pools.lock().unwrap().get_or_make(endpoint, || {
             let route = Route { way: self.way.clone(), endpoint: endpoint.clone() };
             Pool::new(&self.way.handle, self.limits, route)
-        })
+        });
+        // After the lock, since a pool that nobody uses goes here with its idle connections.
+        let Gotten { value, evicted } = gotten.ok_or(Error::Closed)?;
+        drop(evicted);
+        Ok(value)
     }
 
     /// Brings `order` to its response, over a second connection where the first had gone stale in the pool. The connect
@@ -78,12 +85,12 @@ impl<C: Connector> Network<C, Route<C>> {
         let pool = self.pool_of(request.endpoint())?;
         let pooled = self.within_connect(deadlines, lend(&pool)).await?;
         let has_served = pooled.has_served;
-        match self.exchange(pooled, request, stream, deadlines).await {
+        match self.exchange(&pool, pooled, request, stream, deadlines).await {
             Err(error) if has_served && is_stale(request, &error) => {}
             result => return result,
         }
         let pooled = self.within_connect(deadlines, lend_unserved(&pool)).await?;
-        self.exchange(pooled, request, None, deadlines).await
+        self.exchange(&pool, pooled, request, None, deadlines).await
     }
 
     /// What `lending` gives, within `Deadlines::connect`.
@@ -98,10 +105,11 @@ impl<C: Connector> Network<C, Route<C>> {
         }
     }
 
-    /// Sends `request` over the connection `pooled`, which the exchange gives back or closes.
+    /// Sends `request` over the connection `pooled` of `pool`, which the exchange gives back or closes.
     #[unconfined]
     async fn exchange(
         &self,
+        pool: &Arc<Pool<Route<C>>>,
         pooled: Pooled<Route<C>>,
         request: &Request,
         stream: Option<Produce>,
@@ -109,45 +117,26 @@ impl<C: Connector> Network<C, Route<C>> {
     ) -> Result<Answer, Error> {
         let outgoing = Outgoing::start(request, stream, self.way.message_limits)?;
         let socket = pooled.socket.clone();
-        Exchange::begin(&self.way.handle, socket, Box::new(pooled), outgoing, deadlines).await
-    }
-}
-
-/// The pools of a client, one per origin. No lock leaves this type, and none is held over a wait.
-struct Pools<L: ConnectionLifecycle> {
-    open: Mutex<Shelf<Endpoint, Pool<L>>>,
-    /// Those that `close` took off the shelf, so that each call of it waits for them.
-    closed: Mutex<Vec<Pool<L>>>,
-}
-
-impl<L: ConnectionLifecycle> Pools<L> {
-    #[unconfined]
-    fn new(most: usize) -> Pools<L> {
-        Pools { open: Mutex::new(Shelf::new(most)), closed: Mutex::default() }
+        let loan = Loan { pooled, _pool: pool.clone() };
+        run_exchange(&self.way.handle, socket, Box::new(loan), outgoing, deadlines).await
     }
 
-    /// The pool of the origin `endpoint`, which `make` makes where there is none.
+    /// Closes every pool in use, and waits for the end of their connections.
     #[unconfined]
-    fn fetch(&self, endpoint: &Endpoint, make: impl FnOnce() -> Pool<L>) -> Result<Pool<L>, Error> {
-        let fetched = self.open.lock().unwrap().fetch(endpoint, make);
-        // A pool that made room drops here, with its idle connections and after the lock.
-        fetched.map(|Fetched { value, .. }| value).ok_or(Error::Closed)
-    }
-
-    /// Closes the shelf and then every pool that stood on it, and waits for the end of their connections.
-    #[unconfined]
-    async fn close(&self) {
-        let pools = self.take_all();
+    async fn close_pools(&self) {
+        let pools = self.pools.lock().unwrap().close();
         join_all(pools.iter().map(|pool| pool.close()).collect()).await;
     }
+}
 
-    #[unconfined]
-    fn take_all(&self) -> Vec<Pool<L>> {
-        // Locked first, so that a second call waits until the first has moved the pools here.
-        let mut closed = self.closed.lock().unwrap();
-        closed.extend(self.open.lock().unwrap().close());
-        closed.clone()
-    }
+/// A connection lent for one exchange, with its pool, so that `Network::close` finds that pool while the exchange
+/// lasts.
+///
+/// It is generic over `L` for the reason `Network` gives.
+struct Loan<L: ConnectionLifecycle> {
+    /// Drops first, so that the connection comes back before its pool goes.
+    pooled: Pooled<L>,
+    _pool: Arc<Pool<L>>,
 }
 
 impl<C: Connector> Transport for Network<C, Route<C>> {
@@ -158,16 +147,16 @@ impl<C: Connector> Transport for Network<C, Route<C>> {
 
     #[unconfined]
     fn close(&self) -> Waiting<'_, ()> {
-        Box::pin(self.pools.close())
+        Box::pin(self.close_pools())
     }
 }
 
-impl<C: Connector> Lent for Pooled<Route<C>> {
+impl<C: Connector> Lent for Loan<Route<C>> {
     #[unconfined]
     fn give_back(self: Box<Self>) {
-        let mut pooled = *self;
-        pooled.is_idle = true;
-        pooled.has_served = true;
+        let mut loan = *self;
+        loan.pooled.is_idle = true;
+        loan.pooled.has_served = true;
     }
 }
 
@@ -201,8 +190,7 @@ async fn lend_unserved<C: Connector>(pool: &Pool<Route<C>>) -> Result<Pooled<Rou
 /// on its way, and `request` may go out once more.
 fn is_stale(request: &Request, error: &Error) -> bool {
     matches!(error, Error::Response(ResponseError::ClosedBeforeResponse))
-        && is_repeatable(request)
-        && error.failure().is_some_and(|failure| request.may_retry(failure))
+        && error.failure().is_some_and(|failure| may_go_again(request, failure))
 }
 
 /// The config of TLS that holds servers to `trust`, or `None` where it names no root.

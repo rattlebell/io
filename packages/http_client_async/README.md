@@ -82,7 +82,7 @@ library or a framework keeps one in a plain field.
 - `get`, `head`, `post`, `put`, `patch`, and `delete`, each from a URL to a `RequestBuilder`, and
   `request(method: Method, url: &str)` for any other method.
 - `cookies(&self) -> Option<CookieJar>`: a copy of the cookies it holds now, such as to keep them for the next start.
-- `close(&self)`: ends every connection in order, and waits for those in use, so read or drop your responses first.
+- `close(&self)`: ends the idle connections in order, and waits for those in use, so read or drop your responses first.
   Without it the idle ones close with the last clone.
 
 `Settings` has a `Default`; name the fields you change and take the others from it:
@@ -102,7 +102,7 @@ library or a framework keeps one in a plain field.
 | ----------- | ------- | ----------------------------------------------------------------------------------------------- |
 | `connect`   | 10 s    | until a connection stands: a free place in the pool, the lookup, TCP, the tunnel, and TLS       |
 | `head`      | 30 s    | from the last byte of the request to the end of the head of the response                        |
-| `pause`     | 30 s    | between two pieces of a body, and until the server took the next 16 KiB of a request            |
+| `pause`     | 30 s    | while you wait: for the next piece of a body, and until the server took 16 KiB of a request     |
 | `whole`     | 5 min   | from `send` to the end of the body, with every redirect and every retry                         |
 
 | `Limits`      | Default                          | What it holds                                                         |
@@ -202,7 +202,8 @@ Your own `with_header("x-api-key", ..)` is no credential to the client: take `wi
   a streamed body. A certificate that does not hold, a proxy that refuses for good, and the guard end at once. The pause
   is drawn between half of the longest and the longest, which doubles each time. A server that asks for more by
   `retry-after` gets it, up to `max_pause`; one that asks for more than that gets no retry. When the retries end, the
-  last outcome is yours, whether a response or an error. A pause that would not end within `whole` is not begun.
+  last outcome is yours, whether a response or an error. No retry follows where its longest pause would not end within
+  `whole`.
 - **Redirects** follow 301, 302, 303, 307, and 308 as a browser does: a `POST` turns into a `GET` but for 307 and 308,
   and a 303 turns every method into one but `HEAD`. To another origin `authorization`, `cookie`, and each
   `with_credential` header stay behind. A streamed body went out already, so a redirect that needs it again is

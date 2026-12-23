@@ -5,21 +5,20 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use beasync::Handle;
-use rattlebell__net_async::{connect, Connector};
+use rattlebell__net_async::{connect, ConnectError, Connector};
 
 use crate::address::is_public;
 use crate::error::Error;
 use crate::settings::Reach;
 
-/// Connects to `port` of `host`, a name or an address, over those of its addresses that `reach` allows. It has no
-/// deadline, since its caller holds one over more than this.
+/// Connects to `port` of `host`, a name or an address, over those of its addresses that `reach` allows. It is
+/// `Error::NotPublic` where that is none of them. It has no deadline, since its caller holds one over more than this.
 #[unconfined]
-pub(crate) async fn reach<C: Connector>(
+pub(crate) async fn connect_within<C: Connector>(
     handle: &Handle,
     connector: &Arc<C>,
     reach: Reach,
@@ -29,21 +28,35 @@ pub(crate) async fn reach<C: Connector>(
     match reach {
         Reach::Anywhere => connect(handle, &**connector, host, port, Duration::MAX).await.map_err(Error::Connect),
         Reach::Public => {
-            let guarded = Guarded { connector: connector.clone(), has_refused: AtomicBool::new(false) };
-            match connect(handle, &guarded, host, port, Duration::MAX).await {
-                Ok(socket) => Ok(socket),
-                Err(_) if guarded.has_refused.load(Ordering::Relaxed) => Err(Error::NotPublic),
-                Err(error) => Err(Error::Connect(error)),
-            }
+            let guarded = Guarded { connector: connector.clone() };
+            connect(handle, &guarded, host, port, Duration::MAX).await.map_err(|error| {
+                if has_refused_each(&error) { Error::NotPublic } else { Error::Connect(error) }
+            })
         }
     }
+}
+
+/// Whether the guard refused each address that `error` names. Where another one failed by itself, a later try may
+/// reach it.
+#[unconfined]
+fn has_refused_each(error: &ConnectError) -> bool {
+    match error {
+        ConnectError::Refused(failures) => {
+            !failures.is_empty() && failures.iter().all(|(address, _)| is_refused(address.ip()))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the guard refuses `address`.
+#[unconfined]
+fn is_refused(address: IpAddr) -> bool {
+    !is_public(address) || may_be_own(address)
 }
 
 /// The connector of the caller, which gets the addresses of the public internet alone.
 struct Guarded<C> {
     connector: Arc<C>,
-    /// Whether it refused an address. An `io::Error` keeps no more than a text, so it cannot tell.
-    has_refused: AtomicBool,
 }
 
 impl<C: Connector> Connector for Guarded<C> {
@@ -51,8 +64,7 @@ impl<C: Connector> Connector for Guarded<C> {
 
     #[unconfined]
     async fn connect(&self, handle: &Handle, address: SocketAddr) -> io::Result<C::Socket> {
-        if !is_public(address.ip()) || may_be_own(address.ip()) {
-            self.has_refused.store(true, Ordering::Relaxed);
+        if is_refused(address.ip()) {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
         self.connector.connect(handle, address).await

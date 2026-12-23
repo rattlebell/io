@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use beasync::time::{sleep, timeout};
-use beasync::{yield_now, Handle};
+use beasync::{join, yield_now, Handle};
 use rattlebell__datetime::DateTime;
-use rattlebell__http_client::{Body, Failure, Method, RedirectPolicy, Request, Response as Head};
+use rattlebell__http_client::{Failure, Method, RedirectPolicy, Request, Response as Head};
 use rattlebell__net_async::Connector;
 use rattlebell__secure_random::{draw, Uniform};
 use rattlebell__url::Url;
@@ -18,16 +18,18 @@ use crate::deadlines::{Deadlines, End};
 use crate::error::{Error, Phase, SettingsError};
 use crate::fake::{Fake, FakeTransport};
 use crate::network::Network;
+use crate::redirect::next_hop;
 use crate::request::RequestBuilder;
 use crate::response::Response;
+use crate::retry::{pauses_before_retry, RetryPolicy};
 use crate::settings::{Reach, Settings};
-use crate::transport::{is_repeatable, Answer, Order, Piece, Pieces, Transport};
+use crate::transport::{Answer, Order, Piece, Pieces, Transport};
 
 /// The most bytes read of a response that nobody gets, such as a redirect, so that its connection can be used again.
 /// A longer one costs more than a new connection.
 const DRAIN_BYTES: usize = 64 * 1024;
 
-/// How many seconds that may take.
+/// The most seconds that may take.
 const DRAIN_SECONDS: u64 = 1;
 
 /// An HTTP/1.1 client. Build it once, and share it: a clone is the same client, with the same connections and cookies.
@@ -42,7 +44,11 @@ pub struct Client {
 struct Shared {
     handle: Handle,
     transport: Box<dyn Transport>,
-    settings: Settings,
+    /// Those of a request that brings none.
+    deadlines: Deadlines,
+    redirects: Option<RedirectPolicy>,
+    retries: RetryPolicy,
+    reach: Reach,
     /// `None` where the client keeps no cookies.
     cookies: Option<Mutex<CookieJar>>,
 }
@@ -52,7 +58,7 @@ impl Client {
     /// of the system where `settings` trust them, and opens no connection yet.
     #[unconfined]
     pub fn new<C: Connector>(handle: &Handle, connector: C, settings: Settings) -> Result<Client, SettingsError> {
-        settings.check()?;
+        settings.validate()?;
         let network = Network::new(handle, connector, &settings)?;
         Ok(Client::over(handle, Box::new(network), settings))
     }
@@ -60,15 +66,18 @@ impl Client {
     /// The same client with `fake` in the place of the network, for a test.
     #[unconfined]
     pub fn fake(handle: &Handle, settings: Settings, fake: &Fake) -> Result<Client, SettingsError> {
-        settings.check()?;
+        settings.validate()?;
         let transport = FakeTransport::new(handle, fake, settings.limits.message);
         Ok(Client::over(handle, Box::new(transport), settings))
     }
 
     #[unconfined]
     fn over(handle: &Handle, transport: Box<dyn Transport>, settings: Settings) -> Client {
-        let cookies = settings.cookies.clone().map(Mutex::new);
-        Client { shared: Arc::new(Shared { handle: handle.clone(), transport, settings, cookies }) }
+        // The secrets among the others, such as the password of the proxy, go with the drop of the rest.
+        let Settings { deadlines, redirects, retries, reach, cookies, .. } = settings;
+        let cookies = cookies.map(Mutex::new);
+        let shared = Shared { handle: handle.clone(), transport, deadlines, redirects, retries, reach, cookies };
+        Client { shared: Arc::new(shared) }
     }
 
     /// A `GET` of `url`, an absolute URL of `http` or `https`. Nothing happens before `RequestBuilder::send`, which
@@ -104,7 +113,7 @@ impl Client {
 
     /// A request of any method, such as `Method::parse` gives one.
     pub fn request(&self, method: Method, url: &str) -> RequestBuilder {
-        RequestBuilder::new(self.clone(), method, url, self.shared.settings.deadlines)
+        RequestBuilder::new(self.clone(), method, url, self.shared.deadlines)
     }
 
     /// A copy of the cookies the client holds now, or `None` where it keeps none.
@@ -113,7 +122,7 @@ impl Client {
     }
 
     /// Closes the client: a later request is `Error::Closed`, the idle connections close in order, and it waits for
-    /// those a request still uses.
+    /// those a request still uses, also where their origin has left by `Limits::origins`.
     #[unconfined]
     pub async fn close(&self) {
         self.shared.transport.close().await
@@ -154,18 +163,20 @@ impl Shared {
             let outcome = self.send_once(&request, stream.take(), deadlines).await;
             if let Some(pause) = self.pause_before_retry(&request, &outcome, retries, whole) {
                 retries += 1;
-                if let Ok(answer) = outcome {
-                    drain(&self.handle, answer.body).await;
+                match outcome {
+                    Ok(answer) => {
+                        join(drain(&self.handle, answer.body, pause), sleep(&self.handle, pause)).await;
+                    }
+                    Err(_) => sleep(&self.handle, pause).await,
                 }
-                sleep(&self.handle, pause).await;
                 continue;
             }
             let answer = outcome?;
-            match next_hop(self.settings.redirects.as_ref(), &request, &answer.head, redirects)? {
+            match next_hop(self.redirects.as_ref(), &request, &answer.head, redirects)? {
                 None => return Ok(Response::new(&self.handle, request.url().clone(), answer, whole)),
                 Some(next) => {
                     redirects += 1;
-                    drain(&self.handle, answer.body).await;
+                    drain(&self.handle, answer.body, Duration::MAX).await;
                     request = next;
                 }
             }
@@ -180,7 +191,7 @@ impl Shared {
         stream: Option<Produce>,
         deadlines: &Deadlines,
     ) -> Result<Answer, Error> {
-        if self.settings.reach == Reach::Public && !is_public_host(request.endpoint().host()) {
+        if self.reach == Reach::Public && !is_public_host(request.endpoint().host()) {
             return Err(Error::NotPublic);
         }
         // The next request of a redirect is made from the one without the cookies, so each hop asks the jar anew.
@@ -215,7 +226,7 @@ impl Shared {
     }
 
     /// The pause after which `request` goes out again, after `retries` of them, or `None` where `outcome` is what its
-    /// caller gets. That is also so where the pause would not end before `whole`.
+    /// caller gets.
     #[unconfined]
     fn pause_before_retry(
         &self,
@@ -232,32 +243,9 @@ impl Shared {
             }
             Err(error) => (error.failure()?, None),
         };
-        if !is_repeatable(request) || !request.may_retry(failure) {
-            return None;
-        }
-        let (least, longest) = self.settings.retries.pauses(retries, asked)?;
-        let pause = draw_between(least, longest);
-        if pause < whole.left(Instant::now()) { Some(pause) } else { None }
-    }
-}
-
-/// The request that follows `head`, the response to `request`, or `None` where that response is what the caller gets.
-///
-/// The body of a request that is not repeatable is gone by now. So only a 303, which asks for the next request without
-/// one, leads on from there.
-fn next_hop(
-    policy: Option<&RedirectPolicy>,
-    request: &Request,
-    head: &Head,
-    redirects: u32,
-) -> Result<Option<Request>, Error> {
-    let Some(policy) = policy else {
-        return Ok(None);
-    };
-    match policy.next_request(request, head, redirects).map_err(Error::Redirect)? {
-        None => Ok(None),
-        Some(next) if is_repeatable(request) || (head.status() == 303 && *next.body() == Body::Empty) => Ok(Some(next)),
-        Some(_) => Err(Error::BodyGone),
+        let left = whole.left(Instant::now());
+        let (least, longest) = pauses_before_retry(&self.retries, request, failure, retries, asked, left)?;
+        Some(draw_between(least, longest))
     }
 }
 
@@ -278,11 +266,12 @@ fn now() -> Option<DateTime> {
     DateTime::from_system_time(SystemTime::now()).ok()
 }
 
-/// Reads what is left of a response nobody gets. One that is long or slow is dropped, which closes its connection.
+/// Reads what is left of a response nobody gets, for `most` and never longer than `DRAIN_SECONDS`. One that is long or
+/// slow is dropped, which closes its connection.
 #[unconfined]
-async fn drain(handle: &Handle, body: Box<dyn Pieces>) {
+async fn drain(handle: &Handle, body: Box<dyn Pieces>, most: Duration) {
     let mut body = body;
-    let _ = timeout(handle, Duration::from_secs(DRAIN_SECONDS), read_out(&mut *body)).await;
+    let _ = timeout(handle, most.min(Duration::from_secs(DRAIN_SECONDS)), read_out(&mut *body)).await;
 }
 
 #[unconfined]

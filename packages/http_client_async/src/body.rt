@@ -7,7 +7,7 @@ use std::future::Future;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::pin::Pin;
 
-use beasync::sync::channel;
+use beasync::sync::channel::{self, TryRecvError};
 use beasync::{race, Either};
 
 /// The body of a request breaks off: `BodyWriter::write` gives it when nobody takes the body any more, and the function
@@ -143,5 +143,12 @@ impl Stream {
             ended?;
         }
         Ok(self.chunks.recv().await)
+    }
+
+    /// Whether the function has ended and `next` would give `None`. Where it would give bytes they are lost, so ask it
+    /// only once nobody calls `next` again.
+    #[unconfined]
+    pub(crate) fn has_ended(&mut self) -> bool {
+        self.producing.is_none() && self.chunks.try_recv() == Err(TryRecvError::Closed)
     }
 }
