@@ -1,1 +1,193 @@
-pub fn run() {}
+//! What each type takes out of an answer and what it refuses, in the shapes of RESP2 and of RESP3.
+
+use std::fmt::Debug;
+
+use beasync::{join, Handle};
+use rattlebell__redis_async::commands::{self, StreamId};
+use rattlebell__redis_async::{
+    AnswerError, Command, Double, Error, FromReply, Reply, ReplyError, Request, ServerError, Settings,
+};
+
+use super::server::{bulk, Server};
+use crate::runtime::run_on_runtime;
+
+pub fn run() {
+    texts();
+    numbers();
+    numbers_out_of_range();
+    booleans();
+    ok_alone();
+    ids_of_entries();
+    null_only_as_an_option();
+    lists();
+    pairs_of_both_protocols();
+    an_answer_as_it_came();
+    errors_inside_an_answer();
+    run_on_runtime(own_reader);
+    run_on_runtime(error_before_the_reader);
+    run_on_runtime(answer_of_another_type);
+}
+
+fn read<T: FromReply>(reply: Reply) -> Result<T, ReplyError> {
+    T::from_reply(reply)
+}
+
+/// Holds that `reply` is no `T`, and that the error names `expected`.
+#[track_caller]
+fn refuses<T: FromReply + PartialEq + Debug>(reply: Reply, expected: &'static str) {
+    assert_eq!(read::<T>(reply), Err(ReplyError::Unexpected { expected }));
+}
+
+fn text(text: &str) -> Reply {
+    Reply::Bulk(text.as_bytes().to_vec())
+}
+
+fn fault() -> ServerError {
+    ServerError { code: "WRONGTYPE".to_string(), message: "of a key".to_string() }
+}
+
+fn texts() {
+    let no_text = vec![0xff, 0x00];
+    assert_eq!(read(Reply::Bulk(no_text.clone())), Ok(no_text.clone()));
+    assert_eq!(read(Reply::Simple(b"PONG".to_vec())), Ok(b"PONG".to_vec()));
+    refuses::<Vec<u8>>(Reply::Integer(1), "a string");
+
+    assert_eq!(read(text("a value")), Ok("a value".to_string()));
+    assert_eq!(read(Reply::Verbatim { format: *b"txt", text: b"a text".to_vec() }), Ok("a text".to_string()));
+    refuses::<String>(Reply::Bulk(no_text), "a string of UTF-8");
+    refuses::<String>(Reply::Array(vec![text("a")]), "a string");
+}
+
+fn numbers() {
+    assert_eq!(read(Reply::Integer(-7)), Ok(-7_i64));
+    assert_eq!(read(text("-7")), Ok(-7_i64));
+    refuses::<i64>(text("7.5"), "an integer");
+    refuses::<i64>(Reply::Double(Double::new(7.0)), "an integer");
+
+    assert_eq!(read(Reply::Integer(7)), Ok(7_u64));
+    refuses::<u64>(text("many"), "a count");
+
+    assert_eq!(read(Reply::Double(Double::new(1.5))), Ok(1.5_f64));
+    assert_eq!(read(text("1.5")), Ok(1.5_f64));
+    assert_eq!(read(text("-inf")), Ok(f64::NEG_INFINITY));
+    assert_eq!(read(Reply::Integer(2)), Ok(2.0_f64));
+    refuses::<f64>(text("much"), "a number");
+}
+
+fn numbers_out_of_range() {
+    assert_eq!(read(text("9223372036854775807")), Ok(i64::MAX));
+    refuses::<i64>(text("9223372036854775808"), "an integer");
+    refuses::<i64>(Reply::BigNumber("9223372036854775808".to_string()), "an integer");
+    refuses::<u64>(Reply::Integer(-1), "a count");
+    refuses::<f64>(text("1e999"), "a number");
+}
+
+fn booleans() {
+    assert_eq!(read(Reply::Boolean(true)), Ok(true));
+    assert_eq!(read(Reply::Integer(0)), Ok(false));
+    refuses::<bool>(Reply::Integer(2), "a boolean");
+    refuses::<bool>(text("1"), "a boolean");
+}
+
+fn ok_alone() {
+    assert_eq!(read(Reply::Simple(b"OK".to_vec())), Ok(()));
+    refuses::<()>(Reply::Simple(b"QUEUED".to_vec()), "OK");
+    refuses::<()>(Reply::Integer(1), "OK");
+}
+
+fn ids_of_entries() {
+    assert_eq!(read(text("5-1")), Ok(StreamId { milliseconds: 5, sequence: 1 }));
+    refuses::<StreamId>(text("5"), "the id of an entry");
+    refuses::<StreamId>(Reply::Integer(5), "the id of an entry");
+}
+
+/// A value that is not there is never taken for an empty one or for 0.
+fn null_only_as_an_option() {
+    refuses::<()>(Reply::Null, "OK");
+    refuses::<Vec<u8>>(Reply::Null, "a string");
+    refuses::<String>(Reply::Null, "a string");
+    refuses::<i64>(Reply::Null, "an integer");
+    refuses::<u64>(Reply::Null, "a count");
+    refuses::<f64>(Reply::Null, "a number");
+    refuses::<bool>(Reply::Null, "a boolean");
+    refuses::<StreamId>(Reply::Null, "the id of an entry");
+    refuses::<Vec<String>>(Reply::Null, "an array");
+    refuses::<Vec<(String, String)>>(Reply::Null, "pairs");
+
+    assert_eq!(read(Reply::Null), Ok(None::<String>));
+    assert_eq!(read(text("")), Ok(Some(String::new())));
+    refuses::<Option<i64>>(text("x"), "an integer");
+}
+
+fn lists() {
+    let items = || vec![text("b"), text("a")];
+    assert_eq!(read(Reply::Array(items())), Ok(vec!["b".to_string(), "a".to_string()]));
+    assert_eq!(read(Reply::Set(items())), Ok(vec!["b".to_string(), "a".to_string()]));
+    assert_eq!(read(Reply::Array(Vec::new())), Ok(Vec::<String>::new()));
+    assert_eq!(read(Reply::Array(vec![Reply::Integer(1), Reply::Null])), Ok(vec![Some(1_i64), None]));
+    refuses::<Vec<i64>>(Reply::Array(vec![Reply::Integer(1), Reply::Null]), "an integer");
+    refuses::<Vec<String>>(text("a"), "an array");
+}
+
+fn pairs_of_both_protocols() {
+    let known = || Ok(vec![("a".to_string(), 1_i64), ("b".to_string(), 2)]);
+    let map = Reply::Map(vec![(text("a"), text("1")), (text("b"), text("2"))]);
+    assert_eq!(read(map), known());
+    assert_eq!(read(Reply::Array(vec![text("a"), text("1"), text("b"), text("2")])), known());
+    let nested = vec![Reply::Array(vec![text("a"), text("1")]), Reply::Array(vec![text("b"), text("2")])];
+    assert_eq!(read(Reply::Array(nested)), known());
+
+    refuses::<Vec<(String, i64)>>(Reply::Array(vec![text("a"), text("1"), text("b")]), "pairs");
+    refuses::<Vec<(String, i64)>>(Reply::Map(vec![(text("a"), text("x"))]), "an integer");
+}
+
+fn an_answer_as_it_came() {
+    assert_eq!(read(Reply::Null), Ok(Reply::Null));
+    let nested = Reply::Array(vec![Reply::Boolean(true), Reply::Error(fault())]);
+    assert_eq!(read(nested.clone()), Ok(nested));
+    assert_eq!(read::<Reply>(Reply::Error(fault())), Err(ReplyError::Server(fault())));
+}
+
+/// A script can answer an error as one item of its array. Whoever reads that item gets what the server said.
+fn errors_inside_an_answer() {
+    let with_fault = || Reply::Array(vec![Reply::Integer(1), Reply::Error(fault())]);
+    let refused = ReplyError::Server(fault());
+    assert_eq!(read::<Vec<i64>>(with_fault()), Err(refused.clone()));
+    assert_eq!(read::<Vec<Option<String>>>(Reply::Array(vec![Reply::Error(fault())])), Err(refused.clone()));
+    assert_eq!(read::<Vec<(i64, bool)>>(with_fault()), Err(refused.clone()));
+    assert_eq!(read::<Vec<()>>(Reply::Array(vec![Reply::Error(fault())])), Err(refused));
+}
+
+/// Runs `request`, a `PING`, and gives what the caller gets where the server says `reply`.
+async fn answered<T>(handle: &Handle, request: Request<T>, reply: &str) -> Result<T, Error> {
+    let (server, client) = Server::with_client(handle, Settings::new("127.0.0.1", 6379));
+    let answering = async {
+        let mut peer = server.greet().await;
+        peer.answers("PING", reply).await;
+        peer
+    };
+    join(client.run(request), answering).await.0
+}
+
+async fn own_reader(handle: Handle) {
+    let count_bytes = |reply: Reply| reply.into_bytes().map(|bytes| bytes.len());
+    let request = Request::read_by(Command::new("PING"), count_bytes);
+    assert_eq!(answered(&handle, request, &bulk("four")).await.unwrap(), 4);
+}
+
+async fn error_before_the_reader(handle: Handle) {
+    let request = Request::read_by(Command::new("PING"), |_| -> Result<(), ReplyError> { panic!("it saw an error") });
+    match answered(&handle, request, "-NOPERM this user\r\n").await {
+        Err(Error::Answer(AnswerError::Server(fault))) => {
+            assert_eq!((fault.code(), fault.message()), ("NOPERM", "this user"));
+        }
+        _ => panic!("the error of the server is no answer"),
+    }
+}
+
+async fn answer_of_another_type(handle: Handle) {
+    match answered(&handle, commands::ping(), ":1\r\n").await {
+        Err(Error::Answer(error)) => assert_eq!(error, AnswerError::Unexpected { expected: "a string" }),
+        _ => panic!("an integer is no text"),
+    }
+}

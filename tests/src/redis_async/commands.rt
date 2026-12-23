@@ -4,9 +4,15 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use rattlebell__redis_async::Client;
+use beasync::Handle;
+use rattlebell__redis_async::commands::{
+    self, Condition, Expiry, GroupStart, ListEnd, ReadOptions, ScanOptions, ScoreBound, ScoredMember, SetOptions,
+    StreamBatch, StreamEntry, StreamId, StreamStart, Trim, Wait, XaddOptions, ZaddOptions,
+};
+use rattlebell__redis_async::{Client, Reply, Request, Settings};
 
-use super::server::Exchange;
+use super::server::{Exchange, Server};
+use crate::runtime::run_on_runtime;
 
 /// Commands that belong together.
 pub struct Group {
@@ -19,7 +25,434 @@ pub struct Group {
 }
 
 pub fn groups() -> Vec<Group> {
-    Vec::new()
+    vec![
+        Group { name: "strings and counters", run: |client| Box::pin(run_strings(client)), script: STRINGS },
+        Group { name: "keys", run: |client| Box::pin(run_keys(client)), script: KEYS },
+        Group { name: "hashes", run: |client| Box::pin(run_hashes(client)), script: HASHES },
+        Group { name: "lists", run: |client| Box::pin(run_lists(client)), script: LISTS },
+        Group { name: "sets", run: |client| Box::pin(run_sets(client)), script: SETS },
+        Group { name: "sorted sets", run: |client| Box::pin(run_sorted_sets(client)), script: SORTED_SETS },
+        Group { name: "streams", run: |client| Box::pin(run_streams(client)), script: STREAMS },
+        Group { name: "scripts and the server", run: |client| Box::pin(run_scripts(client)), script: SCRIPTS },
+    ]
 }
 
-pub fn run() {}
+pub fn run() {
+    for group in groups() {
+        run_on_runtime(async |handle: Handle| {
+            let (server, client) = Server::with_client(&handle, Settings::new("127.0.0.1", 6379));
+            server.play(group.script);
+            (group.run)(&client).await;
+        });
+    }
+}
+
+/// The answer to `request`, which has to come.
+#[track_caller]
+async fn ask<T>(client: &Client, request: Request<T>) -> T {
+    client.run(request).await.unwrap()
+}
+
+/// A wait that is over soon, for a command that finds nothing.
+const SHORT: Wait = Wait::Milliseconds(10);
+
+/// A wait for a command that finds something at once.
+const LONG: Wait = Wait::Milliseconds(5000);
+
+/// The first second of the year 2100, a time that no run of a test reaches.
+const FAR: u64 = 4_102_444_800;
+
+async fn run_strings(client: &Client) {
+    let (a, b, none) = (b"redis_async:text:a", b"redis_async:text:b", b"redis_async:text:none");
+    ask(client, commands::del(&[a, b, none])).await;
+    ask(client, commands::set(a, b"one")).await;
+    assert_eq!(ask(client, commands::get::<String>(a)).await.as_deref(), Some("one"));
+    assert_eq!(ask(client, commands::get::<String>(none)).await, None);
+    assert!(!ask(client, commands::set_with(a, b"two", &SetOptions::default().if_absent())).await);
+    let present = SetOptions::default().if_present().expire(Expiry::AtSeconds(FAR));
+    assert!(ask(client, commands::set_with(a, b"two", &present)).await);
+    let old = ask(client, commands::set_and_get::<String>(a, b"three", &SetOptions::default().keep_ttl())).await;
+    assert_eq!(old.as_deref(), Some("two"));
+    assert_eq!(ask(client, commands::set_and_get::<String>(b, b"x", &SetOptions::default())).await, None);
+    assert_eq!(ask(client, commands::getex::<String>(a, Expiry::Seconds(1000))).await.as_deref(), Some("three"));
+    assert_eq!(ask(client, commands::getdel::<String>(a)).await.as_deref(), Some("three"));
+    ask(client, commands::mset(&[(a, b"10"), (b, b"20")])).await;
+    assert_eq!(ask(client, commands::mget::<i64>(&[a, none, b])).await, [Some(10), None, Some(20)]);
+    assert_eq!(ask(client, commands::incr(a)).await, 11);
+    assert_eq!(ask(client, commands::incrby(a, -4)).await, 7);
+    assert_eq!(ask(client, commands::incrbyfloat(a, 0.25)).await, 7.25);
+}
+
+async fn run_keys(client: &Client) {
+    let (a, b, none) = (b"redis_async:key:a", b"redis_async:key:b", b"redis_async:key:none");
+    ask(client, commands::del(&[a, b, none])).await;
+    ask(client, commands::mset(&[(a, b"1"), (b, b"2")])).await;
+    assert_eq!(ask(client, commands::exists(&[a, b, none, a])).await, 3);
+    assert_eq!(ask(client, commands::ttl(a)).await, -1);
+    assert_eq!(ask(client, commands::pttl(none)).await, -2);
+    assert!(ask(client, commands::expire(a, Expiry::Seconds(1000))).await);
+    assert!(!ask(client, commands::expire(none, Expiry::Seconds(1000))).await);
+    // The server counts down meanwhile.
+    assert!((1..=1000).contains(&ask(client, commands::ttl(a)).await));
+    assert!((1..=1_000_000).contains(&ask(client, commands::pttl(a)).await));
+    let later = Expiry::Milliseconds(2_000_000);
+    assert!(!ask(client, commands::expire_with(a, later, Condition::IfAbsent)).await);
+    assert!(ask(client, commands::expire_with(a, later, Condition::IfGreater)).await);
+    assert!(ask(client, commands::persist(a)).await);
+    assert!(!ask(client, commands::persist(a)).await);
+    // The count is beyond that of the keys of a test server, so one page holds what matches.
+    let options = ScanOptions::default().matching(b"redis_async:key:a*").with_count(1_000_000);
+    let page = ask(client, commands::scan(0, &options)).await;
+    assert_eq!((page.cursor, page.items), (0, vec![a.to_vec()]));
+    assert_eq!(ask(client, commands::unlink(&[a, none])).await, 1);
+    assert_eq!(ask(client, commands::del(&[a, b])).await, 1);
+}
+
+async fn run_hashes(client: &Client) {
+    let key = b"redis_async:hash";
+    ask(client, commands::del(&[key])).await;
+    assert_eq!(ask(client, commands::hgetall::<String, String>(key)).await, []);
+    assert_eq!(ask(client, commands::hset(key, &[(b"name", b"x"), (b"count", b"1")])).await, 2);
+    assert!(!ask(client, commands::hsetnx(key, b"name", b"y")).await);
+    assert_eq!(ask(client, commands::hget::<String>(key, b"name")).await.as_deref(), Some("x"));
+    assert_eq!(ask(client, commands::hget::<String>(key, b"none")).await, None);
+    let both = ask(client, commands::hmget::<String>(key, &[b"none", b"count"])).await;
+    assert_eq!(both, [None, Some("1".to_string())]);
+    assert_eq!(ask(client, commands::hlen(key)).await, 2);
+    assert_eq!(ask(client, commands::hdel(key, &[b"name", b"none"])).await, 1);
+    assert!(!ask(client, commands::hexists(key, b"name")).await);
+    assert!(ask(client, commands::hexists(key, b"count")).await);
+    assert_eq!(ask(client, commands::hincrby(key, b"count", 4)).await, 5);
+    // One field is left, since a hash has no order.
+    assert_eq!(ask(client, commands::hgetall::<String, i64>(key)).await, [("count".to_string(), 5)]);
+    assert_eq!(ask(client, commands::hkeys::<String>(key)).await, ["count"]);
+    assert_eq!(ask(client, commands::hvals::<i64>(key)).await, [5]);
+    assert_eq!(ask(client, commands::hincrbyfloat(key, b"count", 0.5)).await, 5.5);
+    let page = ask(client, commands::hscan(key, 0, &ScanOptions::default())).await;
+    assert_eq!((page.cursor, page.items), (0, vec![(b"count".to_vec(), b"5.5".to_vec())]));
+}
+
+async fn run_lists(client: &Client) {
+    let (key, other, none) = (b"redis_async:list", b"redis_async:list:other", b"redis_async:list:none");
+    ask(client, commands::del(&[key, other, none])).await;
+    assert_eq!(ask(client, commands::rpush(key, &[b"c", b"d", b"x", b"x"])).await, 4);
+    assert_eq!(ask(client, commands::lpush(key, &[b"b", b"a"])).await, 6);
+    assert_eq!(ask(client, commands::lrem(key, 0, b"x")).await, 2);
+    assert_eq!(ask(client, commands::lrange::<String>(key, 0, -1)).await, ["a", "b", "c", "d"]);
+    assert_eq!(ask(client, commands::lpop::<String>(key)).await.as_deref(), Some("a"));
+    assert_eq!(ask(client, commands::rpop::<String>(key)).await.as_deref(), Some("d"));
+    assert_eq!(ask(client, commands::lpop::<String>(none)).await, None);
+    let moved = commands::lmove::<String>(key, other, ListEnd::Left, ListEnd::Right);
+    assert_eq!(ask(client, moved).await.as_deref(), Some("b"));
+    let moved = commands::blmove::<String>(key, other, ListEnd::Right, ListEnd::Left, LONG);
+    assert_eq!(ask(client, moved).await.as_deref(), Some("c"));
+    let moved = commands::blmove::<String>(none, other, ListEnd::Right, ListEnd::Left, SHORT);
+    assert_eq!(ask(client, moved).await, None);
+    assert_eq!(ask(client, commands::rpush(other, &[b"d", b"e"])).await, 4);
+    ask(client, commands::ltrim(other, 1, 2)).await;
+    assert_eq!(ask(client, commands::llen(other)).await, 2);
+    let popped = ask(client, commands::blpop(&[none, other], LONG)).await.unwrap();
+    assert_eq!((popped.key, popped.value), (other.to_vec(), b"b".to_vec()));
+    let popped = ask(client, commands::brpop(&[none, other], LONG)).await.unwrap();
+    assert_eq!((popped.key, popped.value), (other.to_vec(), b"d".to_vec()));
+    assert_eq!(ask(client, commands::blpop(&[none], SHORT)).await, None);
+}
+
+async fn run_sets(client: &Client) {
+    let key = b"redis_async:set";
+    ask(client, commands::del(&[key])).await;
+    assert_eq!(ask(client, commands::sadd(key, &[b"a", b"b", b"a"])).await, 2);
+    assert_eq!(ask(client, commands::scard(key)).await, 2);
+    assert!(ask(client, commands::sismember(key, b"b")).await);
+    assert_eq!(ask(client, commands::smismember(key, &[b"a", b"c"])).await, [true, false]);
+    assert_eq!(ask(client, commands::srem(key, &[b"b", b"c"])).await, 1);
+    // One member is left, since a set has no order.
+    assert_eq!(ask(client, commands::smembers::<String>(key)).await, ["a"]);
+    let page = ask(client, commands::sscan(key, 0, &ScanOptions::default())).await;
+    assert_eq!((page.cursor, page.items), (0, vec![b"a".to_vec()]));
+    assert_eq!(ask(client, commands::spop::<String>(key)).await.as_deref(), Some("a"));
+    assert_eq!(ask(client, commands::spop::<String>(key)).await, None);
+}
+
+/// `members` in a form that can be compared with what is known.
+fn scores(members: &[ScoredMember]) -> Vec<(&[u8], f64)> {
+    members.iter().map(|member| (member.member.as_slice(), member.score.value())).collect()
+}
+
+async fn run_sorted_sets(client: &Client) {
+    let (key, none) = (b"redis_async:sorted", b"redis_async:sorted:none");
+    ask(client, commands::del(&[key, none])).await;
+    assert_eq!(ask(client, commands::zadd(key, &[(b"a", 1.0), (b"b", 2.5), (b"c", 3.0)])).await, 3);
+    let greater = ZaddOptions::default().with_condition(Condition::IfGreater).count_changed();
+    assert_eq!(ask(client, commands::zadd_with(key, &[(b"a", 0.5), (b"c", 4.0), (b"d", 5.0)], &greater)).await, 2);
+    assert_eq!(ask(client, commands::zincrby(key, 0.5, b"a")).await, 1.5);
+    assert_eq!(ask(client, commands::zcard(key)).await, 4);
+    assert_eq!(ask(client, commands::zscore(key, b"b")).await, Some(2.5));
+    assert_eq!(ask(client, commands::zscore(key, b"none")).await, None);
+    assert_eq!(ask(client, commands::zrank(key, b"c")).await, Some(2));
+    assert_eq!(ask(client, commands::zrank(key, b"none")).await, None);
+    let (above_a, open) = (ScoreBound::Exclusive(1.5), ScoreBound::Inclusive(f64::INFINITY));
+    assert_eq!(ask(client, commands::zcount(key, above_a, open)).await, 3);
+    assert_eq!(ask(client, commands::zrange::<String>(key, 0, -1)).await, ["a", "b", "c", "d"]);
+    let members = ask(client, commands::zrange_withscores(key, 0, 1)).await;
+    assert_eq!(scores(&members), [(b"a".as_slice(), 1.5), (b"b", 2.5)]);
+    let four = ScoreBound::Inclusive(4.0);
+    assert_eq!(ask(client, commands::zrangebyscore::<String>(key, above_a, four)).await, ["b", "c"]);
+    assert_eq!(ask(client, commands::zrem(key, &[b"b", b"none"])).await, 1);
+    let page = ask(client, commands::zscan(key, 0, &ScanOptions::default().matching(b"a"))).await;
+    assert_eq!((page.cursor, scores(&page.items)), (0, vec![(b"a".as_slice(), 1.5)]));
+    assert_eq!(scores(&ask(client, commands::zpopmin(key)).await), [(b"a".as_slice(), 1.5)]);
+    assert_eq!(scores(&ask(client, commands::zpopmax(key)).await), [(b"d".as_slice(), 5.0)]);
+    ask(client, commands::zadd(key, &[(b"d", 5.0), (b"e", 6.0), (b"f", 7.0)])).await;
+    let popped = ask(client, commands::bzpopmin(&[none, key], LONG)).await.unwrap();
+    assert_eq!((popped.key, scores(&[popped.member])), (key.to_vec(), vec![(b"c".as_slice(), 4.0)]));
+    let popped = ask(client, commands::bzpopmax(&[none, key], LONG)).await.unwrap();
+    assert_eq!((popped.key, scores(&[popped.member])), (key.to_vec(), vec![(b"f".as_slice(), 7.0)]));
+    assert_eq!(ask(client, commands::bzpopmin(&[none], SHORT)).await, None);
+    assert_eq!(ask(client, commands::zremrangebyscore(key, four, ScoreBound::Inclusive(5.0))).await, 1);
+    assert_eq!(ask(client, commands::zremrangebyrank(key, 0, -1)).await, 1);
+}
+
+/// The entry 1-`sequence`, whose one field `n` holds `value`.
+fn entry(sequence: u64, value: &str) -> StreamEntry {
+    StreamEntry { id: id(sequence), fields: Some(vec![(b"n".to_vec(), value.as_bytes().to_vec())]) }
+}
+
+fn id(sequence: u64) -> StreamId {
+    StreamId { milliseconds: 1, sequence }
+}
+
+async fn run_streams(client: &Client) {
+    let (key, clocked, none) = (b"redis_async:stream", b"redis_async:stream:clocked", b"redis_async:stream:none");
+    let all = StreamStart::After(StreamId::MIN);
+    ask(client, commands::del(&[key, clocked, none])).await;
+    // The clock of the server gives this id.
+    assert!(ask(client, commands::xadd(clocked, &[(b"n", b"0")])).await > id(9));
+    let held_back = XaddOptions::default().only_existing();
+    assert_eq!(ask(client, commands::xadd_with(none, &[(b"n", b"0")], &held_back)).await, None);
+    for (sequence, value) in [(1, b"1"), (2, b"2"), (3, b"3")] {
+        let options = XaddOptions::default().with_id(id(sequence));
+        assert_eq!(ask(client, commands::xadd_with(key, &[(b"n", value)], &options)).await, Some(id(sequence)));
+    }
+    assert_eq!(ask(client, commands::xlen(key)).await, 3);
+    assert_eq!(ask(client, commands::xtrim(key, Trim::MaxLength(2))).await, 1);
+    let entries = ask(client, commands::xrange(key, StreamId::MIN, StreamId::MAX)).await;
+    assert_eq!(entries, [entry(2, "2"), entry(3, "3")]);
+    let batch = |entries| StreamBatch { stream: key.to_vec(), entries };
+    let batches = ask(client, commands::xread(&[(key, all)], &ReadOptions::default().with_count(1))).await;
+    assert_eq!(batches, [batch(vec![entry(2, "2")])]);
+    let waiting = ReadOptions::default().with_wait(SHORT);
+    assert_eq!(ask(client, commands::xread(&[(key, StreamStart::End)], &waiting)).await, []);
+
+    ask(client, commands::xgroup_create(key, b"group", all)).await;
+    ask(client, commands::xgroup_create_mkstream(none, b"group", StreamStart::End)).await;
+    let nothing = ask(client, commands::xpending(key, b"group")).await;
+    assert_eq!(nothing, Reply::Array(vec![Reply::Integer(0), Reply::Null, Reply::Null, Reply::Null]));
+    let new = [(key.as_slice(), GroupStart::New)];
+    let batches = ask(client, commands::xreadgroup(b"group", b"one", &new, &ReadOptions::default())).await;
+    assert_eq!(batches, [batch(vec![entry(2, "2"), entry(3, "3")])]);
+    assert_eq!(ask(client, commands::xreadgroup(b"group", b"one", &new, &waiting)).await, []);
+    assert_eq!(ask(client, commands::xack(key, b"group", &[id(2), id(9)])).await, 1);
+    let summary = ask(client, commands::xpending(key, b"group")).await.into_items().unwrap();
+    assert_eq!(summary[..3], [Reply::Integer(1), Reply::Bulk(b"1-3".to_vec()), Reply::Bulk(b"1-3".to_vec())]);
+    let range = commands::xpending_range(key, b"group", StreamId::MIN, StreamId::MAX, 10);
+    let pending = ask(client, range).await;
+    let known: Vec<_> = pending.iter().map(|entry| (entry.id, entry.consumer.as_slice(), entry.deliveries)).collect();
+    assert_eq!(known, [(id(3), b"one".as_slice(), 1)]);
+    let claimed = ask(client, commands::xautoclaim(key, b"group", b"two", 0, StreamId::MIN)).await;
+    assert_eq!((claimed.next, claimed.entries, claimed.deleted), (StreamId::MIN, vec![entry(3, "3")], vec![]));
+    assert_eq!(ask(client, commands::xdel(key, &[id(3), id(9)])).await, 1);
+    // The entry is still pending, and gone from the stream.
+    let claimed = ask(client, commands::xautoclaim(key, b"group", b"one", 0, StreamId::MIN)).await;
+    assert_eq!((claimed.next, claimed.entries, claimed.deleted), (StreamId::MIN, vec![], vec![id(3)]));
+    assert!(ask(client, commands::xgroup_destroy(key, b"group")).await);
+    assert!(!ask(client, commands::xgroup_destroy(key, b"group")).await);
+}
+
+async fn run_scripts(client: &Client) {
+    let key = b"redis_async:script";
+    ask(client, commands::del(&[key])).await;
+    let echo = commands::eval::<Vec<String>>(b"return {KEYS[1], ARGV[1]}", &[key], &[b"x"]);
+    assert_eq!(ask(client, echo).await, ["redis_async:script", "x"]);
+    let digest = "e0e1f9fabfc9d4800c877a703b823ac0578ff8db";
+    assert_eq!(ask(client, commands::script_load(b"return 1")).await, digest);
+    // A server that ran this before knows it by its digest, and any other gets the source behind that.
+    let add = commands::script(b"return redis.call('INCRBY', KEYS[1], ARGV[1])");
+    assert_eq!(ask(client, Request::<i64>::of_script(&add, &[key], &[b"5"])).await, 5);
+    assert_eq!(ask(client, commands::ping()).await, "PONG");
+    assert_eq!(ask(client, commands::publish(b"redis_async:channel", b"x")).await, 0);
+}
+
+// What follows is what Redis 7.0 says over RESP3, but for the numbers a clock gives and the digest it already knows.
+
+const STRINGS: &[Exchange] = &[
+    ("DEL redis_async:text:a redis_async:text:b redis_async:text:none", ":0\r\n"),
+    ("SET redis_async:text:a one", "+OK\r\n"),
+    ("GET redis_async:text:a", "$3\r\none\r\n"),
+    ("GET redis_async:text:none", "_\r\n"),
+    ("SET redis_async:text:a two NX", "_\r\n"),
+    ("SET redis_async:text:a two XX EXAT 4102444800", "+OK\r\n"),
+    ("SET redis_async:text:a three GET KEEPTTL", "$3\r\ntwo\r\n"),
+    ("SET redis_async:text:b x GET", "_\r\n"),
+    ("GETEX redis_async:text:a EX 1000", "$5\r\nthree\r\n"),
+    ("GETDEL redis_async:text:a", "$5\r\nthree\r\n"),
+    ("MSET redis_async:text:a 10 redis_async:text:b 20", "+OK\r\n"),
+    ("MGET redis_async:text:a redis_async:text:none redis_async:text:b", "*3\r\n$2\r\n10\r\n_\r\n$2\r\n20\r\n"),
+    ("INCR redis_async:text:a", ":11\r\n"),
+    ("INCRBY redis_async:text:a -4", ":7\r\n"),
+    ("INCRBYFLOAT redis_async:text:a 0.25", "$4\r\n7.25\r\n"),
+];
+
+const KEYS: &[Exchange] = &[
+    ("DEL redis_async:key:a redis_async:key:b redis_async:key:none", ":0\r\n"),
+    ("MSET redis_async:key:a 1 redis_async:key:b 2", "+OK\r\n"),
+    ("EXISTS redis_async:key:a redis_async:key:b redis_async:key:none redis_async:key:a", ":3\r\n"),
+    ("TTL redis_async:key:a", ":-1\r\n"),
+    ("PTTL redis_async:key:none", ":-2\r\n"),
+    ("EXPIRE redis_async:key:a 1000", ":1\r\n"),
+    ("EXPIRE redis_async:key:none 1000", ":0\r\n"),
+    ("TTL redis_async:key:a", ":1000\r\n"),
+    ("PTTL redis_async:key:a", ":999990\r\n"),
+    ("PEXPIRE redis_async:key:a 2000000 NX", ":0\r\n"),
+    ("PEXPIRE redis_async:key:a 2000000 GT", ":1\r\n"),
+    ("PERSIST redis_async:key:a", ":1\r\n"),
+    ("PERSIST redis_async:key:a", ":0\r\n"),
+    ("SCAN 0 MATCH redis_async:key:a* COUNT 1000000", "*2\r\n$1\r\n0\r\n*1\r\n$17\r\nredis_async:key:a\r\n"),
+    ("UNLINK redis_async:key:a redis_async:key:none", ":1\r\n"),
+    ("DEL redis_async:key:a redis_async:key:b", ":1\r\n"),
+];
+
+const HASHES: &[Exchange] = &[
+    ("DEL redis_async:hash", ":0\r\n"),
+    ("HGETALL redis_async:hash", "%0\r\n"),
+    ("HSET redis_async:hash name x count 1", ":2\r\n"),
+    ("HSETNX redis_async:hash name y", ":0\r\n"),
+    ("HGET redis_async:hash name", "$1\r\nx\r\n"),
+    ("HGET redis_async:hash none", "_\r\n"),
+    ("HMGET redis_async:hash none count", "*2\r\n_\r\n$1\r\n1\r\n"),
+    ("HLEN redis_async:hash", ":2\r\n"),
+    ("HDEL redis_async:hash name none", ":1\r\n"),
+    ("HEXISTS redis_async:hash name", ":0\r\n"),
+    ("HEXISTS redis_async:hash count", ":1\r\n"),
+    ("HINCRBY redis_async:hash count 4", ":5\r\n"),
+    ("HGETALL redis_async:hash", "%1\r\n$5\r\ncount\r\n$1\r\n5\r\n"),
+    ("HKEYS redis_async:hash", "*1\r\n$5\r\ncount\r\n"),
+    ("HVALS redis_async:hash", "*1\r\n$1\r\n5\r\n"),
+    ("HINCRBYFLOAT redis_async:hash count 0.5", "$3\r\n5.5\r\n"),
+    ("HSCAN redis_async:hash 0", "*2\r\n$1\r\n0\r\n*2\r\n$5\r\ncount\r\n$3\r\n5.5\r\n"),
+];
+
+const LISTS: &[Exchange] = &[
+    ("DEL redis_async:list redis_async:list:other redis_async:list:none", ":0\r\n"),
+    ("RPUSH redis_async:list c d x x", ":4\r\n"),
+    ("LPUSH redis_async:list b a", ":6\r\n"),
+    ("LREM redis_async:list 0 x", ":2\r\n"),
+    ("LRANGE redis_async:list 0 -1", "*4\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nd\r\n"),
+    ("LPOP redis_async:list", "$1\r\na\r\n"),
+    ("RPOP redis_async:list", "$1\r\nd\r\n"),
+    ("LPOP redis_async:list:none", "_\r\n"),
+    ("LMOVE redis_async:list redis_async:list:other LEFT RIGHT", "$1\r\nb\r\n"),
+    ("BLMOVE redis_async:list redis_async:list:other RIGHT LEFT 5", "$1\r\nc\r\n"),
+    ("BLMOVE redis_async:list:none redis_async:list:other RIGHT LEFT 0.01", "_\r\n"),
+    ("RPUSH redis_async:list:other d e", ":4\r\n"),
+    ("LTRIM redis_async:list:other 1 2", "+OK\r\n"),
+    ("LLEN redis_async:list:other", ":2\r\n"),
+    ("BLPOP redis_async:list:none redis_async:list:other 5", "*2\r\n$22\r\nredis_async:list:other\r\n$1\r\nb\r\n"),
+    ("BRPOP redis_async:list:none redis_async:list:other 5", "*2\r\n$22\r\nredis_async:list:other\r\n$1\r\nd\r\n"),
+    ("BLPOP redis_async:list:none 0.01", "_\r\n"),
+];
+
+const SETS: &[Exchange] = &[
+    ("DEL redis_async:set", ":0\r\n"),
+    ("SADD redis_async:set a b a", ":2\r\n"),
+    ("SCARD redis_async:set", ":2\r\n"),
+    ("SISMEMBER redis_async:set b", ":1\r\n"),
+    ("SMISMEMBER redis_async:set a c", "*2\r\n:1\r\n:0\r\n"),
+    ("SREM redis_async:set b c", ":1\r\n"),
+    ("SMEMBERS redis_async:set", "~1\r\n$1\r\na\r\n"),
+    ("SSCAN redis_async:set 0", "*2\r\n$1\r\n0\r\n*1\r\n$1\r\na\r\n"),
+    ("SPOP redis_async:set", "$1\r\na\r\n"),
+    ("SPOP redis_async:set", "_\r\n"),
+];
+
+const SORTED_SETS: &[Exchange] = &[
+    ("DEL redis_async:sorted redis_async:sorted:none", ":0\r\n"),
+    ("ZADD redis_async:sorted 1 a 2.5 b 3 c", ":3\r\n"),
+    ("ZADD redis_async:sorted GT CH 0.5 a 4 c 5 d", ":2\r\n"),
+    ("ZINCRBY redis_async:sorted 0.5 a", ",1.5\r\n"),
+    ("ZCARD redis_async:sorted", ":4\r\n"),
+    ("ZSCORE redis_async:sorted b", ",2.5\r\n"),
+    ("ZSCORE redis_async:sorted none", "_\r\n"),
+    ("ZRANK redis_async:sorted c", ":2\r\n"),
+    ("ZRANK redis_async:sorted none", "_\r\n"),
+    ("ZCOUNT redis_async:sorted (1.5 inf", ":3\r\n"),
+    ("ZRANGE redis_async:sorted 0 -1", "*4\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nd\r\n"),
+    ("ZRANGE redis_async:sorted 0 1 WITHSCORES", "*2\r\n*2\r\n$1\r\na\r\n,1.5\r\n*2\r\n$1\r\nb\r\n,2.5\r\n"),
+    ("ZRANGEBYSCORE redis_async:sorted (1.5 4", "*2\r\n$1\r\nb\r\n$1\r\nc\r\n"),
+    ("ZREM redis_async:sorted b none", ":1\r\n"),
+    ("ZSCAN redis_async:sorted 0 MATCH a", "*2\r\n$1\r\n0\r\n*2\r\n$1\r\na\r\n$3\r\n1.5\r\n"),
+    ("ZPOPMIN redis_async:sorted", "*2\r\n$1\r\na\r\n,1.5\r\n"),
+    ("ZPOPMAX redis_async:sorted", "*2\r\n$1\r\nd\r\n,5\r\n"),
+    ("ZADD redis_async:sorted 5 d 6 e 7 f", ":3\r\n"),
+    ("BZPOPMIN redis_async:sorted:none redis_async:sorted 5", "*3\r\n$18\r\nredis_async:sorted\r\n$1\r\nc\r\n,4\r\n"),
+    ("BZPOPMAX redis_async:sorted:none redis_async:sorted 5", "*3\r\n$18\r\nredis_async:sorted\r\n$1\r\nf\r\n,7\r\n"),
+    ("BZPOPMIN redis_async:sorted:none 0.01", "_\r\n"),
+    ("ZREMRANGEBYSCORE redis_async:sorted 4 5", ":1\r\n"),
+    ("ZREMRANGEBYRANK redis_async:sorted 0 -1", ":1\r\n"),
+];
+
+const STREAMS: &[Exchange] = &[
+    ("DEL redis_async:stream redis_async:stream:clocked redis_async:stream:none", ":0\r\n"),
+    ("XADD redis_async:stream:clocked * n 0", "$15\r\n1700000000000-0\r\n"),
+    ("XADD redis_async:stream:none NOMKSTREAM * n 0", "_\r\n"),
+    ("XADD redis_async:stream 1-1 n 1", "$3\r\n1-1\r\n"),
+    ("XADD redis_async:stream 1-2 n 2", "$3\r\n1-2\r\n"),
+    ("XADD redis_async:stream 1-3 n 3", "$3\r\n1-3\r\n"),
+    ("XLEN redis_async:stream", ":3\r\n"),
+    ("XTRIM redis_async:stream MAXLEN 2", ":1\r\n"),
+    (
+        "XRANGE redis_async:stream 0-0 18446744073709551615-18446744073709551615",
+        "*2\r\n*2\r\n$3\r\n1-2\r\n*2\r\n$1\r\nn\r\n$1\r\n2\r\n*2\r\n$3\r\n1-3\r\n*2\r\n$1\r\nn\r\n$1\r\n3\r\n",
+    ),
+    (
+        "XREAD COUNT 1 STREAMS redis_async:stream 0-0",
+        "%1\r\n$18\r\nredis_async:stream\r\n*1\r\n*2\r\n$3\r\n1-2\r\n*2\r\n$1\r\nn\r\n$1\r\n2\r\n",
+    ),
+    ("XREAD BLOCK 10 STREAMS redis_async:stream $", "_\r\n"),
+    ("XGROUP CREATE redis_async:stream group 0-0", "+OK\r\n"),
+    ("XGROUP CREATE redis_async:stream:none group $ MKSTREAM", "+OK\r\n"),
+    ("XPENDING redis_async:stream group", "*4\r\n:0\r\n_\r\n_\r\n_\r\n"),
+    (
+        "XREADGROUP GROUP group one STREAMS redis_async:stream >",
+        "%1\r\n$18\r\nredis_async:stream\r\n*2\r\n*2\r\n$3\r\n1-2\r\n*2\r\n$1\r\nn\r\n$1\r\n2\r\n\
+         *2\r\n$3\r\n1-3\r\n*2\r\n$1\r\nn\r\n$1\r\n3\r\n",
+    ),
+    ("XREADGROUP GROUP group one BLOCK 10 STREAMS redis_async:stream >", "_\r\n"),
+    ("XACK redis_async:stream group 1-2 1-9", ":1\r\n"),
+    ("XPENDING redis_async:stream group", "*4\r\n:1\r\n$3\r\n1-3\r\n$3\r\n1-3\r\n*1\r\n*2\r\n$3\r\none\r\n$1\r\n1\r\n"),
+    (
+        "XPENDING redis_async:stream group 0-0 18446744073709551615-18446744073709551615 10",
+        "*1\r\n*4\r\n$3\r\n1-3\r\n$3\r\none\r\n:100\r\n:1\r\n",
+    ),
+    (
+        "XAUTOCLAIM redis_async:stream group two 0 0-0",
+        "*3\r\n$3\r\n0-0\r\n*1\r\n*2\r\n$3\r\n1-3\r\n*2\r\n$1\r\nn\r\n$1\r\n3\r\n*0\r\n",
+    ),
+    ("XDEL redis_async:stream 1-3 1-9", ":1\r\n"),
+    ("XAUTOCLAIM redis_async:stream group one 0 0-0", "*3\r\n$3\r\n0-0\r\n*0\r\n*1\r\n$3\r\n1-3\r\n"),
+    ("XGROUP DESTROY redis_async:stream group", ":1\r\n"),
+    ("XGROUP DESTROY redis_async:stream group", ":0\r\n"),
+];
+
+const SCRIPTS: &[Exchange] = &[
+    ("DEL redis_async:script", ":0\r\n"),
+    ("EVAL return {KEYS[1], ARGV[1]} 1 redis_async:script x", "*2\r\n$18\r\nredis_async:script\r\n$1\r\nx\r\n"),
+    ("SCRIPT LOAD return 1", "$40\r\ne0e1f9fabfc9d4800c877a703b823ac0578ff8db\r\n"),
+    (
+        "EVALSHA 8cd00688c05c46bde4a2e60658ef20a2e5c0b248 1 redis_async:script 5",
+        "-NOSCRIPT No matching script. Please use EVAL.\r\n",
+    ),
+    ("EVAL return redis.call('INCRBY', KEYS[1], ARGV[1]) 1 redis_async:script 5", ":5\r\n"),
+    ("PING", "+PONG\r\n"),
+    ("PUBLISH redis_async:channel x", ":0\r\n"),
+];

@@ -35,7 +35,10 @@ pub use client::Client;
 pub use error::{AnswerError, Cause, Error, OpenError, ServerFault, Unsendable};
 pub use lock::Lock;
 pub use rattlebell__pool_async::Limits as PoolLimits;
-pub use rattlebell__redis::{Command, Limits as ReplyLimits, Protocol, Reply, ReplyError, Script};
+pub use rattlebell__redis::{
+    Command, Double, Limits as ReplyLimits, Protocol, ProtocolError, ProtocolErrorKind, Reply, ReplyError, Script,
+    ServerError,
+};
 pub use rattlebell__secure_random::TokenError;
 pub use reading::FromReply;
 pub use request::Request;
