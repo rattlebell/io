@@ -4,7 +4,6 @@
 use std::future::{pending, Future};
 use std::io;
 use std::net::{Shutdown, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -204,46 +203,6 @@ impl<S: Socket> Listener for ScriptedListener<S> {
 pub async fn wait_until_closed<S: Socket>(handle: &Handle, arrivals: &channel::Sender<io::Result<S>>) {
     let closing = async { while arrivals.send(Err(io::Error::from_raw_os_error(103))).await.is_ok() {} };
     within_patience(handle, "the end of the listener", closing).await;
-}
-
-/// Never waits: it reads `opening` and then `repeated` without an end, and takes whatever is written.
-pub struct GreedySocket {
-    opening: Vec<u8>,
-    repeated: Vec<u8>,
-    /// The count of bytes read so far.
-    given: AtomicUsize,
-    _open: oneshot::Sender<()>,
-}
-
-impl GreedySocket {
-    /// The socket, and a receiver that ends with an `Err` once the socket is dropped.
-    pub fn new(opening: &[u8], repeated: &[u8]) -> (GreedySocket, oneshot::Receiver<()>) {
-        let (open, dropped) = oneshot::channel();
-        let (opening, repeated) = (opening.to_vec(), repeated.to_vec());
-        (GreedySocket { opening, repeated, given: AtomicUsize::new(0), _open: open }, dropped)
-    }
-}
-
-impl Socket for GreedySocket {
-    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        let given = self.given.fetch_add(buffer.len(), Ordering::Relaxed);
-        for (offset, byte) in buffer.iter_mut().enumerate() {
-            let at = given + offset;
-            *byte = match self.opening.get(at) {
-                Some(of_opening) => *of_opening,
-                None => self.repeated[(at - self.opening.len()) % self.repeated.len()],
-            };
-        }
-        Ok(buffer.len())
-    }
-
-    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        Ok(bytes.len())
-    }
-
-    async fn shutdown(&self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 /// A server that runs until `stop`, or until its runtime ends.

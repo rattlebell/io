@@ -10,11 +10,11 @@ use rattlebell__net_async::{write_all, Socket};
 use rattlebell__tls_async::Limits;
 
 use super::certificates::ROOT;
-use super::harness::{connected, connected_over, sample, trusting, ROOMY};
+use super::harness::{connected, connected_over, trusting, ROOMY};
 use super::server::{Server, Writer, ALERT, APPLICATION_DATA, HANDSHAKE, KEY_UPDATE};
 use super::sockets::{Endless, Exclusive, Source};
 use crate::memory::{pair, HoldingSocket};
-use crate::runtime::{poll_once, read_to_end, run_on_runtime, within_patience};
+use crate::runtime::{poll_once, read_to_end, run_on_runtime, sample, within_patience};
 
 /// The bytes of a KeyUpdate in its record: the header, the message, the type, and the tag.
 const UPDATE_LEN: usize = 5 + 5 + 1 + 16;

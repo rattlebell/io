@@ -8,11 +8,11 @@ use rattlebell__net_async::{write_all, Socket};
 use rattlebell__tls_async::TlsStream;
 
 use super::certificates::ROOT;
-use super::harness::{connected, connected_over, sample, trusting, ROOMY};
+use super::harness::{connected, connected_over, trusting, ROOMY};
 use super::server::{Server, ALERT, APPLICATION_DATA};
 use super::sockets::Failing;
 use crate::memory::{pair, MemorySocket};
-use crate::runtime::{poll_once, read_to_end, run_on_runtime};
+use crate::runtime::{poll_once, read_to_end, run_on_runtime, sample};
 
 const CLOSE_NOTIFY: u8 = 0;
 const BAD_RECORD_MAC: u8 = 20;

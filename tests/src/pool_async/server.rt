@@ -1,9 +1,8 @@
 //! The server of the tests of the pool: a lifecycle that opens and closes connections as the test tells it, and records
 //! what stands at every moment. Beside it stand the steps such a test is made of.
 
-use std::future::{pending, Future};
+use std::future::pending;
 use std::lang::rust::native;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,7 +10,7 @@ use beasync::sync::Semaphore;
 use beasync::{yield_now, Handle};
 use rattlebell__pool_async::{ConnectionLifecycle, Limits, Pool, Pooled};
 
-use crate::runtime::{poll_once, within_patience};
+use crate::runtime::within_patience;
 
 /// How the server treats an open or a close.
 #[derive(Clone, Copy, PartialEq)]
@@ -171,11 +170,4 @@ pub fn open_pool(handle: &Handle, limits: Limits, open: Step, close: Step) -> (S
 /// A connection that has to come.
 pub async fn take(handle: &Handle, pool: &Pool<Server>) -> Pooled<Server> {
     within_patience(handle, "a connection", pool.take()).await.unwrap()
-}
-
-/// Begins a call that has to wait, by its first poll, which is what puts a `take` into the line.
-pub async fn begin<F: Future>(call: F) -> Pin<Box<F>> {
-    let mut call = Box::pin(call);
-    assert!(poll_once(&mut call).await.is_none());
-    call
 }

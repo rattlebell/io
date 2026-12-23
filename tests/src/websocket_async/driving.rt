@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use beasync::sync::oneshot;
 use beasync::time::{sleep, timeout};
-use beasync::{join, join_all, yield_now, Handle, Runtime};
+use beasync::{join, yield_now, Handle};
 use rattlebell__net_async::Socket;
 use rattlebell__websocket_async::{
     connect_over, Closed, Connection, Deadlines, Ending, Limits, Message, Offered, Overflow, ReceiveError, Receiver,
@@ -17,10 +17,11 @@ use super::harness::{
     jam_messages, next, one_by_one, one_side, open_policy, server_side, text, Peer, Side, BINARY, CLOSE, HANDSHAKE,
     NARROW, PING, PONG, ROOMY, TEXT,
 };
-use crate::http_async::server::harness::GreedySocket;
-use crate::memory::{pair, HoldingSocket};
-use crate::runtime::{a_while, patience, poll_once, read_more, read_to_end, run_on_runtime, within_patience};
-use crate::tls_async::harness::sample;
+use crate::memory::{pair, GreedySocket, HoldingSocket};
+use crate::runtime::{
+    a_while, begin, join_tests, patience, poll_once, read_more, read_to_end, run_on_runtime, run_on_workers, sample,
+    within_patience,
+};
 
 /// The first fragment of a text, one in the middle, and the last.
 const TEXT_BEGINS: u8 = 0x01;
@@ -68,9 +69,7 @@ async fn deadlines_of_the_peer(handle: Handle) {
             handle.spawn(peer_that_takes_steadily(handle.clone(), is_server)),
         ]);
     }
-    for outcome in join_all(tests).await {
-        outcome.unwrap();
-    }
+    join_tests(tests).await;
 }
 
 /// The default limits under `deadlines`.
@@ -341,28 +340,47 @@ async fn silent_peer(handle: Handle, is_server: bool) {
     assert_eq!(next(&handle, &mut side.receiver).await, Err(Ending::Silent));
 }
 
+/// What the socket holds before a peer that is held up.
+const HOLDING: usize = 1024;
+
+/// Far more messages than may wait for an application.
+const TOO_MANY: usize = 300;
+
+fn numbered(index: usize) -> Vec<u8> {
+    [&index.to_be_bytes(), sample(1000).as_slice()].concat()
+}
+
+/// Sends of `TOO_MANY` numbered messages as many bytes as the connection takes while its application takes none, over a
+/// socket of `HOLDING` bytes, and gives those that are left.
+async fn send_until_held_up(handle: &Handle, peer: &Peer, is_server: bool) -> Vec<u8> {
+    let mut stream: Vec<u8> = (0..TOO_MANY).flat_map(|index| frame(BINARY, &numbered(index), is_server)).collect();
+    // The connection reads until 64 KiB wait, and each message counts 64 bytes more. So much goes through however slow
+    // the machine is, and once it has, the connection has read the message that holds the peer up.
+    let waiting = (64 * 1024usize).div_ceil(numbered(0).len() + 64);
+    let mut taken = waiting * (stream.len() / TOO_MANY) + HOLDING;
+    peer.send(&stream[..taken]).await;
+    while let Ok(count) = timeout(handle, a_while(), peer.socket.write(&stream[taken..])).await {
+        taken += count.unwrap();
+        // What the last read had beyond that message comes on top.
+        assert!(taken < 80 * 1024, "the peer could write {} bytes", taken);
+    }
+    stream.split_off(taken)
+}
+
 /// The application takes nothing for longer than a silent peer has, and then all.
 async fn peer_held_up_by_the_application(handle: Handle, is_server: bool) {
-    const COUNT: usize = 300;
     let deadlines = Deadlines { ping: Duration::from_millis(20), pong: Duration::from_millis(200), ..far_deadlines() };
-    let numbered = |index: usize| [&index.to_be_bytes(), sample(1000).as_slice()].concat();
-    let stream: Vec<u8> = (0..COUNT).flat_map(|index| frame(BINARY, &numbered(index), is_server)).collect();
-    let mut side = one_side(&handle, is_server, 1024, under(deadlines)).await;
-    let mut taken = 0;
-    while let Ok(count) = timeout(&handle, a_while(), side.peer.socket.write(&stream[taken..])).await {
-        taken += count.unwrap();
-    }
-    // The queue counts 64 bytes more for each message, and one read and the socket hold the rest.
-    assert!((56 * 1024..80 * 1024).contains(&taken), "the peer could write {} bytes", taken);
+    let mut side = one_side(&handle, is_server, HOLDING, under(deadlines)).await;
+    let left = send_until_held_up(&handle, &side.peer, is_server).await;
     sleep(&handle, deadlines.pong * 2).await;
 
     let receiving = async {
-        for index in 0..COUNT {
+        for index in 0..TOO_MANY {
             let received = next(&handle, &mut side.receiver).await;
             assert!(received == Ok(Message::Binary(numbered(index))), "not message {}: {:?}", index, received);
         }
     };
-    join(side.peer.send(&stream[taken..]), receiving).await;
+    join(side.peer.send(&left), receiving).await;
     side.peer.send_frame(PING, b"alive").await;
     loop {
         let came = side.peer.read_frame().await.unwrap();
@@ -374,19 +392,11 @@ async fn peer_held_up_by_the_application(handle: Handle, is_server: bool) {
 }
 
 async fn untaken_messages_without_a_receiver(handle: Handle) {
-    for side in both_sides(&handle, 1024, far_settings()).await {
-        let Side { sender: _open, receiver, mut peer, .. } = side;
-        // More than may wait for a receiver, before and after its drop.
-        let messages = async {
-            for _ in 0..200 {
-                peer.send_frame(BINARY, &sample(1000)).await;
-            }
-        };
-        let dropping = async {
-            sleep(&handle, Duration::from_millis(5)).await;
-            drop(receiver);
-        };
-        join(messages, dropping).await;
+    for side in both_sides(&handle, HOLDING, far_settings()).await {
+        let Side { is_server, sender: _open, receiver, mut peer } = side;
+        let left = send_until_held_up(&handle, &peer, is_server).await;
+        drop(receiver);
+        peer.send(&left).await;
         peer.expect_open().await;
     }
 }
@@ -394,8 +404,7 @@ async fn untaken_messages_without_a_receiver(handle: Handle) {
 async fn send_that_waits_for_room(handle: Handle) {
     for mut side in both_sides(&handle, NARROW, one_by_one()).await {
         jam(&handle, &side.sender).await;
-        let mut waiting = Box::pin(side.sender.send("third"));
-        assert_eq!(poll_once(waiting.as_mut()).await, None);
+        let waiting = begin(side.sender.send("third")).await;
         let reading = async {
             for message in jam_messages() {
                 side.peer.expect(BINARY, &message).await;
@@ -417,8 +426,7 @@ async fn sends_in_their_order(handle: Handle) {
         let sender = sender.clone();
         let (begun, beginning) = oneshot::channel();
         tasks.push(handle.spawn(async move {
-            let mut call = Box::pin(sender.send(index.to_string()));
-            assert_eq!(poll_once(call.as_mut()).await, None);
+            let call = begin(sender.send(index.to_string())).await;
             begun.send(()).unwrap();
             call.await
         }));
@@ -439,10 +447,8 @@ async fn dropped_send(handle: Handle) {
     let (server, mut peer) = server_side(&handle, NARROW, one_by_one()).await;
     let (sender, _receiver) = server.split();
     jam(&handle, &sender).await;
-    let mut given_up = Box::pin(sender.send("given up"));
-    assert_eq!(poll_once(given_up.as_mut()).await, None);
-    let mut next_one = Box::pin(sender.send("next"));
-    assert_eq!(poll_once(next_one.as_mut()).await, None);
+    let given_up = begin(sender.send("given up")).await;
+    let next_one = begin(sender.send("next")).await;
     drop(given_up);
     let reading = async {
         for message in jam_messages() {
@@ -619,9 +625,7 @@ fn peer_that_always_has_bytes() {
         (Vec::new(), frame(PING, b"x", true)),
         (frame(TEXT_BEGINS, b"", true), frame(GOES_ON, b"", true)),
     ] {
-        let runtime = Runtime::with_workers(1).unwrap();
-        let handle = runtime.handle().clone();
-        beasync::block_on(async {
+        run_on_workers(1, |handle| async move {
             let (socket, _dropped) = GreedySocket::new(&[HANDSHAKE.as_bytes(), &opening].concat(), &repeated);
             let (sender, receiver) = accepted(&handle, socket, open_policy(far_settings())).await.split();
             drop(receiver);

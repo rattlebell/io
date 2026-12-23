@@ -2,7 +2,7 @@ mod ending;
 mod error;
 mod ledger;
 mod limits;
-pub mod server;
+mod server;
 mod taking;
 
 pub fn run() {

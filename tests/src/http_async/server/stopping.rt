@@ -15,10 +15,10 @@ use rattlebell__http_async::{
 
 use super::harness::{
     answer_in_two_parts, ask_once, far_deadlines, get, path_of, post_chunked, serve_one, serve_scripted,
-    wait_until_closed, with_deadlines, with_state, Client, DropWitness, GreedySocket, Listening, Running,
-    ScriptedListener, Stream, Work, GET, LAST_GET,
+    wait_until_closed, with_deadlines, with_state, Client, DropWitness, Listening, Running, ScriptedListener, Stream,
+    Work, GET, LAST_GET,
 };
-use crate::memory::pair;
+use crate::memory::{pair, GreedySocket};
 use crate::runtime::{bind, run_on_runtime, within_patience};
 
 const UPGRADE: &[u8] = b"GET /upgrade HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n";
