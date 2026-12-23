@@ -1,0 +1,105 @@
+#![dialect(Rust)]
+
+//! The certificates of a PEM text, RFC 7468, as the files of roots hold them. It does no IO.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__base64::decode;
+use rattlebell__x509::{Certificate, TrustAnchor};
+
+const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
+const BEGIN: &[u8] = b"-----BEGIN ";
+const END: &[u8] = b"-----END ";
+
+/// The label of a certificate of OpenSSL with its rules of trust behind it.
+const TRUSTED: &[u8] = b"TRUSTED CERTIFICATE";
+
+/// The roots of a text, and how many certificates of it are none.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Roots {
+    /// The certificates that could be read, in the order of the text.
+    pub anchors: Vec<TrustAnchor>,
+    /// How many certificates were left out: one with broken base64, one without its beginning or its end, one
+    /// `rattlebell__x509` cannot read, and one in the form `TRUSTED CERTIFICATE` of OpenSSL, whose rules of trust
+    /// nothing here would follow.
+    pub left_out: usize,
+}
+
+/// A block between its first and its last line.
+struct Block<'a> {
+    label: &'a [u8],
+    /// The base64 without its line breaks.
+    body: Vec<u8>,
+}
+
+/// Reads every certificate of a PEM text. A caller that needs each of them looks at `Roots::left_out`.
+///
+/// Text between the blocks is skipped, and so is a block of another kind, such as a private key. The lines may end in
+/// CRLF, may be indented, and may start with a byte order mark, as the first line of a file does that was joined to
+/// another. The file before it may lack the line break at its end, and may even be cut in the middle of a block. No
+/// text panics, and the work and the memory grow with its length, which the caller bounds.
+pub fn parse_roots(text: &[u8]) -> Roots {
+    let mut roots = Roots { anchors: Vec::new(), left_out: 0 };
+    let mut open: Option<Block<'_>> = None;
+    for line in text.split(|byte| *byte == b'\n') {
+        let line = line.strip_prefix(BYTE_ORDER_MARK).unwrap_or(line).trim_ascii();
+        // Text between the blocks, a certificate that stands behind `# ` among it.
+        if open.is_none() && !line.starts_with(b"-----") {
+            continue;
+        }
+        for line in cut_before_begin(line) {
+            if let Some(label) = label_of(line, BEGIN) {
+                // A block that is still open lost its end.
+                close(open.replace(Block { label, body: Vec::new() }), None, &mut roots);
+            } else if let Some(label) = label_of(line, END) {
+                close(open.take(), Some(label), &mut roots);
+            } else if let Some(block) = &mut open {
+                block.body.extend_from_slice(line);
+            }
+        }
+    }
+    close(open, None, &mut roots);
+    roots
+}
+
+/// Cuts a line before its last `-----BEGIN `, since a file without a line break at its end leaves its last line joined
+/// to the first line of the next one. What stands between the two, such as a byte order mark, goes.
+fn cut_before_begin(line: &[u8]) -> [&[u8]; 2] {
+    let at = line.windows(BEGIN.len()).rposition(|window| window == BEGIN).unwrap_or(line.len());
+    let (before, from) = line.split_at(at);
+    [before.strip_suffix(BYTE_ORDER_MARK).unwrap_or(before).trim_ascii(), from]
+}
+
+/// The label of a line that starts with `prefix` and ends as the first and the last line of a block do.
+fn label_of<'a>(line: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    line.strip_prefix(prefix)?.strip_suffix(b"-----")
+}
+
+/// Takes the certificate of `block`, whose last line has the label `end`. Where that cannot be done although one of the
+/// two lines is that of a certificate, it counts one. So a certificate that lost its first line is not lost unseen,
+/// whether no block is open at its end or one of another kind.
+fn close(block: Option<Block<'_>>, end: Option<&[u8]>, roots: &mut Roots) {
+    let begins = block.as_ref().is_some_and(|block| is_certificate(block.label));
+    if !begins && !end.is_some_and(is_certificate) {
+        return;
+    }
+    let anchor = match block {
+        Some(block) if end == Some(block.label) && block.label != TRUSTED => read_anchor(&block.body),
+        _ => None,
+    };
+    match anchor {
+        Some(anchor) => roots.anchors.push(anchor),
+        None => roots.left_out += 1,
+    }
+}
+
+fn is_certificate(label: &[u8]) -> bool {
+    // The second is the name older programs write.
+    matches!(label, b"CERTIFICATE" | b"X509 CERTIFICATE") || label == TRUSTED
+}
+
+fn read_anchor(body: &[u8]) -> Option<TrustAnchor> {
+    let der = decode(std::str::from_utf8(body).ok()?).ok()?;
+    let certificate = Certificate::from_der(&der).ok()?;
+    Some(TrustAnchor::from_certificate(&certificate))
+}

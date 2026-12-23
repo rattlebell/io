@@ -1,0 +1,195 @@
+//! The handshake: what goes wrong in it, its deadline, its random bytes, and ALPN.
+
+use std::future::pending;
+use std::time::{Duration, Instant};
+
+use beasync::time::sleep;
+use beasync::{join, race, Either, Handle};
+use rattlebell__net_async::{write_all, Socket};
+use rattlebell__tls_async::{connect, ConfigError, HandshakeError, ServerName, TlsError};
+
+use super::certificates::ROOT;
+use super::harness::{connected, connected_over, sample, shake_hands, trusting, ROOMY};
+use super::server::{plain, randoms_of, Script, ALERT};
+use crate::memory::{pair, HoldingSocket};
+use crate::runtime::{patience, read_to_end, run_on_runtime, within_patience};
+
+pub fn run() {
+    run_on_runtime(any_capacity);
+    run_on_runtime(cut_at_every_byte);
+    run_on_runtime(changed_flight);
+    run_on_runtime(refused_by_an_alert);
+    run_on_runtime(no_tls_at_all);
+    run_on_runtime(broken_socket);
+    run_on_runtime(deadline);
+    run_on_runtime(new_random_bytes_each_time);
+    run_on_runtime(protocol_by_alpn);
+    run_on_runtime(protocols_too_long);
+    run_on_runtime(data_behind_the_flight);
+    run_on_runtime(socket_that_buffers);
+}
+
+async fn any_capacity(handle: Handle) {
+    for capacity in [1, 2, 7, 300, ROOMY] {
+        let (stream, mut server) = connected(&handle, capacity).await;
+        let (written, data) = join(write_all(&stream, b"question"), server.reader.data(8)).await;
+        written.unwrap();
+        assert_eq!(data, b"question");
+    }
+}
+
+async fn cut_at_every_byte(handle: Handle) {
+    let config = trusting(ROOT);
+    let (_, server) = connected(&handle, ROOMY).await;
+    for end in 0..server.flight_len {
+        let script = Script { cut: Some(end), ..Script::default() };
+        match shake_hands(&handle, &config, pair(ROOMY), script).await {
+            // The alert close_notify, which stands for a cut.
+            (Err(HandshakeError::Tls(TlsError::Truncated)), Err(Some(0))) => {}
+            (result, alert) => panic!("cut after {} bytes: {:?} and {:?}", end, result.err(), alert.err()),
+        }
+    }
+}
+
+async fn changed_flight(handle: Handle) {
+    let config = trusting(ROOT);
+    // Bytes of the protected record.
+    for place in [200, 500] {
+        let script = Script { changed: Some(place), ..Script::default() };
+        match shake_hands(&handle, &config, pair(ROOMY), script).await {
+            (Err(HandshakeError::Tls(TlsError::RecordNotAuthentic)), Err(Some(20))) => {}
+            (result, alert) => panic!("byte {} changed: {:?} and {:?}", place, result.err(), alert.err()),
+        }
+    }
+}
+
+async fn refused_by_an_alert(handle: Handle) {
+    let (client, server) = pair(ROOMY);
+    write_all(&server, &plain(ALERT, &[2, 40])).await.unwrap();
+    let error = refused(&handle, client).await;
+    assert_eq!(error.to_string(), "the TLS handshake failed: the server sent the alert 40 (handshake_failure)");
+}
+
+async fn no_tls_at_all(handle: Handle) {
+    let (client, server) = pair(ROOMY);
+    write_all(&server, b"HTTP/1.1 400 Bad Request\r\n\r\n").await.unwrap();
+    match refused(&handle, client).await {
+        HandshakeError::Tls(TlsError::UnexpectedRecord { content_type: b'H' }) => {}
+        other => panic!("{}", other),
+    }
+    // The server learns why: behind the ClientHello stands the alert unexpected_message.
+    let sent = read_to_end(&handle, &server).await;
+    assert!(sent.ends_with(&plain(ALERT, &[2, 10])));
+}
+
+async fn broken_socket(handle: Handle) {
+    let (client, server) = pair(ROOMY);
+    drop(server);
+    match refused(&handle, client).await {
+        HandshakeError::Socket(error) => assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe),
+        other => panic!("{}", other),
+    }
+}
+
+async fn refused<S: Socket>(handle: &Handle, socket: S) -> HandshakeError {
+    let name = ServerName::parse("server.example").unwrap();
+    match connect(handle, &trusting(ROOT), name, socket, patience()).await {
+        Ok(_) => panic!("the handshake held"),
+        Err(error) => error,
+    }
+}
+
+async fn deadline(handle: Handle) {
+    // A server that says nothing, one that takes nothing, and one that sends a byte of a long record now and then.
+    for (capacity, drips) in [(ROOMY, false), (1, false), (ROOMY, true)] {
+        let (client, server) = pair(capacity);
+        let most = Duration::from_millis(150);
+        let config = trusting(ROOT);
+        let start = Instant::now();
+        let connecting = connect(&handle, &config, ServerName::parse("server.example").unwrap(), client, most);
+        let dripping = async {
+            if !drips {
+                pending::<()>().await;
+            }
+            write_all(&server, &[22, 3, 3, 0x3f, 0xff]).await.unwrap();
+            loop {
+                write_all(&server, &[2]).await.unwrap();
+                sleep(&handle, Duration::from_millis(10)).await;
+            }
+        };
+        let ended = within_patience(&handle, "the deadline", race(connecting, dripping)).await;
+        assert!(matches!(ended, Either::First(Err(HandshakeError::TimedOut))));
+        assert!(start.elapsed() >= most);
+    }
+}
+
+async fn new_random_bytes_each_time(handle: Handle) {
+    let config = trusting(ROOT);
+    let (_, one) = connected_over(&handle, &config, pair(ROOMY)).await;
+    let (_, other) = connected_over(&handle, &config, pair(ROOMY)).await;
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    for bytes in [randoms_of(&one.client_hello), randoms_of(&other.client_hello)].concat() {
+        assert_eq!(bytes.len(), 32);
+        assert!(!seen.contains(&bytes));
+        seen.push(bytes);
+    }
+}
+
+async fn protocol_by_alpn(handle: Handle) {
+    let config = trusting(ROOT).with_alpn_protocols(&[b"h2", b"http/1.1"]).unwrap();
+    for selected in [Some(&b"http/1.1"[..]), None] {
+        let script = Script { alpn_protocol: selected, ..Script::default() };
+        let (stream, server) = shake_hands(&handle, &config, pair(ROOMY), script).await;
+        let stream = stream.ok().unwrap();
+        assert_eq!(stream.alpn_protocol(), selected);
+        // It stays known once a fault ended the connection.
+        drop(server);
+        assert!(stream.read(&mut [0]).await.is_err());
+        assert_eq!(stream.alpn_protocol(), selected);
+    }
+    // A server that selects what nobody offered.
+    let script = Script { alpn_protocol: Some(b"spdy/1"), ..Script::default() };
+    match shake_hands(&handle, &config, pair(ROOMY), script).await {
+        (Err(HandshakeError::Tls(TlsError::InvalidAlpnProtocol)), Err(Some(47))) => {}
+        (result, alert) => panic!("{:?} and {:?}", result.err(), alert.err()),
+    }
+}
+
+/// They fit the extension and not the ClientHello, which is found out where it is written.
+async fn protocols_too_long(handle: Handle) {
+    let name = [b'a'; 255];
+    let mut names = vec![&name[..]; 255];
+    names.push(&name[..200]);
+    let config = trusting(ROOT).with_alpn_protocols(&names).unwrap();
+    let (client, server) = pair(ROOMY);
+    match connect(&handle, &config, ServerName::parse("server.example").unwrap(), client, patience()).await {
+        Err(HandshakeError::Config(ConfigError::AlpnProtocolsTooLong)) => {}
+        other => panic!("{:?}", other.err()),
+    }
+    assert_eq!(read_to_end(&handle, &server).await, b"");
+}
+
+/// A server may send data right behind its Finished, in the bytes that end the handshake.
+async fn data_behind_the_flight(handle: Handle) {
+    let script = Script { early_data: b"welcome", ..Script::default() };
+    let (stream, server) = shake_hands(&handle, &trusting(ROOT), pair(ROOMY), script).await;
+    let (stream, mut server) = (stream.ok().unwrap(), server.ok().unwrap());
+    let mut buffer = [0; 4];
+    assert_eq!(stream.read(&mut buffer).await.unwrap(), 4);
+    assert_eq!(&buffer, b"welc");
+    server.writer.send_data(b" back").await;
+    server.writer.close_notify().await;
+    assert_eq!(read_to_end(&handle, &stream).await, b"ome back");
+}
+
+async fn socket_that_buffers(handle: Handle) {
+    let (client, peer) = pair(ROOMY);
+    let (stream, mut server) = connected_over(&handle, &trusting(ROOT), (HoldingSocket::new(client), peer)).await;
+    write_all(&stream, &sample(20_000)).await.unwrap();
+    assert_eq!(server.reader.data(20_000).await, sample(20_000));
+    stream.write(b"last").await.unwrap();
+    stream.shutdown().await.unwrap();
+    assert_eq!(server.reader.data(4).await, b"last");
+    assert_eq!(server.reader.next().await, Some((ALERT, vec![1, 0])));
+    assert_eq!(server.reader.next().await, None);
+}

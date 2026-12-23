@@ -1,17 +1,17 @@
 //! The server of the tests of the pool: a lifecycle that opens and closes connections as the test tells it, and records
 //! what stands at every moment. Beside it stand the steps such a test is made of.
 
-use std::future::{pending, ready, Future};
+use std::future::{pending, Future};
 use std::lang::rust::native;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use beasync::sync::Semaphore;
-use beasync::{race, yield_now, Either, Handle};
+use beasync::{yield_now, Handle};
 use rattlebell__pool_async::{ConnectionLifecycle, Limits, Pool, Pooled};
 
-use crate::runtime::within_patience;
+use crate::runtime::{poll_once, within_patience};
 
 /// How the server treats an open or a close.
 #[derive(Clone, Copy, PartialEq)]
@@ -178,12 +178,4 @@ pub async fn begin<F: Future>(call: F) -> Pin<Box<F>> {
     let mut call = Box::pin(call);
     assert!(poll_once(&mut call).await.is_none());
     call
-}
-
-/// Polls `future` once, and gives its output where that made it ready.
-pub async fn poll_once<F: Future>(future: &mut Pin<Box<F>>) -> Option<F::Output> {
-    match race(future, ready(())).await {
-        Either::First(output) => Some(output),
-        Either::Second(()) => None,
-    }
 }

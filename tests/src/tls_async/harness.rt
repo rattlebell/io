@@ -1,0 +1,67 @@
+//! What the tests of this package share: a config, a connection to the server in memory, and calls that are dropped.
+
+use std::future::Future;
+
+use beasync::{join, yield_now, Handle};
+use rattlebell__net_async::Socket;
+use rattlebell__tls_async::pem::parse_roots;
+use rattlebell__tls_async::{connect, ClientConfig, HandshakeError, ServerName, TlsStream};
+
+use super::certificates::ROOT;
+use super::server::{Refusal, Script, Server};
+use crate::memory::{pair, MemorySocket};
+use crate::runtime::{patience, poll_once, within_patience};
+
+/// Room for a whole flight, so that no side waits for the other to read.
+pub const ROOMY: usize = 1 << 16;
+
+/// A config that trusts the root in the PEM text `root` alone.
+pub fn trusting(root: &str) -> ClientConfig {
+    ClientConfig::new(parse_roots(root.as_bytes()).anchors).unwrap()
+}
+
+/// What both sides make of a handshake with `server.example` between `socket` and `peer`.
+pub async fn shake_hands<S: Socket>(
+    handle: &Handle,
+    config: &ClientConfig,
+    (socket, peer): (S, MemorySocket),
+    script: Script,
+) -> (Result<TlsStream<S>, HandshakeError>, Result<Server, Refusal>) {
+    let name = ServerName::parse("server.example").unwrap();
+    let connecting = connect(handle, config, name, socket, patience());
+    within_patience(handle, "the end of a handshake", join(connecting, Server::accept(peer, script))).await
+}
+
+/// A connection whose handshake is done.
+pub async fn connected_over<S: Socket>(
+    handle: &Handle,
+    config: &ClientConfig,
+    ends: (S, MemorySocket),
+) -> (TlsStream<S>, Server) {
+    match shake_hands(handle, config, ends, Script::default()).await {
+        (Ok(stream), Ok(server)) => (stream, server),
+        (Err(error), _) => panic!("{}", error),
+        (_, Err(refusal)) => panic!("the server ended the handshake: {:?}", refusal),
+    }
+}
+
+/// A connection over a pair of sockets of the capacity `capacity`.
+pub async fn connected(handle: &Handle, capacity: usize) -> (TlsStream<MemorySocket>, Server) {
+    connected_over(handle, &trusting(ROOT), pair(capacity)).await
+}
+
+/// Makes the same call again and again, each dropped after its first poll, until one is ready. The other side moves on
+/// between two of them.
+pub async fn until_one_is_ready<F: Future>(call: impl Fn() -> F) -> F::Output {
+    loop {
+        if let Some(output) = poll_once(call()).await {
+            return output;
+        }
+        yield_now().await;
+    }
+}
+
+/// Bytes that differ from place to place.
+pub fn sample(length: usize) -> Vec<u8> {
+    (0..length).map(|index| (index * 31 + index / 251) as u8).collect()
+}

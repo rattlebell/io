@@ -157,10 +157,32 @@ where
     F: Future + Send + 'static,
     F::Output: Into<Answer<S>>,
 {
+    let (_, serving) = serve_scripted(handle, settings, socket, handler, pending::<()>());
+    serving
+}
+
+/// Serves `socket` over a `ScriptedListener` until `stop`. Beside the server it gives the sender of what the listener
+/// gives next, which has room for one arrival.
+pub fn serve_scripted<S, H, F, P>(
+    handle: &Handle,
+    settings: Settings,
+    socket: S,
+    handler: H,
+    stop: P,
+) -> (channel::Sender<io::Result<S>>, JoinHandle<io::Result<()>>)
+where
+    S: Socket,
+    H: Fn(Request<Incoming>) -> F + Send + Sync + 'static,
+    F: Future + Send + 'static,
+    F::Output: Into<Answer<S>>,
+    P: Future + Send + 'static,
+{
     let (arrivals, arriving) = channel::channel(1);
     arrivals.try_send(Ok(socket)).ok().unwrap();
     let of_server = handle.clone();
-    handle.spawn(async move { serve(&of_server, settings, ScriptedListener(arriving), handler, pending::<()>()).await })
+    let serving =
+        handle.spawn(async move { serve(&of_server, settings, ScriptedListener(arriving), handler, stop).await });
+    (arrivals, serving)
 }
 
 /// Gives each connection and each error that the test sends it, and once the sender is gone, nothing more.
