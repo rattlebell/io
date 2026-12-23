@@ -42,8 +42,8 @@ pub struct Deadlines {
     pub pong: Duration,
     /// For each 16 KiB of what is sent, until the peer took them.
     pub write: Duration,
-    /// For the whole end: from the close by either side to the end of the socket. What still waits to be sent before
-    /// the own Close goes out within it too.
+    /// For the whole end: from the close by either side, or from a write that finds the socket broken, to the end of
+    /// the socket. What still waits to be sent before the own Close goes out within it too.
     pub close: Duration,
 }
 

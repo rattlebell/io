@@ -5,9 +5,10 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use rattlebell__websocket::{CloseCode, CloseReason};
+use rattlebell__websocket::CloseCode;
 
-use crate::ending::{without_text, Closed, Ending};
+pub use crate::ending::Farewell;
+use crate::ending::{Closed, Ending};
 use crate::message::{Message, SharedMessage};
 use crate::queue::Queue;
 
@@ -43,8 +44,8 @@ pub enum Step {
     /// A message of the application.
     Message(SharedMessage),
     /// The Close of this side.
-    Close(Option<CloseReason>),
-    /// Nothing any more: the peer has ended its side, and has its answer.
+    Close(Farewell),
+    /// Nothing any more: the peer has ended its side, and has its answer where one can still go out.
     Done,
 }
 
@@ -59,7 +60,7 @@ pub enum Wait {
     Write,
     /// The connection may read on.
     Read,
-    /// The first cause of an end is there.
+    /// Nothing more is taken to be sent: the first cause of an end is there, or a `Traffic::cut`.
     End,
 }
 
@@ -79,7 +80,9 @@ pub struct Traffic {
     is_reply_due: bool,
     is_ping_due: bool,
     /// The own Close, until it is written.
-    farewell: Option<Option<CloseReason>>,
+    farewell: Option<Farewell>,
+    /// Whether nothing can be written any more.
+    is_cut: bool,
     /// Whether the peer sends nothing more, by its Close or by a fault.
     is_peer_done: bool,
     has_receiver: bool,
@@ -98,6 +101,7 @@ impl Traffic {
             is_reply_due: false,
             is_ping_due: false,
             farewell: None,
+            is_cut: false,
             is_peer_done: false,
             has_receiver: true,
             ending: None,
@@ -108,7 +112,7 @@ impl Traffic {
     pub fn may_go_on(&self, wait: Wait) -> bool {
         match wait {
             Wait::Send => self.is_over() || self.outgoing.has_room(self.awaited),
-            Wait::Receive => self.is_over() || !self.incoming.is_empty(),
+            Wait::Receive => self.has_ending() || !self.incoming.is_empty(),
             Wait::Write => {
                 self.is_reply_due
                     || self.is_peer_done
@@ -124,18 +128,14 @@ impl Traffic {
     /// Queues a message where there is room, and else does with it what `overflow` says. There is no room while a call
     /// of `send` waits for some, since the message would pass it by.
     pub fn offer(&mut self, message: SharedMessage, overflow: Overflow) -> Result<Offered, Closed> {
-        if self.is_over() {
-            return Err(Closed);
-        }
-        if self.line == 0 && self.outgoing.has_room(message.len()) {
-            self.queue(message);
-            return Ok(Offered::Queued);
+        if let Some(answer) = self.enter(&message, self.line) {
+            return answer.map(|()| Offered::Queued);
         }
         match overflow {
             Overflow::Drop => Ok(Offered::Dropped),
             Overflow::Close => {
                 self.outgoing.clear();
-                self.close(without_text(CloseCode::POLICY_VIOLATION));
+                self.close(Farewell::with_code(CloseCode::POLICY_VIOLATION));
                 Err(Closed)
             }
         }
@@ -144,29 +144,34 @@ impl Traffic {
     /// Queues a message where there is room, or gives `None`: its call then stands in the line, until `send_in_turn`
     /// has an answer for it or `leave_line` says that it gave up.
     pub fn send(&mut self, message: &SharedMessage) -> Option<Result<(), Closed>> {
-        if self.is_over() {
-            return Some(Err(Closed));
+        let answer = self.enter(message, self.line);
+        if answer.is_none() {
+            self.line += 1;
         }
-        if self.line == 0 && self.outgoing.has_room(message.len()) {
-            self.queue(message.clone());
-            return Some(Ok(()));
-        }
-        self.line += 1;
-        None
+        answer
     }
 
     /// The same for the first call of the line. An answer takes it out of the line, and after a `None` it waits by
     /// `Wait::Send`.
     pub fn send_in_turn(&mut self, message: &SharedMessage) -> Option<Result<(), Closed>> {
         self.awaited = message.len();
-        if !self.may_go_on(Wait::Send) {
-            return None;
+        let answer = self.enter(message, 0);
+        if answer.is_some() {
+            self.leave_line();
         }
-        self.leave_line();
+        answer
+    }
+
+    /// Queues a message where there is room and no call is `ahead` of it, or gives `None` where it has to wait.
+    fn enter(&mut self, message: &SharedMessage, ahead: usize) -> Option<Result<(), Closed>> {
         if self.is_over() {
             return Some(Err(Closed));
         }
-        self.queue(message.clone());
+        let bytes = message.len();
+        if ahead > 0 || !self.outgoing.has_room(bytes) {
+            return None;
+        }
+        self.outgoing.push(message.clone(), bytes);
         Some(Ok(()))
     }
 
@@ -175,41 +180,46 @@ impl Traffic {
         self.line = self.line.saturating_sub(1);
     }
 
-    /// Closes the connection from this side. The first cause of an end counts, so after one it does nothing. What
-    /// already waits is written before the Close.
-    pub fn close(&mut self, reason: Option<CloseReason>) {
+    /// Closes the connection from this side. The first cause of an end counts, so after one, as after a `cut`, it does
+    /// nothing. What already waits is written before the Close.
+    pub fn close(&mut self, farewell: Farewell) {
         if self.is_over() {
             return;
         }
         self.ending = Some(Ending::Closed);
-        self.farewell = Some(reason);
+        self.farewell = Some(farewell);
+    }
+
+    /// Notes that nothing can be written any more, and drops all that was still to be. What the peer sent before is
+    /// still delivered, and why the connection is over stays open until the reading finds it.
+    pub fn cut(&mut self) {
+        self.is_cut = true;
+        self.drop_unwritten();
     }
 
     /// Ends the connection for good, and drops all that was still to be written.
     pub fn end(&mut self, ending: Ending) {
         self.ending.get_or_insert(ending);
-        self.is_reply_due = false;
-        self.is_ping_due = false;
-        self.outgoing.clear();
-        self.farewell = None;
+        self.cut();
     }
 
-    /// Notes that the peer sends nothing more, by its Close or by a fault, and has to get the answer to that. Nothing
-    /// else is written any more.
+    /// Notes that the peer sends nothing more, by its Close or by a fault, and has to get the answer to that, unless
+    /// nothing can be written any more. Nothing else is written.
     pub fn end_by_peer(&mut self, ending: Ending) {
-        self.end(ending);
+        self.ending.get_or_insert(ending);
+        self.drop_unwritten();
         self.is_peer_done = true;
-        self.is_reply_due = true;
+        self.owe_reply();
     }
 
-    /// Notes that the peer is to get an answer.
+    /// Notes that the peer is to get an answer, which after a `cut` it can not.
     pub fn owe_reply(&mut self) {
-        self.is_reply_due = true;
+        self.is_reply_due = !self.is_cut;
     }
 
-    /// Notes that a Ping is due.
+    /// Notes that a Ping is due. After a `cut` it does nothing.
     pub fn owe_ping(&mut self) {
-        self.is_ping_due = true;
+        self.is_ping_due = !self.is_cut;
     }
 
     /// Takes what is to be written next, or `None` where nothing is. The reply comes first, since it holds the peer up,
@@ -252,17 +262,24 @@ impl Traffic {
         self.incoming.clear();
     }
 
+    /// Whether the connection takes nothing more to send. After a `cut` it is so before there is an ending.
     fn is_over(&self) -> bool {
+        self.is_cut || self.has_ending()
+    }
+
+    fn has_ending(&self) -> bool {
         self.ending.is_some()
     }
 
     /// Whether the application still takes messages of the peer.
     fn takes_more(&self) -> bool {
-        self.has_receiver && !self.is_over()
+        self.has_receiver && !self.has_ending()
     }
 
-    fn queue(&mut self, message: SharedMessage) {
-        let bytes = message.len();
-        self.outgoing.push(message, bytes);
+    fn drop_unwritten(&mut self) {
+        self.is_reply_due = false;
+        self.is_ping_due = false;
+        self.outgoing.clear();
+        self.farewell = None;
     }
 }

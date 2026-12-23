@@ -27,7 +27,7 @@ use crate::shared::Shared;
 use crate::traffic::{Step, Traffic, Wait};
 
 /// The most bytes of one read.
-const READ_MAX: usize = 8 * 1024;
+pub(crate) const READ_MAX: usize = 8 * 1024;
 
 /// Opens the connection of the side `R` over a socket whose handshake is done, and gives what its handles stand on and
 /// the driver, which has to run for anything to happen.
@@ -65,8 +65,8 @@ pub(crate) struct Driver<R, S> {
 }
 
 impl<R: Side, S: Socket> Driver<R, S> {
-    /// Drives the connection until its socket is at its end, or `Deadlines::close` after the connection is over.
-    /// `unread` came behind the handshake, before what the socket still gives.
+    /// Drives the connection until its socket is at its end, or `Deadlines::close` after the connection is over or a
+    /// write has failed. `unread` came behind the handshake, before what the socket still gives.
     #[unconfined]
     pub(crate) async fn run(self, unread: Vec<u8>) {
         race(self.live(unread), self.wait_until_overdue()).await;
@@ -74,9 +74,9 @@ impl<R: Side, S: Socket> Driver<R, S> {
 
     #[unconfined]
     async fn live(&self, unread: Vec<u8>) {
-        match race(self.exchange(unread), self.keep_beat()).await {
-            Either::First(Ok(())) => self.link.finish(R::ENDS_TCP_FIRST).await,
-            Either::First(Err(ending)) | Either::Second(ending) => self.shared.update(|traffic| traffic.end(ending)),
+        match self.exchange(unread).await {
+            Ok(()) => self.link.finish(R::ENDS_TCP_FIRST).await,
+            Err(ending) => self.shared.update(|traffic| traffic.end(ending)),
         }
     }
 
@@ -90,10 +90,20 @@ impl<R: Side, S: Socket> Driver<R, S> {
     #[unconfined]
     async fn exchange(&self, unread: Vec<u8>) -> Result<(), Ending> {
         let mut writing = pin!(self.write());
-        match race(self.read(unread), writing.as_mut()).await {
+        match race(self.listen(unread), writing.as_mut()).await {
             Either::First(Ok(())) => writing.await,
             // The writing ends in order only behind the reading, so here it is an `Err`.
             Either::First(ended) | Either::Second(ended) => ended,
+        }
+    }
+
+    /// Reads beside the beat, which ends with the reading: a silence that nobody could hear broken does not count
+    /// against the peer.
+    #[unconfined]
+    async fn listen(&self, unread: Vec<u8>) -> Result<(), Ending> {
+        match race(self.read(unread), self.keep_beat()).await {
+            Either::First(ended) => ended,
+            Either::Second(ending) => Err(ending),
         }
     }
 
@@ -143,8 +153,8 @@ impl<R: Side, S: Socket> Driver<R, S> {
             };
             match message {
                 protocol::Message::Text(text) => self.shared.update(|traffic| traffic.deliver(Message::Text(text))),
-                protocol::Message::Binary(bytes) => {
-                    self.shared.update(|traffic| traffic.deliver(Message::Binary(bytes)));
+                protocol::Message::Binary(content) => {
+                    self.shared.update(|traffic| traffic.deliver(Message::Binary(content)));
                 }
                 protocol::Message::Ping(_) => {
                     self.shared.update(Traffic::owe_reply);
@@ -173,28 +183,23 @@ impl<R: Side, S: Socket> Driver<R, S> {
         self.with_heartbeat(Heartbeat::resume);
     }
 
-    /// Writes what the ledger says, until the peer has ended its side and has its answer.
+    /// Writes what the ledger says, until the peer has ended its side and has its answer. Behind a write that failed
+    /// nothing goes out any more, and what the peer sent before is still read, its Close among it.
     #[unconfined]
     async fn write(&self) -> Result<(), Ending> {
-        let mut is_broken = false;
         loop {
             let step = self.shared.next_step().await;
             if matches!(step, Step::Done) {
                 return Ok(());
             }
-            if is_broken {
-                // Nothing goes out any more. What the peer sent before is still read, its Close among it, and the end
-                // of the socket or of the beat ends the connection.
-                yield_now().await;
-            } else if let Some(frame) = self.frame(&step).map_err(Ending::NoRandom)? {
-                match self.link.write(&frame).await {
-                    Ok(()) => {}
-                    Err(WriteFault::TooSlow) => return Err(Ending::TooSlow),
-                    Err(WriteFault::Broken) => is_broken = true,
-                }
-            }
-            if matches!(step, Step::Ping) {
-                self.with_heartbeat(Heartbeat::sent);
+            let Some(frame) = self.frame(&step).map_err(Ending::NoRandom)? else {
+                continue;
+            };
+            match self.link.write(&frame).await {
+                Ok(()) if matches!(step, Step::Ping) => self.with_heartbeat(Heartbeat::sent),
+                Ok(()) => {}
+                Err(WriteFault::TooSlow) => return Err(Ending::TooSlow),
+                Err(WriteFault::Broken) => self.shared.update(Traffic::cut),
             }
         }
     }
@@ -207,7 +212,7 @@ impl<R: Side, S: Socket> Driver<R, S> {
             Step::Message(message) => return R::frame_shared(&mut connection, message),
             Step::Reply => connection.take_reply(),
             Step::Ping => Some(protocol::Message::Ping(Vec::new())),
-            Step::Close(reason) => Some(protocol::Message::Close(reason.clone())),
+            Step::Close(farewell) => Some(protocol::Message::Close(farewell.reason().cloned())),
             Step::Done => None,
         };
         match message {
