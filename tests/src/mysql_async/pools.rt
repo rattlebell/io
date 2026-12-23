@@ -360,9 +360,9 @@ fn ends() {
     });
 }
 
-/// What a package on top of this one writes, which has to compile for a socket nobody named. The doc of `Pool` says why
-/// `Socket` stands on the `impl` alone.
-struct Store<S: Send + 'static> {
+/// What a package on top of this one writes, which has to compile for a socket nobody named. The bound on the type is
+/// the hard case: the compiler refuses the statements in `rename` where the type `Pool` names a lifecycle.
+struct Store<S: Socket> {
     pool: Pool<S>,
 }
 
