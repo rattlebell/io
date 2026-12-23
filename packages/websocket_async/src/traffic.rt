@@ -185,9 +185,11 @@ impl Traffic {
         self.farewell = Some(reason);
     }
 
-    /// Ends the connection for good, after which nothing is written.
+    /// Ends the connection for good, and drops all that was still to be written.
     pub fn end(&mut self, ending: Ending) {
         self.ending.get_or_insert(ending);
+        self.is_reply_due = false;
+        self.is_ping_due = false;
         self.outgoing.clear();
         self.farewell = None;
     }

@@ -105,22 +105,33 @@ where
     T: FnOnce(Connection) -> F + Send + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
-    let Acceptance { headers, subprotocol } = check(request, policy)?;
-    let handle = handle.clone();
-    let settings = policy.settings;
+    Ok(upgrade(handle.clone(), check(request, policy)?, policy.settings, take))
+}
+
+/// The answer of `accept` for a request that is checked. It stands apart from `accept` because the verified build
+/// refuses the closure where the type of the body is a parameter around it, which need not outlive the answer.
+#[unconfined]
+fn upgrade<S, T, F>(handle: Handle, acceptance: Acceptance, settings: Settings, take: T) -> Answer<S>
+where
+    S: Socket,
+    T: FnOnce(Connection) -> F + Send + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let Acceptance { headers, subprotocol } = acceptance;
     let take_over = move |upgraded: Upgraded<S>| {
-        let (shared, driving) = open::<Server, S>(&handle, upgraded.socket, upgraded.unread, settings);
+        let Upgraded { socket, unread } = upgraded;
+        let (shared, driver) = open::<Server, S>(&handle, socket, settings);
         let handling = take(Connection::new(shared.clone(), subprotocol));
         async move {
             let handling = async move {
                 handling.await;
                 shared.update(close_normally);
             };
-            join(driving, handling).await;
+            join(driver.run(unread), handling).await;
         }
     };
     // The protocol and the headers of an acceptance are tokens and base64, which every header takes.
-    Ok(Answer::upgrade("websocket", to_headers(headers), take_over).unwrap())
+    Answer::upgrade("websocket", to_headers(headers), take_over).unwrap()
 }
 
 /// Checks the handshake of a request, and gives the headers of the answer.

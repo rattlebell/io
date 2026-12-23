@@ -112,8 +112,8 @@ async fn shake_hands<S: Socket>(
     let http::Connection::HandedOver { received } = exchange.finish() else {
         return Err(ConnectError::Lost);
     };
-    let (shared, driving) = open::<Client, S>(handle, socket, received, settings);
-    handle.spawn(driving);
+    let (shared, driver) = open::<Client, S>(handle, socket, settings);
+    handle.spawn(driver.run(received));
     Ok(Connection::new(shared, subprotocol))
 }
 

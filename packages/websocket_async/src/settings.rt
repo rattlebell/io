@@ -37,8 +37,8 @@ pub struct Deadlines {
     /// The time from one Ping to the next, at least 1 millisecond. Pings go out whatever else does, so that a proxy on
     /// the way finds no direction idle.
     pub ping: Duration,
-    /// From a Ping that went out to the next byte of the peer, whatever that belongs to. The time in which the
-    /// application leaves so many messages untaken that the connection stops reading does not count.
+    /// From a Ping that went out to the next byte of the peer, whatever that belongs to, at least 1 millisecond. The
+    /// time in which the application leaves so many messages untaken that the connection stops reading does not count.
     pub pong: Duration,
     /// For each 16 KiB of what is sent, until the peer took them.
     pub write: Duration,
