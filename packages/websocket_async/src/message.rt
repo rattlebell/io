@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::{Arc, OnceLock};
+
+use rattlebell__websocket as protocol;
+
+/// What the two sides of a connection send each other. A Ping, a Pong, and a Close are none: the connection sends and
+/// answers them itself.
+///
+/// `Debug` shows the kind and the length, and never the content.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Message {
+    /// A text.
+    Text(String),
+    /// Bytes, whose meaning is up to the application.
+    Binary(Vec<u8>),
+}
+
+impl Message {
+    /// The length of the content in bytes.
+    pub fn len(&self) -> usize {
+        match self {
+            Message::Text(text) => text.len(),
+            Message::Binary(bytes) => bytes.len(),
+        }
+    }
+
+    /// Whether the content is empty, which a message may be.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            Message::Text(_) => "Text",
+            Message::Binary(_) => "Binary",
+        };
+        write!(f, "{}({} bytes)", kind, self.len())
+    }
+}
+
+/// A message on its way out, which any number of connections can send without a copy for each. A clone is cheap and names
+/// the same message.
+///
+/// It comes from a `Message`, or at once from a text or from bytes. The frame that carries it to a client is made by the
+/// first connection that writes it, and the others write the same bytes. A connection to a server makes a frame of its
+/// own, since RFC 6455, section 5.3, has a client mask each frame with a key of its own.
+///
+/// `Debug` shows the kind and the length, and never the content. It has no comparison and no hash, since it holds a
+/// frame that is there or not.
+#[derive(Clone)]
+pub struct SharedMessage {
+    content: Arc<Content>,
+}
+
+struct Content {
+    message: protocol::Message,
+    length: usize,
+    /// The one frame of the message without a mask.
+    frame: OnceLock<Vec<u8>>,
+}
+
+impl SharedMessage {
+    /// The length of the content in bytes.
+    pub fn len(&self) -> usize {
+        self.content.length
+    }
+
+    /// Whether the content is empty, which a message may be.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn message(&self) -> &protocol::Message {
+        &self.content.message
+    }
+
+    /// The frame that carries it to a client.
+    pub(crate) fn frame(&self) -> &[u8] {
+        self.content.frame.get_or_init(|| {
+            let mut connection = protocol::Connection::<protocol::Server>::new(protocol::Limits::default());
+            // A new connection is open, so it refuses no text and no bytes.
+            connection.send(&self.content.message).unwrap()
+        })
+    }
+}
+
+impl From<Message> for SharedMessage {
+    fn from(message: Message) -> SharedMessage {
+        let length = message.len();
+        let message = match message {
+            Message::Text(text) => protocol::Message::Text(text),
+            Message::Binary(bytes) => protocol::Message::Binary(bytes),
+        };
+        SharedMessage { content: Arc::new(Content { message, length, frame: OnceLock::new() }) }
+    }
+}
+
+impl From<String> for SharedMessage {
+    fn from(text: String) -> SharedMessage {
+        SharedMessage::from(Message::Text(text))
+    }
+}
+
+impl From<&str> for SharedMessage {
+    fn from(text: &str) -> SharedMessage {
+        SharedMessage::from(Message::Text(String::from(text)))
+    }
+}
+
+impl From<Vec<u8>> for SharedMessage {
+    fn from(bytes: Vec<u8>) -> SharedMessage {
+        SharedMessage::from(Message::Binary(bytes))
+    }
+}
+
+impl fmt::Debug for SharedMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = if matches!(self.content.message, protocol::Message::Text(_)) { "Text" } else { "Binary" };
+        write!(f, "{}({} bytes)", kind, self.len())
+    }
+}

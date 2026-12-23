@@ -1,0 +1,28 @@
+//! What the driver does while a connection is open.
+
+use beasync::Handle;
+use rattlebell__websocket_async::{Connection, Message};
+
+use super::harness::{connected, far_settings, ROOMY};
+use crate::runtime::{run_on_runtime, within_patience};
+
+pub fn run() {
+    run_on_runtime(messages_both_ways);
+}
+
+/// Sends a message from each side, and expects it at the other as it was.
+async fn messages_both_ways(handle: Handle) {
+    let (server, client) = connected(&handle, ROOMY, far_settings()).await;
+    pass(&handle, server, client).await;
+    let (server, client) = connected(&handle, 1, far_settings()).await;
+    pass(&handle, client, server).await;
+}
+
+async fn pass(handle: &Handle, from: Connection, to: Connection) {
+    let (sender, _open) = from.split();
+    let (_also_open, mut receiver) = to.split();
+    for message in [Message::Text(String::from("h\u{e9}llo")), Message::Binary(vec![0, 255]), Message::Text(String::new())] {
+        sender.send(message.clone()).await.unwrap();
+        assert_eq!(within_patience(handle, "a message", receiver.receive()).await, Ok(message));
+    }
+}

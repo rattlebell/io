@@ -2,7 +2,7 @@ mod dropping;
 mod endings;
 mod exchanges;
 mod handshakes;
-mod harness;
+pub mod harness;
 mod keys;
 mod pem;
 mod roots;

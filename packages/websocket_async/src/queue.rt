@@ -1,0 +1,61 @@
+#![dialect(Rust)]
+
+//! How much may wait in memory, on its way out or for the application. A channel of `beasync` bounds the count of its
+//! values, and since a message has no fixed size, that bounds no memory.
+
+use std::collections::VecDeque;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+/// What each value counts on top of its own bytes, about what its place takes, so that empty messages are bounded too.
+const OVERHEAD: usize = 64;
+
+/// Values in the order they came, each counted by its bytes and 64 more, under one limit.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Queue<T> {
+    /// Each value with its count.
+    waiting: VecDeque<(T, usize)>,
+    /// The sum of the counts.
+    taken: usize,
+    most: usize,
+}
+
+impl<T> Queue<T> {
+    /// An empty queue under the limit of `most` bytes.
+    pub fn new(most: usize) -> Queue<T> {
+        Queue { waiting: VecDeque::new(), taken: 0, most }
+    }
+
+    /// Whether a value of `bytes` finds room: it keeps to the limit, or it would wait alone, since else one that is
+    /// larger than the limit found none for ever.
+    pub fn has_room(&self, bytes: usize) -> bool {
+        self.waiting.is_empty() || self.taken.saturating_add(count(bytes)) <= self.most
+    }
+
+    /// Puts a value of `bytes` at the end, whether or not there was room.
+    pub fn push(&mut self, value: T, bytes: usize) {
+        self.taken = self.taken.saturating_add(count(bytes));
+        self.waiting.push_back((value, count(bytes)));
+    }
+
+    /// Takes the value that waited longest.
+    pub fn pop(&mut self) -> Option<T> {
+        let (value, count) = self.waiting.pop_front()?;
+        self.taken = self.taken.saturating_sub(count);
+        Some(value)
+    }
+
+    /// Drops every value.
+    pub fn clear(&mut self) {
+        self.waiting = VecDeque::new();
+        self.taken = 0;
+    }
+
+    /// Whether no value waits.
+    pub fn is_empty(&self) -> bool {
+        self.waiting.is_empty()
+    }
+}
+
+fn count(bytes: usize) -> usize {
+    bytes.saturating_add(OVERHEAD)
+}

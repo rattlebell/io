@@ -66,6 +66,18 @@ pub fn local(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
+/// The port of `peer`, a program that a script has started beside this one and hands over in `variable`. Without it the
+/// line that this prints says which cases do not run.
+pub fn port_of_peer(peer: &str, variable: &str) -> Option<u16> {
+    match std::env::var(variable) {
+        Ok(port) => Some(port.parse().unwrap()),
+        Err(_) => {
+            println!("{} is left out, since {} names no port of it", peer, variable);
+            None
+        }
+    }
+}
+
 /// A listener on a free port of the loopback interface.
 pub fn bind(handle: &Handle) -> (TcpListener, SocketAddr) {
     let listener = TcpListener::bind(handle, local(0)).unwrap();
