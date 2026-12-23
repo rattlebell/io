@@ -1,7 +1,7 @@
 #![dialect(Rattle)]
 
 //! Generic helpers under the lawful bounds of Rattle: a call compiles only for a type whose traits are
-//! lawful, not only loose. CONTRIBUTING, rule 4, says which of them a test module calls.
+//! lawful, not only loose. The rule on tests in CONTRIBUTING.md says which of them a test module calls.
 
 use std::cmp::Ordering;
 use std::hash::{hash_one, Hash};

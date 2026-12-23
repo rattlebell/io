@@ -24,8 +24,8 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
    traits of the same names: import them from there, so that a derive gives the lawful ones, and write no impl of them
    by hand, since a handwritten lawful impl owes a proof. No loose collection (the dialect's `HashMap`, `BTreeMap`,
    sets, heap) is part of a public type. A type derives fewer of them only where the compiler takes no lawful derive, or
-   where the derived impl would be wrong for the type, such as the comparison of a type that holds a secret; the package
-   README names which and why.
+   where the derived impl would be wrong for the type, such as the comparison and the hash of a type that holds a
+   secret, which has no `Debug` either; the package README names which and why.
 
    **Differs:** a type that holds a socket, a task, or a closure is no value, so it derives none of them.
 4. **Bad input is an `Err`** of an error type of the package, never a panic: an enum, or a struct where every fault has
@@ -36,7 +36,8 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
    since IO that waits needs one, and on nothing else. A package of `fundamentals` is taken from the registry by its
    version, such as `"rattlebell__hex": "^0.1.0"`; a sibling of this repository by path and by version, such as
    `{ "path": "../secure_random", "version": "^0.1.0" }`, since a publish needs the version. `beasync` belongs to
-   another owner, so it is pinned to the exact version `0.1.0`: read what a newer one changes before you raise it.
+   another owner, so it is pinned to the exact version `0.1.0`: read what a newer one changes before you raise it, here
+   and in `scripts/check.sh`, which holds this rule.
 6. **No `unsafe` where `std` has a safe way.** **Differs:** `fundamentals` has none at all. Where `std` leaves no other
    way to the operating system, one small block may stand, with a comment that gives its reason. No package needs one so
    far.

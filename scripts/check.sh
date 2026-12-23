@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # The check of the repository that builds and tests, the same on a machine and in CI, with no
 # argument: the tests of the release scripts in scripts/release pass; every package is wired into the
-# test program, carries the root LICENSE and proofs/Lib.antt, and passes the local rules of a publish;
-# every example pins the toolchain of the test program; then each example builds, and the test program
-# builds and runs. Exit 0 is a pass. scripts/check-verified-build.sh is the other check.
+# test program, depends on nothing but packages of the scope rattlebell and beasync at its one version,
+# carries the root LICENSE and proofs/Lib.antt, and passes the local rules of a publish; then each example
+# pins the toolchain of the test program and builds, and the test program builds and runs. Exit 0 is a
+# pass. scripts/check-verified-build.sh is the other check.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -28,17 +29,6 @@ fail() {
   exit 1
 }
 
-# Builds the program of a folder: the test program, or an example.
-build_program() {
-  cd "$root/$1"
-  step="bell toolchain install in $1"
-  "$bell" toolchain install
-  step="bell install in $1"
-  "$bell" install
-  step="bell build in $1"
-  "$bell" build
-}
-
 step="test the release scripts"
 node --test "$root"/scripts/release/*.test.mjs
 
@@ -61,6 +51,20 @@ for dir in "$root"/packages/*/; do
     fail "packages/$name: tests/src/main.rt does not call $name::run(); on a line of its own"
 done
 
+step="hold each package to the dependencies CONTRIBUTING.md allows"
+for dir in "$root"/packages/*/; do
+  [ -d "$dir" ] || continue
+  refused=$(node -e '
+    const dependencies = require(process.argv[1]).dependencies ?? {};
+    const isAllowed = ([name, wanted]) =>
+      name.startsWith("rattlebell__") || (name === "beasync" && wanted === "0.1.0");
+    const refused = Object.entries(dependencies).filter((dependency) => !isAllowed(dependency));
+    console.log(refused.map(([name, wanted]) => `${name} at ${JSON.stringify(wanted)}`).join(", "));
+  ' "$dir/rattlebell.json")
+  [ -z "$refused" ] ||
+    fail "packages/$(basename "$dir") may depend on rattlebell__* and on beasync at \"0.1.0\" alone, not on $refused"
+done
+
 step="compare the files every package carries with those of the root"
 for dir in "$root"/packages/*/; do
   [ -d "$dir" ] || continue
@@ -77,21 +81,24 @@ for dir in "$root"/packages/*/; do
   (cd "$dir" && "$bell" publish --dry-run)
 done
 
-step="hold each example to the toolchain of the test program"
-for dir in "$root"/examples/*/; do
+for dir in "$root"/examples/*/ "$root"/tests/; do
   [ -d "$dir" ] || continue
+  program=${dir#"$root/"}
+  program=${program%/}
+  step="hold $program to the toolchain of the test program"
   node -e '
-    const [example, tests] = process.argv.slice(1);
-    process.exit(require(example).rattle === require(tests).rattle ? 0 : 1);
+    const [manifest, tests] = process.argv.slice(1);
+    process.exit(require(manifest).rattle === require(tests).rattle ? 0 : 1);
   ' "$dir/rattlebell.json" "$root/tests/rattlebell.json" ||
-    fail "examples/$(basename "$dir")/rattlebell.json pins another toolchain than tests/rattlebell.json"
+    fail "$program/rattlebell.json pins another toolchain than tests/rattlebell.json"
+  cd "$dir"
+  step="bell toolchain install in $program"
+  "$bell" toolchain install
+  step="bell install in $program"
+  "$bell" install
+  step="bell build in $program"
+  "$bell" build
 done
-
-for dir in "$root"/examples/*/; do
-  [ -d "$dir" ] || continue
-  build_program "examples/$(basename "$dir")"
-done
-build_program tests
 
 # The tests reach no host but the loopback interface, which stands without a network too.
 step="run the test program"
