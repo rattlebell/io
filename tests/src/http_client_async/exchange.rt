@@ -2,19 +2,17 @@
 
 use std::time::Duration;
 
-use beasync::Handle;
 use rattlebell__http_client_async::{
-    Aborted, Body, BodyError, Client, Deadlines, Error, Fake, Method, Phase, Reply, RequestError, ResponseError,
-    SendError, Sent, Settings, UrlPart,
+    Aborted, Body, BodyError, Deadlines, Error, Method, Phase, Reply, ResponseError, SendError, Settings,
 };
 
+use super::fake::{answered, client_of};
 use crate::runtime::run_on_runtime;
 
 const URL: &str = "http://shop.example/basket?id=7";
 
 pub fn run() {
     a_request_and_its_response();
-    a_fake_shows_no_secret();
     bodies_of_a_request();
     a_streamed_body_that_does_not_hold();
     a_long_body_comes_in_chunks();
@@ -22,24 +20,15 @@ pub fn run() {
     a_chunked_body_with_trailers();
     responses_that_do_not_hold();
     deadlines();
-    requests_that_do_not_hold();
     a_closed_client();
-}
-
-/// A client over a fake that answers every request with `reply`.
-pub fn answered(handle: &Handle, settings: Settings, reply: Reply) -> (Client, Fake) {
-    let fake = Fake::new(move |_| reply.clone());
-    let client = Client::fake(handle, settings, &fake).unwrap();
-    (client, fake)
 }
 
 fn a_request_and_its_response() {
     run_on_runtime(|handle| async move {
-        let fake = Fake::new(|sent: Sent| {
+        let (client, fake) = client_of(&handle, Settings::default(), |sent| {
             assert_eq!(sent.method, Method::Get);
             Reply::new(200).with_header("X-Colour", "red").with_body("three red apples")
         });
-        let client = Client::fake(&handle, Settings::default(), &fake).unwrap();
         let mut response = client.get(URL).with_header("Accept", "text/plain").send().await.unwrap();
         assert_eq!((response.status(), response.is_success()), (200, true));
         assert_eq!(response.headers().get_str("x-colour"), Some("red"));
@@ -56,28 +45,11 @@ fn a_request_and_its_response() {
         assert_eq!(sent[0].headers.get_str("accept"), Some("text/plain"));
         assert!(sent[0].body.is_empty());
 
-        let missing = Fake::new(|_| Reply::new(404));
-        let client = Client::fake(&handle, Settings::default(), &missing).unwrap();
+        let (client, missing) = answered(&handle, Settings::default(), Reply::new(404));
         let mut response = client.head(URL).send().await.unwrap();
         assert_eq!((response.status(), response.is_success()), (404, false));
         assert_eq!(response.chunk().await, Ok(None));
         assert_eq!(missing.sent()[0].method, Method::Head);
-    });
-}
-
-fn a_fake_shows_no_secret() {
-    run_on_runtime(|handle| async move {
-        let (client, fake) = answered(&handle, Settings::default(), Reply::new(204));
-        let builder = client.post(URL).with_header("Authorization", "Bearer s3cret").with_body(Body::from("pin 1234"));
-        builder.send().await.unwrap();
-        let text = format!("{:?}", fake.sent());
-        assert!(text.starts_with("[Sent(POST http://shop.example/basket?***, "), "{}", text);
-        assert!(text.ends_with(", 8 bytes)]"), "{}", text);
-        for secret in ["s3cret", "1234", "id=7"] {
-            assert!(!text.contains(secret), "{} shows {}", text, secret);
-        }
-        let reply = Reply::new(200).with_header("set-cookie", "s3cret").with_body("s3cret");
-        assert_eq!(format!("{:?}", reply), "Reply(200, 1 headers, 6 bytes)");
     });
 }
 
@@ -225,25 +197,6 @@ fn deadlines() {
         let deadlines = Deadlines { whole: short, ..Deadlines::default() };
         let error = client.post(URL).with_body(endless).with_deadlines(deadlines).send().await.err();
         assert!(matches!(error, Some(Error::TimedOut(Phase::Whole))), "{:?}", error);
-    });
-}
-
-fn requests_that_do_not_hold() {
-    run_on_runtime(|handle| async move {
-        let (client, fake) = answered(&handle, Settings::default(), Reply::new(200));
-        let error = client.get("http://shop.example/a b").send().await.err();
-        assert!(matches!(error, Some(Error::Url { part: UrlPart::Path, offset: 21 })), "{:?}", error);
-        let error = client.get("ftp://shop.example/").send().await.err();
-        assert!(matches!(error, Some(Error::Request(RequestError::UnsupportedScheme))), "{:?}", error);
-        let error = client.get("/basket").send().await.err();
-        assert!(matches!(error, Some(Error::Request(RequestError::UnsupportedScheme))), "{:?}", error);
-
-        // The first fault counts, and a later part that holds does not mend it.
-        let split = client.get(URL).with_header("a", "b\r\nc: d").with_header("bad name", "e").with_header("f", "g");
-        let error = split.send().await.err();
-        let expected = RequestError::InvalidHeaderValue { name: String::from("a") };
-        assert!(matches!(&error, Some(Error::Request(fault)) if *fault == expected), "{:?}", error);
-        assert!(fake.sent().is_empty());
     });
 }
 

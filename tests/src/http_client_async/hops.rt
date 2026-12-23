@@ -3,25 +3,18 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use beasync::{join, Handle};
-use rattlebell__http_client_async::{Client, Connector, Error, Reach, RetryPolicy, Settings};
+use rattlebell__http_client_async::{Client, Connector};
 
-use super::connector::{answer, dialing, expect_close, plain, Dialing, HELLO, URL};
+use super::connector::{answer, dialing, expect_close, plain, with_retries, Dialing, HELLO, URL};
 use crate::runtime::run_on_runtime;
 
 pub fn run() {
     run_on_runtime(redirect_with_a_short_body);
     run_on_runtime(redirects_whose_body_is_not_read_out);
-    run_on_runtime(redirect_to_the_own_machine);
     run_on_runtime(connections_refused_at_first);
     run_on_runtime(connection_lost_at_first);
-}
-
-fn with_retries(max_retries: u32) -> Settings {
-    let short = Duration::from_millis(2);
-    Settings { retries: RetryPolicy { max_retries, first_pause: short, max_pause: short }, ..plain() }
 }
 
 /// The body nobody gets is read, so the next request goes over the same connection.
@@ -56,21 +49,6 @@ async fn redirects_whose_body_is_not_read_out(handle: Handle) {
         assert_eq!(response.unwrap().bytes(5).await.unwrap(), b"hello");
     }
     arrivals.expect_none();
-}
-
-/// The guard asks again for the second hop.
-async fn redirect_to_the_own_machine(handle: Handle) {
-    let (client, arrivals) = dialing(&handle, Settings { reach: Reach::Public, ..plain() });
-    for location in ["http://127.0.0.1/", "http://[::1]/", "http://localhost/", "//169.254.169.254/"] {
-        let redirect = format!("HTTP/1.1 302 Found\r\nlocation: {}\r\nconnection: close\r\n\r\n", location);
-        let (error, _) = join(client.get("http://1.1.1.1/").send(), async {
-            answer(&mut arrivals.next().await, &redirect).await
-        })
-        .await;
-        let error = error.err();
-        assert!(matches!(error, Some(Error::NotPublic)), "{}: {:?}", location, error);
-        arrivals.expect_none();
-    }
 }
 
 /// Refuses as often as `refusals` says, and then connects as `below`.

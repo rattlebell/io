@@ -3,6 +3,7 @@ mod connector;
 mod cookies;
 mod cookies_in_use;
 mod exchange;
+mod fake;
 mod guard;
 mod hops;
 mod network;

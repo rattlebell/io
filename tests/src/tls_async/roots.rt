@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use beasync::Handle;
 use rattlebell__tls_async::{read_roots, read_system_roots, ConfigError, HandshakeError, RootsError, TlsError};
 
-use super::certificates::{KEY, ROOT, STRANGER};
+use crate::certificates::{KEY, ROOT, STRANGER};
 use crate::runtime::{run_on_runtime, within_patience};
 
 const FILE_MAX: usize = 16 * 1024 * 1024;

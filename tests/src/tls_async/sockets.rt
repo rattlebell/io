@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use rattlebell__net_async::Socket;
 
-use super::server::Writer;
 use crate::memory::MemorySocket;
+use crate::tls_server::Writer;
 
 /// Fails at the end of its side, as a socket of the kernel does once the server has reset the connection, and at its
 /// writes from the moment the test says so.

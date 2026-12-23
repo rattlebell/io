@@ -3,7 +3,7 @@ mod body;
 mod message;
 mod pace;
 mod protocol;
-pub mod server;
+mod server;
 mod settings;
 mod values;
 

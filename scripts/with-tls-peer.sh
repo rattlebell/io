@@ -3,8 +3,8 @@
 #
 # The server listens on a port of the loopback interface that the system picks, and the command finds the port in
 # TLS_PEER_PORT. It answers each request with its status page, has the certificate EXPIRED of
-# tests/src/tls_async/certificates.rt for expired.example, and SERVER for every other name. It ends with the command,
-# whose exit status is the one of this script.
+# tests/src/certificates.rt for expired.example, and SERVER for every other name. It ends with the command, whose exit
+# status is the one of this script.
 #
 # Without OpenSSL 1.1.1 or newer the command runs alone and TLS_PEER_PORT is not set. LibreSSL, the openssl of macOS,
 # counts as that: its s_server takes no address to listen on, so it would stand open to the network. A server that does
@@ -13,7 +13,7 @@ set -eu
 
 # Without the CDPATH of the caller, under which cd may find another folder and print it.
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-certificates="$root/tests/src/tls_async/certificates.rt"
+certificates="$root/tests/src/certificates.rt"
 
 fail() {
   echo "with-tls-peer.sh: $1" >&2

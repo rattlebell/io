@@ -8,7 +8,8 @@ use rattlebell__http_client_async::{
     Body, Client, Deadlines, Error, Fake, Method, Phase, Reply, ResponseError, RetryPolicy, Sent, Settings,
 };
 
-use crate::http_client_async::exchange::answered;
+use super::connector::with_retries;
+use super::fake::{answered, client_of};
 use crate::runtime::run_on_runtime;
 
 const URL: &str = "http://shop.example/basket";
@@ -24,22 +25,13 @@ pub fn run() {
     the_whole_deadline();
 }
 
-/// Settings with up to `max_retries`, each after a pause of a few milliseconds.
-fn patient(max_retries: u32) -> Settings {
-    let retries =
-        RetryPolicy { max_retries, first_pause: Duration::from_millis(2), max_pause: Duration::from_millis(5) };
-    Settings { retries, ..Settings::default() }
-}
-
 /// A client over a fake that gives `replies` in their order, and the last of them from then on.
 fn in_turn(handle: &Handle, settings: Settings, replies: Vec<Reply>) -> (Client, Fake) {
     let count = AtomicU32::new(0);
-    let fake = Fake::new(move |_| {
+    client_of(handle, settings, move |_| {
         let index = count.fetch_add(1, Ordering::SeqCst) as usize;
         replies[index.min(replies.len() - 1)].clone()
-    });
-    let client = Client::fake(handle, settings, &fake).unwrap();
-    (client, fake)
+    })
 }
 
 fn is_lost(error: &Option<Error>) -> bool {
@@ -61,7 +53,7 @@ fn none_by_default() {
 fn a_request_that_works_in_the_end() {
     run_on_runtime(|handle| async move {
         let replies = vec![Reply::lost(), Reply::new(503).with_body("later"), Reply::new(200).with_body("here")];
-        let (client, fake) = in_turn(&handle, patient(2), replies);
+        let (client, fake) = in_turn(&handle, with_retries(2), replies);
         let request = client.put(URL).with_header("x-id", "7").with_body(Body::from("one"));
         let mut response = request.send().await.unwrap();
         assert_eq!(response.status(), 200);
@@ -76,12 +68,12 @@ fn a_request_that_works_in_the_end() {
 fn the_last_outcome_counts() {
     run_on_runtime(|handle| async move {
         let replies = vec![Reply::lost(), Reply::new(502), Reply::new(503).with_body("still not")];
-        let (client, fake) = in_turn(&handle, patient(2), replies);
+        let (client, fake) = in_turn(&handle, with_retries(2), replies);
         let mut response = client.get(URL).send().await.unwrap();
         assert_eq!((response.status(), fake.sent().len()), (503, 3));
         assert_eq!(response.bytes(10).await.unwrap(), b"still not");
 
-        let (client, fake) = in_turn(&handle, patient(1), vec![Reply::new(503), Reply::lost()]);
+        let (client, fake) = in_turn(&handle, with_retries(1), vec![Reply::new(503), Reply::lost()]);
         let error = client.get(URL).send().await.err();
         assert!(is_lost(&error), "{:?}", error);
         assert_eq!(fake.sent().len(), 2);
@@ -107,7 +99,7 @@ fn the_statuses_and_methods() {
             // No bytes of a server at all, but no failure of the way to it either.
             (Method::Get, Reply::new(200).with_header("bad name", "a"), false),
         ] {
-            let (client, fake) = answered(&handle, patient(1), reply.clone());
+            let (client, fake) = answered(&handle, with_retries(1), reply.clone());
             let _ = client.request(method.clone(), URL).send().await;
             assert_eq!(fake.sent().len() == 2, is_sent_again, "{:?} after {:?}", method, reply);
         }
@@ -117,7 +109,7 @@ fn the_statuses_and_methods() {
 fn a_streamed_body_goes_out_once() {
     run_on_runtime(|handle| async move {
         for reply in [Reply::new(503), Reply::lost()] {
-            let (client, fake) = answered(&handle, patient(3), reply);
+            let (client, fake) = answered(&handle, with_retries(3), reply);
             let body = Body::sized(3, |mut writer| async move { writer.write(b"one".to_vec()).await });
             let _ = client.put(URL).with_body(body).send().await;
             assert_eq!(fake.sent().len(), 1);
@@ -128,12 +120,12 @@ fn a_streamed_body_goes_out_once() {
 fn one_count_over_the_redirects() {
     run_on_runtime(|handle| async move {
         let count = AtomicU32::new(0);
-        let fake = Fake::new(move |sent: Sent| match (sent.url.path(), count.fetch_add(1, Ordering::SeqCst)) {
+        let answer = move |sent: Sent| match (sent.url.path(), count.fetch_add(1, Ordering::SeqCst)) {
             ("/basket", 0) => Reply::new(503),
             ("/basket", _) => Reply::new(302).with_header("location", "/moved"),
             _ => Reply::new(503),
-        });
-        let client = Client::fake(&handle, patient(2), &fake).unwrap();
+        };
+        let (client, fake) = client_of(&handle, with_retries(2), answer);
         assert_eq!(client.get(URL).send().await.unwrap().status(), 503);
         let paths: Vec<String> = fake.sent().iter().map(|sent| String::from(sent.url.path())).collect();
         assert_eq!(paths, ["/basket", "/basket", "/moved", "/moved"]);
@@ -178,7 +170,7 @@ fn the_whole_deadline() {
 
         // The deadline holds over every try.
         let short = Deadlines { whole: Duration::from_millis(60), ..Deadlines::default() };
-        let (client, fake) = in_turn(&handle, patient(100), vec![Reply::new(503), Reply::silent()]);
+        let (client, fake) = in_turn(&handle, with_retries(100), vec![Reply::new(503), Reply::silent()]);
         let error = client.get(URL).with_deadlines(short).send().await.err();
         assert!(matches!(error, Some(Error::TimedOut(Phase::Whole))), "{:?}", error);
         assert_eq!(fake.sent().len(), 2);

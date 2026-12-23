@@ -1,12 +1,10 @@
 //! The jar of a client through its loop: which response fills it, and which request takes from it.
 
-use std::time::Duration;
-
-use beasync::Handle;
 use rattlebell__datetime::DateTime;
-use rattlebell__http_client_async::{Client, CookieJar, Fake, Reply, RetryPolicy, Sent, Settings};
+use rattlebell__http_client_async::{CookieJar, Fake, Reply, Settings};
 
-use crate::http_client_async::exchange::answered;
+use super::connector::with_retries;
+use super::fake::{answered, client_of};
 use crate::runtime::run_on_runtime;
 
 pub fn run() {
@@ -19,16 +17,6 @@ pub fn run() {
 
 fn keeping() -> Settings {
     Settings { cookies: Some(CookieJar::new()), ..Settings::default() }
-}
-
-/// A client over a fake that answers with `answer`.
-fn client_of(
-    handle: &Handle,
-    settings: Settings,
-    answer: impl Fn(Sent) -> Reply + Send + Sync + 'static,
-) -> (Client, Fake) {
-    let fake = Fake::new(answer);
-    (Client::fake(handle, settings, &fake).unwrap(), fake)
 }
 
 fn cookies_of(fake: &Fake) -> Vec<Option<String>> {
@@ -95,9 +83,8 @@ fn every_hop_sets_and_gets() {
 
 fn a_response_that_is_tried_again() {
     run_on_runtime(|handle| async move {
-        let millisecond = Duration::from_millis(1);
-        let retries = RetryPolicy { max_retries: 1, first_pause: millisecond, max_pause: millisecond };
-        let (client, fake) = client_of(&handle, Settings { retries, ..keeping() }, |sent| {
+        let settings = Settings { cookies: Some(CookieJar::new()), ..with_retries(1) };
+        let (client, fake) = client_of(&handle, settings, |sent| {
             if sent.headers.get("cookie").is_some() {
                 Reply::new(200)
             } else {

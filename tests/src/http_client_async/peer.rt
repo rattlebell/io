@@ -12,9 +12,9 @@ use rattlebell__tls_async::pem::parse_roots;
 use rattlebell__tls_async::{ChainError, ChainErrorKind};
 
 use super::connector::{Connecting, Stream};
-use crate::http_async::server::harness;
+use crate::certificates::ROOT;
+use crate::peer::Peer;
 use crate::runtime::{bind, local, run_on_runtime};
-use crate::tls_async::certificates::ROOT;
 
 pub fn run() {
     match std::env::var("TLS_PEER_PORT") {
@@ -60,7 +60,7 @@ async fn requests_through_a_tunnel(handle: Handle, port: u16) {
 async fn lead_to(handle: &Handle, listener: TcpListener, port: u16) {
     loop {
         let (near, _) = listener.accept().await.unwrap();
-        let mut client = harness::Client::over(handle, Stream(near));
+        let mut client = Peer::over(handle, Stream(near));
         client.read_until(b"\r\n\r\n").await;
         let far = Connecting.connect(handle, local(port)).await.unwrap();
         client.send(b"HTTP/1.1 200 OK\r\n\r\n").await;

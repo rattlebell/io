@@ -3,13 +3,14 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use beasync::sync::channel::{channel, Receiver, Sender};
 use beasync::{join, Handle};
-use rattlebell__http_client_async::{Client, Connector, Settings, Trust};
+use rattlebell__http_client_async::{Client, Connector, RetryPolicy, Settings, Trust};
 
-use crate::http_async::server::harness;
 use crate::memory::{pair, MemorySocket};
+use crate::peer;
 use crate::runtime::within_patience;
 
 rattlebell__http_client_async::beasync_sockets!(Stream);
@@ -23,8 +24,8 @@ pub const HELLO: &str = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello";
 /// How many bytes one direction of a connection holds.
 pub const HELD: usize = 1 << 16;
 
-/// The end of the server, which reads and writes raw bytes.
-pub type Peer = harness::Client<MemorySocket>;
+/// The end of the server.
+pub type Peer = peer::Peer<MemorySocket>;
 
 /// Opens a connection to any address at once, and hands the other end to `Arrivals`. Once those are gone it is refused.
 pub struct Dialing(Sender<(SocketAddr, MemorySocket)>);
@@ -77,6 +78,13 @@ pub fn plain() -> Settings {
     Settings { trust: Trust::Only(Vec::new()), ..Settings::default() }
 }
 
+/// The same with up to `max_retries`, each after a pause of a few milliseconds.
+pub fn with_retries(max_retries: u32) -> Settings {
+    let retries =
+        RetryPolicy { max_retries, first_pause: Duration::from_millis(2), max_pause: Duration::from_millis(5) };
+    Settings { retries, ..plain() }
+}
+
 pub fn dialing(handle: &Handle, settings: Settings) -> (Client, Arrivals) {
     let (connector, arrivals) = Dialing::new(handle);
     (Client::new(handle, connector, settings).unwrap(), arrivals)
@@ -97,7 +105,12 @@ pub async fn greet(client: &Client, peer: &mut Peer) {
 
 /// The same over a new connection, which then lies idle.
 pub async fn open(client: &Client, arrivals: &Arrivals) -> Peer {
-    let (response, peer) = join(client.get(URL).send(), async {
+    open_to(client, arrivals, URL).await
+}
+
+/// The same to `url`.
+pub async fn open_to(client: &Client, arrivals: &Arrivals, url: &str) -> Peer {
+    let (response, peer) = join(client.get(url).send(), async {
         let mut peer = arrivals.next().await;
         answer(&mut peer, HELLO).await;
         peer
