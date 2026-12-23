@@ -1,5 +1,5 @@
-# What the scripts share that run the test program beside a foreign peer: with-tls-peer.sh and check-autobahn.sh. They
-# source it under `set -eu`, and it does nothing by itself. It keeps to the bash 3.2 of macOS.
+# What the scripts share that run the test program beside a foreign peer: with-tls-peer.sh, with-redis-peers.sh, and
+# check-autobahn.sh. They source it under `set -eu`, and it does nothing by itself. It keeps to the bash 3.2 of macOS.
 
 # The process in the background that `set_up` ends with the script, or nothing.
 child=
