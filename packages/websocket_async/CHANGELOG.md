@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__websocket_async` in each release, the ne
 
 ### Features
 
-- add the package rattlebell__websocket_async
+- add the package rattlebell__websocket_async (#11)
