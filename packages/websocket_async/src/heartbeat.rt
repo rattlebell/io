@@ -6,8 +6,8 @@
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::time::Duration;
 
-/// The least time between two Pings, since a time of 0 would leave the connection nothing else to do.
-const PING_MIN_MILLIS: u64 = 1;
+/// The least of either time, since one of 0 would leave the connection nothing else to do.
+const LEAST_MILLIS: u64 = 1;
 
 /// What to do now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -29,43 +29,38 @@ pub struct Heartbeat {
     ping: Duration,
     pong: Duration,
     next_ping: Duration,
-    question: Question,
+    /// Whether a Ping waits behind what is written before it.
+    is_ping_due: bool,
+    /// When the oldest Ping without an answer went out.
+    asked_at: Option<Duration>,
     /// Since when the connection reads, or `None` while it does not, in which time it can hear no answer.
     reading_since: Option<Duration>,
-}
-
-/// How far the oldest Ping without an answer has come.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum Question {
-    Answered,
-    /// It waits behind what is written before it.
-    Due,
-    SentAt(Duration),
 }
 
 impl Heartbeat {
     /// A Ping each `ping` from the start on, and `pong` for the answer.
     pub fn new(ping: Duration, pong: Duration) -> Heartbeat {
-        let ping = ping.max(Duration::from_millis(PING_MIN_MILLIS));
-        Heartbeat { ping, pong, next_ping: ping, question: Question::Answered, reading_since: Some(Duration::ZERO) }
+        let least = Duration::from_millis(LEAST_MILLIS);
+        let (ping, pong) = (ping.max(least), pong.max(least));
+        let reading_since = Some(Duration::ZERO);
+        Heartbeat { ping, pong, next_ping: ping, is_ping_due: false, asked_at: None, reading_since }
     }
 
     /// What to do at the time `now`. A `Beat::Ping` counts as taken on, and the caller says by `sent` when it went out.
     pub fn decide(&mut self, now: Duration) -> Beat {
         // How long the answer may still take at least. A wait that has not begun yet is still whole.
-        let left = match (self.question, self.reading_since) {
-            (Question::Answered, _) => Duration::MAX,
-            (Question::SentAt(sent), Some(reading)) => self.pong.saturating_sub(now.saturating_sub(sent.max(reading))),
-            (Question::SentAt(_), None) | (Question::Due, _) => self.pong,
+        let left = match (self.asked_at, self.reading_since) {
+            (Some(asked), Some(reading)) => self.pong.saturating_sub(now.saturating_sub(asked.max(reading))),
+            (Some(_), None) => self.pong,
+            (None, _) if self.is_ping_due => self.pong,
+            (None, _) => Duration::MAX,
         };
-        if left.is_zero() && matches!(self.question, Question::SentAt(_)) && self.reading_since.is_some() {
+        if left.is_zero() {
             return Beat::GiveUp;
         }
         if now >= self.next_ping {
             self.next_ping = now.saturating_add(self.ping);
-            if self.question == Question::Answered {
-                self.question = Question::Due;
-            }
+            self.is_ping_due = true;
             return Beat::Ping;
         }
         Beat::Wait(left.min(self.next_ping - now))
@@ -73,16 +68,13 @@ impl Heartbeat {
 
     /// Notes that the Ping went out.
     pub fn sent(&mut self, now: Duration) {
-        if self.question == Question::Due {
-            self.question = Question::SentAt(now);
-        }
+        self.is_ping_due = false;
+        self.asked_at.get_or_insert(now);
     }
 
     /// Notes a byte of the peer, which answers a Ping as well as its Pong does.
     pub fn heard(&mut self) {
-        if matches!(self.question, Question::SentAt(_)) {
-            self.question = Question::Answered;
-        }
+        self.asked_at = None;
     }
 
     /// Notes that the connection stops to read, so that no silence counts against the peer.

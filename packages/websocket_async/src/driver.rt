@@ -7,7 +7,6 @@ mod link;
 mod side;
 
 use std::borrow::Cow;
-use std::future::Future;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,14 +30,13 @@ use crate::traffic::{Step, Traffic, Wait};
 const READ_MAX: usize = 8 * 1024;
 
 /// Opens the connection of the side `R` over a socket whose handshake is done, and gives what its handles stand on and
-/// the future that drives it. `unread` came behind the handshake, before what the socket still gives.
+/// the driver, which has to run for anything to happen.
 #[unconfined]
 pub(crate) fn open<R: Side, S: Socket>(
     handle: &Handle,
     socket: S,
-    unread: Vec<u8>,
     settings: Settings,
-) -> (Arc<Shared>, impl Future<Output = ()> + Send + 'static) {
+) -> (Arc<Shared>, Driver<R, S>) {
     let Settings { limits, deadlines } = settings;
     let shared = Arc::new(Shared::new(Traffic::new(limits.queue)));
     let limits =
@@ -52,10 +50,10 @@ pub(crate) fn open<R: Side, S: Socket>(
         began: Instant::now(),
         close: deadlines.close,
     };
-    (shared, driver.run(unread))
+    (shared, driver)
 }
 
-struct Driver<R, S> {
+pub(crate) struct Driver<R, S> {
     handle: Handle,
     link: Link<S>,
     shared: Arc<Shared>,
@@ -68,8 +66,9 @@ struct Driver<R, S> {
 
 impl<R: Side, S: Socket> Driver<R, S> {
     /// Drives the connection until its socket is at its end, or `Deadlines::close` after the connection is over.
+    /// `unread` came behind the handshake, before what the socket still gives.
     #[unconfined]
-    async fn run(self, unread: Vec<u8>) {
+    pub(crate) async fn run(self, unread: Vec<u8>) {
         race(self.live(unread), self.wait_until_overdue()).await;
     }
 
