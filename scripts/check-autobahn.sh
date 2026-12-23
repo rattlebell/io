@@ -13,6 +13,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 bell="$root/node_modules/.bin/bell"
 program="$root/tests/.rattlebell/build/io_tests"
+. "$root/scripts/peer.sh"
 
 # The digest the tag 25.10.1 of crossbario/autobahn-testsuite names.
 suite_image="crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074"
@@ -20,45 +21,16 @@ suite_image="crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae
 # How many cases the suite has beside those of 12 and 13. A report with fewer has missed some.
 case_count=301
 
-fail() {
-  echo "check-autobahn.sh: $1" >&2
-  exit 1
-}
-
 [ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
 (cd "$root/tests" && "$bell" toolchain install && "$bell" install && "$bell" build)
 
-folder=$(mktemp -d)
 suite=
-tests=
-finish() {
-  if [ -n "$tests" ]; then
-    kill "$tests" 2>/dev/null || true
-    wait "$tests" 2>/dev/null || true
-  fi
+remove_suite() {
   if [ -n "$suite" ]; then
     docker rm --force "$suite" >/dev/null 2>&1 || true
   fi
-  rm -r "$folder"
 }
-trap finish EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-# Prints what follows $2 on the first line of the file $1 that has it, once it is there, for at most $3 seconds and as
-# long as the process $4 runs.
-await_line() {
-  tries=0
-  until found=$(grep -m 1 -o "$2.*" "$1"); do
-    if [ "$tries" -eq "$(($3 * 10))" ] || ! kill -0 "$4" 2>/dev/null; then
-      return 1
-    fi
-    tries=$((tries + 1))
-    sleep 0.1
-  done
-  echo "${found#"$2"}"
-}
+set_up remove_suite
 
 # Judges the report of the suite in the folder $1 of its container.
 judge() {
@@ -106,11 +78,12 @@ until node -e 'require("net").connect(process.argv[1], "127.0.0.1", () => proces
 done
 
 AUTOBAHN_PORT="$port" "$program" >"$folder/output" 2>&1 &
-tests=$!
-echo_port=$(await_line "$folder/output" "listens on port " 600 "$tests") || {
+child=$!
+await_port "$folder/output" '.*listens on port ' 600 || {
   cat "$folder/output" >&2
   fail "the test program did not come to its echo server"
 }
+echo_port=$found
 judge client
 
 echo "{ \"servers\": [{ \"agent\": \"rattlebell\", \"url\": \"ws://127.0.0.1:$echo_port\" }], \
@@ -123,6 +96,6 @@ docker exec "$suite" wstest --mode fuzzingclient --spec /config/client.json >"$f
 judge server
 
 curl --silent --show-error --fail "http://127.0.0.1:$echo_port/stop" || fail "the echo server is gone"
-wait "$tests" || fail "the test program failed"
-tests=
+wait "$child" || fail "the test program failed"
+child=
 echo "check-autobahn.sh: the server and the client passed"
