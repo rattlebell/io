@@ -1,0 +1,188 @@
+//! How a client reaches a host. The attempts at several addresses run against a connector of the test, whose addresses
+//! fail, hang, or answer by their port, since no machine has a host with such a set.
+
+use std::future::pending;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use beasync::{join, Handle};
+use rattlebell__net_async::{connect, connect_any, ConnectError, Connector, Listener};
+
+use super::sockets::{Connecting, Listening};
+use crate::memory::{pair, MemorySocket};
+use crate::runtime::{bind, local, patience, run_on_runtime, within_patience};
+
+pub fn run() {
+    run_on_runtime(host_by_its_name_and_its_address);
+    run_on_runtime(closed_port);
+    run_on_runtime(name_that_is_none);
+    run_on_runtime(address_that_never_answers);
+    run_on_runtime(address_without_a_lookup);
+    run_on_runtime(attempts_until_one_answers);
+    run_on_runtime(no_address_that_answers);
+    texts_of_the_errors();
+}
+
+async fn host_by_its_name_and_its_address(handle: Handle) {
+    let (listener, address) = bind(&handle);
+    let listener = Listening(listener);
+    for host in ["localhost", "127.0.0.1"] {
+        let connecting = connect(&handle, &Connecting, host, address.port(), patience());
+        let (client, server) = within_patience(&handle, "a connection", join(connecting, listener.accept())).await;
+        assert_eq!(client.unwrap().0.local_addr().unwrap(), server.unwrap().0.peer_addr().unwrap());
+    }
+}
+
+async fn closed_port(handle: Handle) {
+    let (listener, address) = bind(&handle);
+    drop(listener);
+    match connect(&handle, &Connecting, "127.0.0.1", address.port(), patience()).await {
+        Err(ConnectError::Refused(failures)) => {
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].0, address);
+            assert_eq!(failures[0].1.kind(), io::ErrorKind::ConnectionRefused);
+        }
+        other => panic!("{:?}", other.err()),
+    }
+}
+
+/// A label of more than 63 bytes is no name of DNS, so the lookup ends without a question to a name server.
+async fn name_that_is_none(handle: Handle) {
+    let host = "a".repeat(64);
+    match connect(&handle, &Connecting, &host, 80, patience()).await {
+        Err(ConnectError::Lookup(_)) => {}
+        other => panic!("{:?}", other.err()),
+    }
+}
+
+async fn address_that_never_answers(handle: Handle) {
+    let most = Duration::from_millis(100);
+    let start = Instant::now();
+    let connector = Scripted::new();
+    match connect(&handle, &connector, "127.0.0.1", HANGS, most).await {
+        Err(ConnectError::TimedOut) => {}
+        other => panic!("{:?}", other.err()),
+    }
+    assert!(start.elapsed() >= most);
+    assert_eq!(connector.running(), 0);
+}
+
+/// Holds every thread a lookup could run on, as lookups do while no name server answers.
+async fn address_without_a_lookup(handle: Handle) {
+    /// How many blocking calls `beasync` runs at once.
+    const BLOCKING_CALLS: usize = 512;
+
+    let gate = Arc::new(Mutex::new(()));
+    let closed = gate.lock().unwrap();
+    for _ in 0..BLOCKING_CALLS {
+        let gate = gate.clone();
+        handle.spawn_blocking(move || drop(gate.lock()));
+    }
+    let connected = connect(&handle, &Scripted::new(), "127.0.0.1", ANSWERS, patience()).await;
+    drop(closed);
+    assert!(connected.is_ok(), "{:?}", connected.err());
+}
+
+async fn attempts_until_one_answers(handle: Handle) {
+    let failing_first: Vec<u16> = (0..100).map(|index| FAILS + index).chain([ANSWERS]).collect();
+    // The ports in the order of their addresses, and how many of them are tried.
+    let cases: [(&[u16], usize); 5] = [
+        // The first answers, so no other is tried.
+        (&[ANSWERS, HANGS, FAILS], 1),
+        // Dead addresses hold up the live one by their head starts alone.
+        (&[HANGS, HANGS + 1, ANSWERS, FAILS], 3),
+        // An attempt goes on once the next has begun, so an address that is only slow is still reached.
+        (&[ANSWERS_LATE, HANGS], 2),
+        // The attempt that lost ends while the connection that won still stands.
+        (&[HANGS, ANSWERS], 2),
+        // A failure starts the next at once. With the head start of each it would be 25 seconds.
+        (&failing_first, 101),
+    ];
+    for (ports, tried) in cases {
+        let connector = Scripted::new();
+        let start = Instant::now();
+        let connecting = connect_any(&handle, &connector, addresses(ports));
+        let socket = within_patience(&handle, "a connection", connecting).await;
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", ports);
+        assert!(socket.is_ok(), "{:?}", ports);
+        assert_eq!(connector.started(), ports[..tried]);
+        assert_eq!(connector.running(), 0, "{:?}", ports);
+        drop(socket);
+    }
+}
+
+async fn no_address_that_answers(handle: Handle) {
+    let connector = Scripted::new();
+    let failures = connect_any(&handle, &connector, addresses(&[FAILS, FAILS + 1, FAILS + 2])).await.err().unwrap();
+    let ports: Vec<u16> = failures.iter().map(|(address, _)| address.port()).collect();
+    assert_eq!(ports, [FAILS, FAILS + 1, FAILS + 2]);
+    assert!(failures.iter().all(|(_, error)| error.kind() == io::ErrorKind::ConnectionRefused));
+    assert!(connect_any(&handle, &connector, Vec::new()).await.err().unwrap().is_empty());
+}
+
+fn texts_of_the_errors() {
+    let refused = |port| (local(port), io::Error::from_raw_os_error(111));
+    let text = ConnectError::Refused(vec![refused(1), refused(2)]).to_string();
+    assert!(text.starts_with("no address of the host took the connection: 127.0.0.1:1: "), "{}", text);
+    assert!(text.contains(", 127.0.0.1:2: "), "{}", text);
+    assert_eq!(ConnectError::Refused(Vec::new()).to_string(), "no address of the host took the connection");
+    assert_eq!(ConnectError::TimedOut.to_string(), "the host was not reached in time");
+    let gone = ConnectError::Lookup(io::Error::new(io::ErrorKind::Other, "gone"));
+    assert_eq!(gone.to_string(), "the lookup of the host failed: gone");
+}
+
+/// The first port of those whose attempt fails at once.
+const FAILS: u16 = 1000;
+/// The first port of those whose attempt never ends.
+const HANGS: u16 = 2000;
+const ANSWERS: u16 = 3000;
+/// The port whose attempt answers once a second one has begun.
+const ANSWERS_LATE: u16 = 4000;
+
+fn addresses(ports: &[u16]) -> Vec<SocketAddr> {
+    ports.iter().map(|port| local(*port)).collect()
+}
+
+/// Treats an address by its port.
+struct Scripted {
+    started: Mutex<Vec<u16>>,
+    /// Each attempt holds a clone until it ends or is dropped.
+    running: Arc<()>,
+}
+
+impl Scripted {
+    fn new() -> Scripted {
+        Scripted { started: Mutex::default(), running: Arc::new(()) }
+    }
+
+    fn started(&self) -> Vec<u16> {
+        self.started.lock().unwrap().clone()
+    }
+
+    /// How many attempts still run.
+    fn running(&self) -> usize {
+        Arc::strong_count(&self.running) - 1
+    }
+}
+
+impl Connector for Scripted {
+    type Socket = MemorySocket;
+
+    async fn connect(&self, _handle: &Handle, address: SocketAddr) -> io::Result<MemorySocket> {
+        let _running = self.running.clone();
+        self.started.lock().unwrap().push(address.port());
+        match address.port() {
+            ANSWERS => {}
+            ANSWERS_LATE => {
+                while self.started.lock().unwrap().len() < 2 {
+                    beasync::yield_now().await;
+                }
+            }
+            HANGS.. => pending().await,
+            _ => return Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
+        }
+        Ok(pair(1).0)
+    }
+}

@@ -12,11 +12,9 @@ use rattlebell__http_async::{
     Target, Version,
 };
 
-use super::harness::{
-    a_while, get, path_of, post, post_chunked, run_on_runtime, with_state, within_patience, Client, Running, Stream,
-    Work,
-};
+use super::harness::{get, path_of, post, post_chunked, with_state, Client, Running, Stream, Work};
 use crate::http_async::values::{authority, path_target};
+use crate::runtime::{a_while, run_on_runtime, within_patience};
 
 /// More than the buffers of the kernel hold for one connection, and far less than what a test offers.
 const MOST_HELD: usize = 64 << 20;

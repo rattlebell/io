@@ -1,0 +1,64 @@
+//! Two sockets in memory that are joined to each other, for a test that needs no kernel.
+
+use std::io;
+use std::sync::Mutex;
+
+use beasync::sync::channel::{channel, Receiver, Sender};
+use rattlebell__net_async::Socket;
+
+/// Two ends. What one writes the other reads, and each direction holds at most `capacity` bytes, at least one.
+pub fn pair(capacity: usize) -> (MemorySocket, MemorySocket) {
+    let (to_right, from_left) = channel(capacity);
+    let (to_left, from_right) = channel(capacity);
+    let left = MemorySocket { incoming: from_right, outgoing: Mutex::new(Some(to_right)) };
+    (left, MemorySocket { incoming: from_left, outgoing: Mutex::new(Some(to_left)) })
+}
+
+/// One end. Once it is dropped, the other end reads what is left and then the end, and its writes fail.
+pub struct MemorySocket {
+    incoming: Receiver<u8>,
+    /// `None` once the own side has ended.
+    outgoing: Mutex<Option<Sender<u8>>>,
+}
+
+impl Socket for MemorySocket {
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        let Some((first, rest)) = buffer.split_first_mut() else {
+            return Ok(0);
+        };
+        // The only wait. Dropped in it, the call has taken no byte.
+        let Some(byte) = self.incoming.recv().await else {
+            return Ok(0);
+        };
+        *first = byte;
+        let mut count = 1;
+        for place in rest {
+            let Ok(byte) = self.incoming.try_recv() else {
+                break;
+            };
+            *place = byte;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        let Some((first, rest)) = bytes.split_first() else {
+            return Ok(0);
+        };
+        let outgoing = self.outgoing.lock().unwrap().clone();
+        let Some(outgoing) = outgoing else {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        };
+        // The only wait. Dropped in it, the call has sent no byte.
+        if outgoing.send(*first).await.is_err() {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        }
+        Ok(1 + rest.iter().take_while(|byte| outgoing.try_send(**byte).is_ok()).count())
+    }
+
+    async fn shutdown(&self) -> io::Result<()> {
+        self.outgoing.lock().unwrap().take();
+        Ok(())
+    }
+}
