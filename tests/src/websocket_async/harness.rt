@@ -1,0 +1,241 @@
+//! Connections in memory: both sides of one, or one side against a peer that writes raw bytes, so that a test can break
+//! the protocol where it likes. The peer reads frames with a parser of its own, apart from the package.
+
+use std::future::pending;
+use std::lang::rust::native;
+use std::sync::Arc;
+
+use beasync::sync::channel;
+use beasync::{join, Handle};
+use rattlebell__http_async::Answer;
+use rattlebell__net_async::{write_all, Socket};
+use rattlebell__websocket::ServerHandshake;
+use rattlebell__websocket_async::{accept, connect_over, Connection, Deadlines, Origins, Policy, Request, Settings};
+
+use crate::http_async::server::harness::{far_deadlines as far_http_deadlines, serve_one, with_deadlines, with_state};
+use crate::memory::{pair, MemorySocket};
+use crate::runtime::{patience, read_more, within_patience};
+
+pub use crate::http_async::server::harness::Stream;
+
+rattlebell__net_async::beasync_connector!(Connecting, Stream);
+
+/// Room for all that a test sends, so that no side waits for the other to read.
+pub const ROOMY: usize = 1 << 20;
+
+/// The first byte of a frame: its end of a message and its kind.
+pub const TEXT: u8 = 0x81;
+pub const BINARY: u8 = 0x82;
+pub const CLOSE: u8 = 0x88;
+pub const PING: u8 = 0x89;
+pub const PONG: u8 = 0x8a;
+
+/// The request of a client that asks for `/` without subprotocols, with the key of RFC 6455, section 1.3.
+pub const HANDSHAKE: &str = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+    Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+/// Deadlines beyond the patience of a test, for it to shorten the one it is about.
+pub fn far_deadlines() -> Deadlines {
+    let far = patience() * 3;
+    Deadlines { ping: far, pong: far, write: far, close: far }
+}
+
+/// The default limits under `far_deadlines`.
+pub fn far_settings() -> Settings {
+    Settings { deadlines: far_deadlines(), ..Settings::default() }
+}
+
+/// A policy that lets every client in, under `settings`.
+pub fn open_policy(settings: Settings) -> Policy {
+    Policy { origins: Origins::Any, subprotocols: Vec::new(), settings }
+}
+
+/// The two sides of one connection, the server first, whose sockets hold `capacity` bytes in each direction.
+pub async fn connected(handle: &Handle, capacity: usize, settings: Settings) -> (Connection, Connection) {
+    let (of_server, of_client) = pair(capacity);
+    let request = Request::new("ws://a/").unwrap();
+    let connecting = connect_over(handle, of_client, &request, settings, patience());
+    let (server, client) = join(accepted(handle, of_server, open_policy(settings)), connecting).await;
+    (server, client.unwrap())
+}
+
+/// The side of a server, against a peer that plays its client.
+pub async fn server_side(handle: &Handle, capacity: usize, settings: Settings) -> (Connection, Peer) {
+    let (of_server, of_peer) = pair(capacity);
+    let mut peer = Peer::over(handle, of_peer, true);
+    let shaking_hands = async {
+        peer.send(HANDSHAKE.as_bytes()).await;
+        peer.read_head().await
+    };
+    let (server, head) = join(accepted(handle, of_server, open_policy(settings)), shaking_hands).await;
+    assert!(head.starts_with("HTTP/1.1 101 "), "{}", head);
+    (server, peer)
+}
+
+/// The side of a client, against a peer that plays its server.
+pub async fn client_side(handle: &Handle, capacity: usize, settings: Settings) -> (Connection, Peer) {
+    let (of_client, of_peer) = pair(capacity);
+    let mut peer = Peer::over(handle, of_peer, false);
+    let request = Request::new("ws://a/").unwrap();
+    let connecting = connect_over(handle, of_client, &request, settings, patience());
+    let (client, ()) = join(connecting, peer.accept_client()).await;
+    (client.unwrap(), peer)
+}
+
+/// Serves `socket` by HTTP, and gives the connection its one request becomes. The future of the handler has no end, so
+/// the test alone says when the connection closes.
+pub async fn accepted<S: Socket>(handle: &Handle, socket: S, policy: Policy) -> Connection {
+    let (opened, opening) = channel::channel(1);
+    let state = (handle.clone(), Arc::new(policy), opened);
+    let handler = with_state(state, |(handle, policy, opened), request| async move {
+        let take = move |connection| async move {
+            opened.try_send(connection).ok().unwrap();
+            pending::<()>().await;
+        };
+        let answer: Answer<S> = accept(&handle, &request, &policy, take).unwrap();
+        answer
+    });
+    serve_one(handle, with_deadlines(far_http_deadlines()), socket, handler);
+    within_patience(handle, "the connection", opening.recv()).await.unwrap()
+}
+
+/// A frame as the other side of the connection reads it, without its mask.
+#[derive(Debug, Clone, native::PartialEq, native::Eq)]
+pub struct Frame {
+    /// `TEXT`, `BINARY`, `CLOSE`, `PING`, or `PONG`.
+    pub head: u8,
+    pub payload: Vec<u8>,
+}
+
+/// One end of a connection that sends what the test says, and reads frame by frame.
+pub struct Peer<S = MemorySocket> {
+    handle: Handle,
+    pub socket: S,
+    unread: Vec<u8>,
+    /// Whether it plays a client, which masks what it sends.
+    is_client: bool,
+}
+
+impl<S: Socket> Peer<S> {
+    pub fn over(handle: &Handle, socket: S, is_client: bool) -> Peer<S> {
+        Peer { handle: handle.clone(), socket, unread: Vec::new(), is_client }
+    }
+
+    /// Reads the handshake of a client, and accepts it without a subprotocol.
+    pub async fn accept_client(&mut self) {
+        let head = self.read_head().await;
+        self.send(answer_to(&head, "").as_bytes()).await;
+    }
+
+    /// Sends the bytes as they are.
+    pub async fn send(&self, bytes: &[u8]) {
+        within_patience(&self.handle, "room to send", write_all(&self.socket, bytes)).await.unwrap();
+    }
+
+    pub async fn send_frame(&self, head: u8, payload: &[u8]) {
+        self.send(&frame(head, payload, self.is_client)).await;
+    }
+
+    /// The first line and the headers of a request or a response, up to and with its empty line.
+    pub async fn read_head(&mut self) -> String {
+        loop {
+            if let Some(start) = self.unread.windows(4).position(|window| window == b"\r\n\r\n") {
+                return String::from_utf8(self.unread.drain(..start + 4).collect()).unwrap();
+            }
+            assert!(self.read_more().await, "the connection ended in a head");
+        }
+    }
+
+    /// The next frame, or `None` where the connection ends before one.
+    pub async fn read_frame(&mut self) -> Option<Frame> {
+        while self.unread.len() < 2 {
+            if !self.read_more().await {
+                assert!(self.unread.is_empty(), "the connection ended in a frame");
+                return None;
+            }
+        }
+        let (head, second) = (self.unread[0], self.unread[1]);
+        assert_eq!(second >= 0x80, !self.is_client, "a client masks each frame, and a server none");
+        let wide = match second & 0x7f {
+            126 => 2,
+            127 => 8,
+            _ => 0,
+        };
+        let start = 2 + wide + if self.is_client { 0 } else { 4 };
+        self.fill(start).await;
+        let length = match wide {
+            0 => (second & 0x7f) as usize,
+            _ => self.unread[2..2 + wide].iter().fold(0, |sum, byte| sum << 8 | *byte as usize),
+        };
+        self.fill(start + length).await;
+        let taken: Vec<u8> = self.unread.drain(..start + length).collect();
+        let mut payload = taken[start..].to_vec();
+        if !self.is_client {
+            for (index, byte) in payload.iter_mut().enumerate() {
+                *byte ^= taken[start - 4 + index % 4];
+            }
+        }
+        Some(Frame { head, payload })
+    }
+
+    /// Expects this frame next.
+    pub async fn expect(&mut self, head: u8, payload: &[u8]) {
+        let expected = Some(Frame { head, payload: payload.to_vec() });
+        assert!(self.read_frame().await == expected, "another frame than {:02x} came", head);
+    }
+
+    /// Expects the end of the connection before any other frame.
+    pub async fn expect_end(&mut self) {
+        assert_eq!(self.read_frame().await, None);
+    }
+
+    async fn fill(&mut self, count: usize) {
+        while self.unread.len() < count {
+            assert!(self.read_more().await, "the connection ended in a frame");
+        }
+    }
+
+    /// Whether more bytes came before the end of the connection. A reset counts as the end.
+    async fn read_more(&mut self) -> bool {
+        read_more(&self.handle, &self.socket, &mut self.unread).await.unwrap_or(0) > 0
+    }
+}
+
+/// The bytes of a frame, under a mask where a client sends it.
+pub fn frame(head: u8, payload: &[u8], is_masked: bool) -> Vec<u8> {
+    let mask_bit = if is_masked { 0x80 } else { 0 };
+    let mut bytes = vec![head];
+    match payload.len() {
+        length if length < 126 => bytes.push(mask_bit | length as u8),
+        length if length < 1 << 16 => {
+            bytes.push(mask_bit | 126);
+            bytes.extend((length as u16).to_be_bytes());
+        }
+        length => {
+            bytes.push(mask_bit | 127);
+            bytes.extend((length as u64).to_be_bytes());
+        }
+    }
+    if is_masked {
+        let mask = [0x37, 0xfa, 0x21, 0x3d];
+        bytes.extend(mask);
+        bytes.extend(payload.iter().enumerate().map(|(index, byte)| byte ^ mask[index % 4]));
+    } else {
+        bytes.extend(payload);
+    }
+    bytes
+}
+
+/// The payload of a Close.
+pub fn close_payload(code: u16, text: &str) -> Vec<u8> {
+    [&code.to_be_bytes(), text.as_bytes()].concat()
+}
+
+/// The 101 that accepts the handshake in the request `head`, with `more` header lines, each with its line end.
+pub fn answer_to(head: &str, more: &str) -> String {
+    let headers: Vec<(&str, &str)> = head.lines().filter_map(|line| line.split_once(": ")).collect();
+    let acceptance = ServerHandshake::read(&headers).unwrap().accept(&[]);
+    let lines: Vec<String> =
+        acceptance.headers.iter().map(|(name, value)| format!("{}: {}\r\n", name, value)).collect();
+    format!("HTTP/1.1 101 Switching Protocols\r\n{}{}\r\n", lines.concat(), more)
+}

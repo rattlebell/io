@@ -1,0 +1,41 @@
+//! WebSocket connections of RFC 6455 for servers and clients on the async runtime `beasync`, over the protocol machine
+//! `rattlebell__websocket`.
+//!
+//! On a server, `accept` checks the handshake of a request of `rattlebell__http_async` and gives the answer that
+//! upgrades it. On a client, `connect` goes from a `ws` or `wss` URL to an open connection. Either way a `Connection`
+//! splits into a `Sender` and a `Receiver`, which two tasks may use at the same time, and a `Hub` sends one message to
+//! many connections.
+//!
+//! The connection answers pings, sends its own, bounds what waits in either direction, and closes in an orderly way, all
+//! by itself and under the `Settings`.
+
+mod client;
+mod connection;
+mod driver;
+mod ending;
+mod hub;
+mod message;
+mod server;
+mod settings;
+mod shared;
+
+pub mod heartbeat;
+pub mod queue;
+pub mod traffic;
+
+pub use client::{connect, connect_over, ConnectError, Request, RequestError};
+pub use connection::{Connection, Receiver, Sender};
+pub use ending::{Closed, Ending, ReasonTooLong};
+pub use hub::{Hub, Membership, Tally};
+pub use message::{Message, SharedMessage};
+pub use rattlebell__http_client::{
+    RequestError as HttpRequestError, Response as HttpResponse, ResponseError as HttpResponseError,
+};
+pub use rattlebell__secure_random::SourceError;
+pub use rattlebell__websocket::{
+    CloseCode, CloseReason, HeaderError, ReceiveError, RequestError as ServerHandshakeError,
+    ResponseError as ClientHandshakeError, SubprotocolError,
+};
+pub use server::{accept, Origins, Policy, Refusal};
+pub use settings::{Deadlines, Limits, Settings};
+pub use traffic::{Offered, Overflow};

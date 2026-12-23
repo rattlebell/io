@@ -1,0 +1,168 @@
+#![dialect(Rust)]
+
+//! The server side: from a request of `rattlebell__http_async` to an open connection.
+
+use std::fmt;
+use std::future::Future;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use beasync::{join, Handle};
+use rattlebell__http_async::{Answer, Body, Headers, Method, Request, Response, Status, Upgraded, Version};
+use rattlebell__net_async::Socket;
+use rattlebell__websocket::{Acceptance, RequestError, Server, ServerHandshake};
+
+use crate::connection::{close_normally, Connection};
+use crate::driver::open;
+use crate::settings::Settings;
+
+/// What a server asks of its clients and grants them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Policy {
+    /// The pages that may connect.
+    pub origins: Origins,
+    /// The subprotocols the server speaks. The first of the client that is among them is picked. Without one in common
+    /// the connection has none, and the handler decides whether it goes on.
+    pub subprotocols: Vec<String>,
+    /// The limits and the deadlines of the connection.
+    pub settings: Settings,
+}
+
+/// The pages that may connect.
+///
+/// A browser lets every page open a WebSocket to every server, sends the cookies of the user along, and names the page
+/// in `Origin`. So a server that knows its users by a cookie and does not look at it lets a foreign page speak as its
+/// user. A client that is no browser sends no `Origin` and passes, or makes one up, so this keeps no such client out.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Origins {
+    /// The pages of these origins alone, each written whole and with the port where that is not the one of the scheme,
+    /// such as `https://example.com` or `http://localhost:3000`. The origin `null` never passes. An empty list, which
+    /// is the default, lets no page connect.
+    Only(Vec<String>),
+    /// Every page there is, for a server that has no user to protect.
+    Any,
+}
+
+impl Default for Origins {
+    /// No page.
+    fn default() -> Origins {
+        Origins::Only(Vec::new())
+    }
+}
+
+/// Why a request does not become a connection. `response` is what to answer it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Refusal {
+    /// The method is not `GET`.
+    NotGet,
+    /// The version is HTTP/1.0, which has no upgrade.
+    OldVersion,
+    /// The request has a body, behind which there is no telling where the connection starts.
+    HasBody,
+    /// The headers are no handshake, or its origin is not allowed.
+    Handshake(RequestError),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refusal::NotGet => write!(f, "the method of the handshake is not GET"),
+            Refusal::OldVersion => write!(f, "the handshake came over HTTP/1.0"),
+            Refusal::HasBody => write!(f, "the handshake has a body"),
+            Refusal::Handshake(error) => write!(f, "{}", error),
+        }
+    }
+}
+
+impl Refusal {
+    /// The response without a body that tells the client: a 405, a 403 for the origin, a 426 for the version of the
+    /// protocol, and else a 400.
+    pub fn response(&self) -> Response<Body> {
+        let (status, headers) = match self {
+            Refusal::NotGet => (405, vec![("allow", String::from("GET"))]),
+            Refusal::OldVersion | Refusal::HasBody => (400, Vec::new()),
+            Refusal::Handshake(error) => (error.status(), error.headers()),
+        };
+        // Every status and every header here is one HTTP takes.
+        let mut response = Response::new(Status::new(status).unwrap(), Body::empty());
+        response.headers = to_headers(headers);
+        response
+    }
+}
+
+/// Checks the handshake of `request`, and gives the answer that turns its connection into a WebSocket: a 101, behind
+/// which `take` is called with the open connection.
+///
+/// The connection closes with the code 1000 when the future of `take` ends, unless it was closed before, also where a
+/// `Sender` is still held elsewhere. It runs inside the server and in one task with that future, so it counts as one of
+/// the connections of the server until it is at its end, and the server cuts it at its deadline when it stops. What
+/// reads and answers the peer runs beside `take` and not behind it, and stands still where `take` blocks its thread.
+///
+/// `handle` is of the runtime the server runs on.
+#[unconfined]
+pub fn accept<S, B, T, F>(handle: &Handle, request: &Request<B>, policy: &Policy, take: T) -> Result<Answer<S>, Refusal>
+where
+    S: Socket,
+    T: FnOnce(Connection) -> F + Send + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let Acceptance { headers, subprotocol } = check(request, policy)?;
+    let handle = handle.clone();
+    let settings = policy.settings;
+    let take_over = move |upgraded: Upgraded<S>| {
+        let (shared, driving) = open::<Server, S>(&handle, upgraded.socket, upgraded.unread, settings);
+        let handling = take(Connection::new(shared.clone(), subprotocol));
+        async move {
+            let handling = async move {
+                handling.await;
+                shared.update(close_normally);
+            };
+            join(driving, handling).await;
+        }
+    };
+    // The protocol and the headers of an acceptance are tokens and base64, which every header takes.
+    Ok(Answer::upgrade("websocket", to_headers(headers), take_over).unwrap())
+}
+
+/// Checks the handshake of a request, and gives the headers of the answer.
+///
+/// It takes nothing that `rattlebell__http_async` does not upgrade, since the client would get a 500 for it.
+fn check<B>(request: &Request<B>, policy: &Policy) -> Result<Acceptance, Refusal> {
+    if request.method != Method::Get {
+        return Err(Refusal::NotGet);
+    }
+    if request.version != Version::Http11 {
+        return Err(Refusal::OldVersion);
+    }
+    if has_body(&request.headers) {
+        return Err(Refusal::HasBody);
+    }
+    // A value that is no UTF-8 fails its check, where one left out would pass unseen, an `Origin` among them.
+    let headers: Vec<_> =
+        request.headers.iter().map(|(name, value)| (name, String::from_utf8_lossy(value))).collect();
+    let handshake = ServerHandshake::read(&headers).map_err(Refusal::Handshake)?;
+    if let Origins::Only(allowed) = &policy.origins {
+        handshake.check_origin(&as_strs(allowed)).map_err(Refusal::Handshake)?;
+    }
+    Ok(handshake.accept(&as_strs(&policy.subprotocols)))
+}
+
+/// Whether the headers announce a body, by the rule of the server, which has refused a length that is no number.
+fn has_body(headers: &Headers) -> bool {
+    let is_zero = |length: &[u8]| length.iter().all(|digit| *digit == b'0');
+    headers.get("transfer-encoding").is_some() || !headers.all("content-length").into_iter().all(is_zero)
+}
+
+fn as_strs(texts: &[String]) -> Vec<&str> {
+    texts.iter().map(String::as_str).collect()
+}
+
+/// The headers the package makes itself, without `Connection`, which the server writes. Each of them is one HTTP takes.
+fn to_headers(fields: Vec<(&'static str, String)>) -> Headers {
+    let mut headers = Headers::new();
+    for (name, value) in fields {
+        if !name.eq_ignore_ascii_case("connection") {
+            headers.append(name, value).unwrap();
+        }
+    }
+    headers
+}

@@ -12,7 +12,7 @@ use super::certificates::{ROOT, STRANGER};
 use super::harness::{connected, sample, trusting, ROOMY};
 use super::server::{Script, Server, ALERT};
 use crate::memory::pair;
-use crate::runtime::{local, patience, poll_once, read_to_end, run_on_runtime};
+use crate::runtime::{local, patience, poll_once, port_of_peer, read_to_end, run_on_runtime};
 
 rattlebell__net_async::beasync_sockets!(Stream);
 rattlebell__net_async::beasync_connector!(Connecting, Stream);
@@ -22,9 +22,8 @@ const PEER_PORT: &str = "TLS_PEER_PORT";
 
 pub fn run() {
     run_on_runtime(cases_in_memory);
-    match std::env::var(PEER_PORT) {
-        Ok(port) => run_on_runtime(|handle| cases_against_openssl(handle, port.parse().unwrap())),
-        Err(_) => println!("tls_async: openssl is left out, since {} names no port of it", PEER_PORT),
+    if let Some(port) = port_of_peer("tls_async: openssl", PEER_PORT) {
+        run_on_runtime(|handle| cases_against_openssl(handle, port));
     }
     run_on_runtime(large_transfers_both_ways_at_once);
     run_on_runtime(read_that_waits_beside_a_write);

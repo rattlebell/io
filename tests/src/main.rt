@@ -11,6 +11,7 @@ mod pool_async;
 mod runtime;
 mod secure_random;
 mod tls_async;
+mod websocket_async;
 
 fn main() {
     http_async::run();
@@ -18,4 +19,5 @@ fn main() {
     pool_async::run();
     secure_random::run();
     tls_async::run();
+    websocket_async::run();
 }

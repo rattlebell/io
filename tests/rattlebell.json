@@ -29,6 +29,10 @@
       "path": "../packages/tls_async"
     },
     "rattlebell__tls_keys": "^0.1.0",
+    "rattlebell__websocket": "^0.1.0",
+    "rattlebell__websocket_async": {
+      "path": "../packages/websocket_async"
+    },
     "rattlebell__x25519": "^0.1.0"
   }
 }
