@@ -1,0 +1,590 @@
+//! A server of MySQL in memory, which says what a test tells it and records what it got. It is written by the manual of
+//! the client/server protocol and shares no code with `rattlebell__mysql`.
+//!
+//! It keeps books of the transaction and the statements of each connection, as a server does, and answers a statement
+//! it knows nothing of with an OK.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use beasync::sync::Semaphore;
+use beasync::Handle;
+use rattlebell__mysql_async::{Client, Connection, Settings, Trust, Value};
+use rattlebell__net_async::{write_all, Connector, Socket};
+use rattlebell__tls_async::pem::parse_roots;
+
+use crate::memory::{pair, MemorySocket};
+use crate::runtime::{wait_until, within_patience};
+use crate::tls_async::certificates::LOCAL_ROOT;
+use crate::tls_async::server::{Script, Server as TlsServer, APPLICATION_DATA};
+
+/// The 20 random bytes of each greeting.
+pub const NONCE: &[u8; 20] = b"abcdefgh0123456789+-";
+
+// The bits of the status.
+const IN_TRANSACTION: u16 = 0x0001;
+const MORE_RESULTS: u16 = 0x0008;
+const READ_ONLY: u16 = 0x2000;
+
+/// What the server says to a statement.
+#[derive(Clone)]
+pub enum Answer {
+    /// It changed so many rows, and gave this last id and count of warnings.
+    Done(u8, u8, u16),
+    /// These rows under these columns.
+    Rows(Vec<&'static str>, Vec<Vec<Value>>),
+    /// An error, which rolls the transaction back where it is a deadlock.
+    Fails(u16, &'static str, &'static str),
+    /// Several results, as a `CALL` gives them.
+    Several(Vec<Answer>),
+    /// This one but for its last packet.
+    Unfinished(Box<Answer>),
+    /// These payloads as they are.
+    Raw(Vec<Vec<u8>>),
+    /// This one, once the test calls `Server::release`.
+    Held(Box<Answer>),
+    /// Nothing, for ever.
+    Silence,
+    /// The end of the connection, without a word.
+    Hangup,
+}
+
+/// What the server says to each packet of a login: the count of those before it, and its payload. A login ends at an
+/// OK, and the connection at an ERR.
+type LoginScript = Arc<dyn Fn(usize, &[u8]) -> Vec<Vec<u8>> + Send + Sync>;
+
+/// A server, of which a clone is the same one.
+#[derive(Clone)]
+pub struct Server {
+    shared: Arc<Mutex<Shared>>,
+    gate: Arc<Semaphore>,
+}
+
+struct Shared {
+    offers_tls: bool,
+    /// What goes out behind the greeting in the same write.
+    behind_greeting: Vec<u8>,
+    login: LoginScript,
+    /// How many bytes each direction of a connection holds.
+    capacity: usize,
+    answers: HashMap<String, Answer>,
+    log: Vec<String>,
+    logins: Vec<Vec<u8>>,
+    /// What the last statement got as its values, as they came.
+    values: Vec<u8>,
+    /// How many connections stand.
+    standing: usize,
+}
+
+impl Server {
+    /// A server that offers TLS, takes every login, and is on the database `shop`.
+    pub fn new() -> Server {
+        let shared = Shared {
+            offers_tls: true,
+            behind_greeting: Vec::new(),
+            login: Arc::new(|_, _| vec![ok(0)]),
+            capacity: 1 << 16,
+            answers: HashMap::new(),
+            log: Vec::new(),
+            logins: Vec::new(),
+            values: Vec::new(),
+            standing: 0,
+        };
+        Server { shared: Arc::new(Mutex::new(shared)), gate: Arc::new(Semaphore::new(0)) }
+    }
+
+    /// The same without TLS.
+    pub fn plain() -> Server {
+        let server = Server::new();
+        server.with().offers_tls = false;
+        server
+    }
+
+    /// Sends `bytes` with each greeting.
+    pub fn sends_behind_greeting(&self, bytes: &[u8]) {
+        self.with().behind_greeting = bytes.to_vec();
+    }
+
+    /// Answers a login by `login`.
+    pub fn takes_login(&self, login: impl Fn(usize, &[u8]) -> Vec<Vec<u8>> + Send + Sync + 'static) {
+        self.with().login = Arc::new(login);
+    }
+
+    /// Holds at most `capacity` bytes in each direction of the next connections.
+    pub fn holds(&self, capacity: usize) {
+        self.with().capacity = capacity;
+    }
+
+    /// Answers the statement `sql` with `answer` from now on.
+    pub fn answers(&self, sql: &str, answer: Answer) {
+        self.with().answers.insert(String::from(sql), answer);
+    }
+
+    /// Lets one `Answer::Held` go.
+    pub fn release(&self) {
+        self.gate.add_permits(1);
+    }
+
+    /// What it got since the last call: `query`, `prepare`, and `execute` with the statement, `forget` with the
+    /// statement that was closed, `ping`, `reset`, `quit`, and `end` for the end of the connection.
+    pub fn take_log(&self) -> Vec<String> {
+        std::mem::take(&mut self.with().log)
+    }
+
+    /// The payload of each packet of the logins.
+    pub fn logins(&self) -> Vec<Vec<u8>> {
+        self.with().logins.clone()
+    }
+
+    /// What the last prepared statement got as its values: a bit for each NULL, their types, and their bytes.
+    pub fn values(&self) -> Vec<u8> {
+        self.with().values.clone()
+    }
+
+    /// How many connections stand.
+    pub fn standing(&self) -> usize {
+        self.with().standing
+    }
+
+    /// Waits until the log holds `line`.
+    pub async fn wait_for(&self, handle: &Handle, line: &str) {
+        wait_until(handle, line, || self.with().log.iter().any(|entry| entry == line)).await;
+    }
+
+    /// The settings of a client that trusts the server.
+    pub fn settings() -> Settings {
+        let mut settings = Settings::new("localhost", "app");
+        settings.trust = Trust::Anchors(parse_roots(LOCAL_ROOT.as_bytes()).anchors);
+        settings
+    }
+
+    pub fn client(&self, handle: &Handle, settings: Settings) -> Client<Server> {
+        Client::new(handle, self.clone(), settings).unwrap()
+    }
+
+    /// A connection of `client` with `settings`, whose login and set-up are no more in the log.
+    pub async fn connect_with(&self, handle: &Handle, settings: Settings) -> Connection<MemorySocket> {
+        let client = self.client(handle, settings);
+        let connection = within_patience(handle, "a login", client.connect()).await.unwrap();
+        self.take_log();
+        connection
+    }
+
+    pub async fn connect(&self, handle: &Handle) -> Connection<MemorySocket> {
+        self.connect_with(handle, Server::settings()).await
+    }
+
+    fn with(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap()
+    }
+
+    fn note(&self, line: String) {
+        self.with().log.push(line);
+    }
+
+    async fn serve(self, socket: MemorySocket) {
+        self.with().standing += 1;
+        let mut wire = Wire { stream: Stream::Plain(socket), received: Vec::new(), number: 0 };
+        if let Some(mut session) = self.log_in(&mut wire).await {
+            while let Some(command) = wire.read_packet().await {
+                if !session.answer(&self, &mut wire, &command).await {
+                    break;
+                }
+            }
+        }
+        // The other end learns of the end after the record does.
+        self.note(String::from("end"));
+        self.with().standing -= 1;
+    }
+
+    async fn log_in(&self, wire: &mut Wire) -> Option<Session> {
+        let (offers_tls, behind, login) = {
+            let shared = self.with();
+            (shared.offers_tls, shared.behind_greeting.clone(), shared.login.clone())
+        };
+        wire.send_with(&[greeting(offers_tls)], &behind).await;
+        let mut first = wire.read_packet().await?;
+        if first.len() == 32 {
+            assert!(offers_tls);
+            wire.speak_tls().await?;
+            first = wire.read_packet().await?;
+        }
+        let mut packets = 0;
+        let mut packet = first;
+        loop {
+            self.with().logins.push(packet.clone());
+            let answer = login(packets, &packet);
+            wire.send(&answer).await;
+            match answer.last().and_then(|payload| payload.first()) {
+                Some(0) => return Some(Session::new()),
+                Some(0xff) => return None,
+                _ => {}
+            }
+            packets += 1;
+            packet = wire.read_packet().await?;
+        }
+    }
+}
+
+impl Connector for Server {
+    type Socket = MemorySocket;
+
+    async fn connect(&self, handle: &Handle, _address: SocketAddr) -> io::Result<MemorySocket> {
+        let (ours, theirs) = pair(self.with().capacity);
+        handle.spawn(self.clone().serve(theirs));
+        Ok(ours)
+    }
+}
+
+/// What the server knows of one connection.
+struct Session {
+    statements: HashMap<u32, String>,
+    next_statement: u32,
+    /// The bits of the transaction.
+    status: u16,
+    database: &'static str,
+}
+
+impl Session {
+    fn new() -> Session {
+        Session { statements: HashMap::new(), next_statement: 1, status: 0, database: "shop" }
+    }
+
+    /// Answers one command, and gives whether the connection goes on.
+    async fn answer(&mut self, server: &Server, wire: &mut Wire, command: &[u8]) -> bool {
+        let (code, body) = command.split_first().unwrap();
+        let number = || u32::from_le_bytes(body[..4].try_into().unwrap());
+        match code {
+            0x01 => {
+                server.note(String::from("quit"));
+                return false;
+            }
+            0x03 => {
+                let sql = String::from_utf8(body.to_vec()).unwrap();
+                server.note(format!("query {}", sql));
+                return self.run(server, wire, &sql, false).await;
+            }
+            0x0e => {
+                server.note(String::from("ping"));
+                wire.send(&[ok(self.status)]).await;
+            }
+            0x16 => {
+                let sql = String::from_utf8(body.to_vec()).unwrap();
+                server.note(format!("prepare {}", sql));
+                return self.prepare(server, wire, sql).await;
+            }
+            0x17 => {
+                let sql = self.statements[&number()].clone();
+                server.note(format!("execute {}", sql));
+                // Behind the number of the statement, a byte of flags, and a count that is always 1.
+                server.with().values = body[9..].to_vec();
+                return self.run(server, wire, &sql, true).await;
+            }
+            0x19 => {
+                let sql = self.statements.remove(&number()).unwrap();
+                server.note(format!("forget {}", sql));
+            }
+            0x1f => {
+                server.note(String::from("reset"));
+                // The database stays, as it does at a real server.
+                *self = Session { database: self.database, next_statement: self.next_statement, ..Session::new() };
+                wire.send(&[ok(self.status)]).await;
+            }
+            code => panic!("the command {:#04x}", code),
+        }
+        true
+    }
+
+    async fn prepare(&mut self, server: &Server, wire: &mut Wire, sql: String) -> bool {
+        // A test holds a prepare back by an answer to its statement behind this word.
+        let answer = server.with().answers.get(&format!("prepare {}", sql)).cloned();
+        match answer {
+            Some(Answer::Held(_)) => server.gate.acquire().await.unwrap().forget(),
+            Some(Answer::Fails(code, state, message)) => {
+                wire.send(&[error(code, state, message)]).await;
+                return true;
+            }
+            Some(_) => panic!("no answer to a prepare"),
+            None => {}
+        }
+        let id = self.next_statement;
+        self.next_statement += 1;
+        let parameters = sql.bytes().filter(|byte| *byte == b'?').count() as u8;
+        self.statements.insert(id, sql);
+        let mut payloads = vec![[&[0], &id.to_le_bytes()[..], &[0, 0, parameters, 0, 0, 0, 0]].concat()];
+        payloads.extend((0..parameters).map(|_| column("?", &Value::Null)));
+        wire.send(&payloads).await;
+        true
+    }
+
+    async fn run(&mut self, server: &Server, wire: &mut Wire, sql: &str, is_binary: bool) -> bool {
+        let scripted = server.with().answers.get(sql).cloned();
+        let mut answer = scripted.unwrap_or_else(|| self.known_answer(sql));
+        if let Answer::Held(held) = answer {
+            server.gate.acquire().await.unwrap().forget();
+            answer = *held;
+        }
+        match answer {
+            Answer::Silence => std::future::pending().await,
+            Answer::Hangup => return false,
+            answer => {
+                self.follow(sql, &answer);
+                let payloads = self.payloads(&answer, is_binary, 0);
+                wire.send(&payloads).await;
+                true
+            }
+        }
+    }
+
+    fn known_answer(&self, sql: &str) -> Answer {
+        if sql == "SELECT DATABASE()" {
+            Answer::Rows(vec!["DATABASE()"], vec![vec![Value::from(self.database)]])
+        } else if sql.starts_with("SELECT GET_LOCK") {
+            Answer::Rows(vec!["lock"], vec![vec![Value::Int(1)]])
+        } else {
+            Answer::Done(0, 0, 0)
+        }
+    }
+
+    /// Keeps the books of the transaction and the database.
+    fn follow(&mut self, sql: &str, answer: &Answer) {
+        self.status = match (sql, answer) {
+            (_, Answer::Fails(1213, ..)) => 0,
+            (_, Answer::Fails(..)) => self.status,
+            ("START TRANSACTION READ ONLY", _) => IN_TRANSACTION | READ_ONLY,
+            ("COMMIT" | "ROLLBACK", _) => 0,
+            _ if sql.starts_with("START TRANSACTION") => IN_TRANSACTION,
+            _ if sql.starts_with("CREATE TABLE") => 0,
+            _ => self.status,
+        };
+        if sql == "USE other" {
+            self.database = "other";
+        }
+    }
+
+    fn payloads(&self, answer: &Answer, is_binary: bool, more: u16) -> Vec<Vec<u8>> {
+        let status = self.status | more;
+        match answer {
+            Answer::Done(rows, id, warnings) => {
+                vec![[&[0, *rows, *id], &status.to_le_bytes()[..], &warnings.to_le_bytes()].concat()]
+            }
+            Answer::Rows(columns, rows) => {
+                let sample = rows.first().cloned().unwrap_or(vec![Value::Null; columns.len()]);
+                let mut payloads = vec![vec![columns.len() as u8]];
+                payloads.extend(columns.iter().zip(&sample).map(|(name, value)| column(name, value)));
+                payloads.extend(rows.iter().map(|row| if is_binary { binary_row(row) } else { text_row(row) }));
+                payloads.push([&[0xfe, 0, 0], &status.to_le_bytes()[..], &[0, 0]].concat());
+                payloads
+            }
+            Answer::Fails(code, state, message) => vec![error(*code, state, message)],
+            Answer::Several(answers) => {
+                let last = answers.len() - 1;
+                let parts = answers.iter().enumerate();
+                let parts = parts.map(|(at, part)| {
+                    self.payloads(part, is_binary, if at < last { MORE_RESULTS } else { more })
+                });
+                parts.flatten().collect()
+            }
+            Answer::Unfinished(answer) => {
+                let mut payloads = self.payloads(answer, is_binary, more);
+                payloads.pop();
+                payloads
+            }
+            Answer::Raw(payloads) => payloads.clone(),
+            Answer::Held(_) | Answer::Silence | Answer::Hangup => Vec::new(),
+        }
+    }
+}
+
+/// The packets of one connection, over TLS or not.
+struct Wire {
+    stream: Stream,
+    /// What came over TLS and was not read yet.
+    received: Vec<u8>,
+    /// The number of the next packet.
+    number: u8,
+}
+
+enum Stream {
+    Plain(MemorySocket),
+    Tls(Box<TlsServer>),
+    /// In the middle of the handshake.
+    Nothing,
+}
+
+impl Wire {
+    /// The payload of the next packet, or `None` at the end of the connection.
+    async fn read_packet(&mut self) -> Option<Vec<u8>> {
+        let mut payload = Vec::new();
+        loop {
+            let header = self.read_exactly(4).await?;
+            let length = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+            self.number = header[3].wrapping_add(1);
+            payload.extend(self.read_exactly(length).await?);
+            if length < 0xff_ffff {
+                return Some(payload);
+            }
+        }
+    }
+
+    /// No byte beyond them is read, since that one may belong to TLS.
+    async fn read_exactly(&mut self, length: usize) -> Option<Vec<u8>> {
+        while self.received.len() < length {
+            match &mut self.stream {
+                Stream::Plain(socket) => {
+                    let mut buffer = vec![0; length - self.received.len()];
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    if count == 0 {
+                        return None;
+                    }
+                    self.received.extend_from_slice(&buffer[..count]);
+                }
+                Stream::Tls(server) => match server.reader.next().await {
+                    Some((APPLICATION_DATA, data)) => self.received.extend(data),
+                    _ => return None,
+                },
+                Stream::Nothing => return None,
+            }
+        }
+        Some(self.received.drain(..length).collect())
+    }
+
+    async fn send(&mut self, payloads: &[Vec<u8>]) {
+        self.send_with(payloads, &[]).await;
+    }
+
+    /// Sends `payloads` as packets, and `raw` behind them in the same write. A client that is gone gets nothing.
+    async fn send_with(&mut self, payloads: &[Vec<u8>], raw: &[u8]) {
+        let mut bytes = Vec::new();
+        for payload in payloads {
+            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes()[..3]);
+            bytes.push(self.number);
+            bytes.extend_from_slice(payload);
+            self.number = self.number.wrapping_add(1);
+        }
+        bytes.extend_from_slice(raw);
+        match &mut self.stream {
+            Stream::Plain(socket) => {
+                let _ = write_all(socket, &bytes).await;
+            }
+            Stream::Tls(server) => {
+                for part in bytes.chunks(1 << 14) {
+                    let record = server.writer.seal(APPLICATION_DATA, part);
+                    if !server.writer.try_send_raw(&record).await {
+                        return;
+                    }
+                }
+            }
+            Stream::Nothing => {}
+        }
+    }
+
+    /// Shakes hands, or gives `None` where the client refuses the certificate.
+    async fn speak_tls(&mut self) -> Option<()> {
+        let Stream::Plain(socket) = std::mem::replace(&mut self.stream, Stream::Nothing) else { return None };
+        let server = TlsServer::accept(socket, Script::default()).await.ok()?;
+        self.stream = Stream::Tls(Box::new(server));
+        Some(())
+    }
+}
+
+/// The payload of an OK that changed nothing.
+pub fn ok(status: u16) -> Vec<u8> {
+    [&[0, 0, 0], &status.to_le_bytes()[..], &[0, 0]].concat()
+}
+
+/// The payload of an ERR.
+pub fn error(code: u16, state: &str, message: &str) -> Vec<u8> {
+    [&[0xff], &code.to_le_bytes()[..], b"#", state.as_bytes(), message.as_bytes()].concat()
+}
+
+/// The payload of the request to answer by `method`.
+pub fn switch(method: &str, nonce: &[u8; 20]) -> Vec<u8> {
+    [&[0xfe], method.as_bytes(), &[0], nonce, &[0]].concat()
+}
+
+/// The greeting of MySQL 8.4, with the bit of TLS or without it.
+fn greeting(offers_tls: bool) -> Vec<u8> {
+    let low_capabilities: u16 = if offers_tls { 0xffff } else { 0xf7ff };
+    let (start, end) = NONCE.split_at(8);
+    let fixed = [&[0xff, 2, 0, 0xff, 0xdf, 21][..], &[0; 10]].concat();
+    [
+        b"\x0a8.4.13\0\x19\0\0\0".as_slice(),
+        start,
+        &[0],
+        &low_capabilities.to_le_bytes(),
+        &fixed,
+        end,
+        &[0],
+        b"caching_sha2_password\0",
+    ]
+    .concat()
+}
+
+/// The definition of a column whose values are like `sample`.
+fn column(name: &str, sample: &Value) -> Vec<u8> {
+    let (code, collation, flags): (u8, u16, u16) = match sample {
+        Value::Null => (6, 63, 0),
+        Value::Int(_) => (8, 63, 0),
+        Value::UInt(_) => (8, 63, 0x20),
+        Value::Double(_) => (5, 63, 0),
+        Value::Text(_) => (253, 45, 0),
+        Value::Bytes(_) => (252, 63, 0),
+        other => panic!("no column for {:?}", other),
+    };
+    let mut payload = Vec::new();
+    for text in ["def", "", "", "", name, ""] {
+        payload.push(text.len() as u8);
+        payload.extend_from_slice(text.as_bytes());
+    }
+    payload.push(12);
+    payload.extend_from_slice(&collation.to_le_bytes());
+    payload.extend_from_slice(&255u32.to_le_bytes());
+    payload.push(code);
+    payload.extend_from_slice(&flags.to_le_bytes());
+    payload.extend_from_slice(&[0, 0, 0]);
+    payload
+}
+
+/// `bytes` behind their length.
+fn counted(bytes: &[u8]) -> Vec<u8> {
+    let length = (bytes.len() as u32).to_le_bytes();
+    match bytes.len() {
+        0..=250 => [&length[..1], bytes].concat(),
+        251..=0xffff => [&[0xfc], &length[..2], bytes].concat(),
+        _ => [&[0xfd], &length[..3], bytes].concat(),
+    }
+}
+
+fn text_row(row: &[Value]) -> Vec<u8> {
+    let texts = row.iter().map(|value| match value {
+        Value::Null => vec![0xfb],
+        Value::Int(number) => counted(number.to_string().as_bytes()),
+        Value::UInt(number) => counted(number.to_string().as_bytes()),
+        Value::Double(number) => counted(number.to_string().as_bytes()),
+        Value::Text(text) => counted(text.as_bytes()),
+        Value::Bytes(bytes) => counted(bytes),
+        other => panic!("no text of {:?}", other),
+    });
+    texts.flatten().collect()
+}
+
+fn binary_row(row: &[Value]) -> Vec<u8> {
+    // A bit for each column that is NULL, behind two that mean nothing.
+    let mut nulls = vec![0; (row.len() + 9) / 8];
+    let mut values = Vec::new();
+    for (index, value) in row.iter().enumerate() {
+        match value {
+            Value::Null => nulls[(index + 2) / 8] |= 1 << ((index + 2) % 8),
+            Value::Int(number) => values.extend(number.to_le_bytes()),
+            Value::UInt(number) => values.extend(number.to_le_bytes()),
+            Value::Double(number) => values.extend(number.to_le_bytes()),
+            Value::Text(text) => values.extend(counted(text.as_bytes())),
+            Value::Bytes(bytes) => values.extend(counted(bytes)),
+            other => panic!("no bytes of {:?}", other),
+        }
+    }
+    [vec![0], nulls, values].concat()
+}

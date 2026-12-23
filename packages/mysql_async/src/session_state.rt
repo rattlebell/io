@@ -1,0 +1,16 @@
+#![dialect(Rust)]
+
+//! The state each session starts in, whatever the server is set to.
+
+/// Puts a session into the known state. It is sent after each login and each reset, and it is one statement, so a
+/// session is never left with a part of it.
+///
+/// - `utf8mb4`, the only character set of MySQL that holds every text of Unicode. A reset sets the default of the
+///   server again, which may be another one, such as latin1.
+/// - The time zone UTC as an offset, since a name needs tables that a server may lack.
+/// - Each statement in a transaction of its own unless one is open.
+/// - The strict modes MySQL has by default, written out because MariaDB has others. None of them changes how a text or
+///   a name is quoted: a backslash escapes in a text, and `"` quotes a text, not a name.
+pub const KNOWN_STATE: &str = "SET NAMES utf8mb4, time_zone = '+00:00', autocommit = 1, sql_mode = \
+    'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,\
+    NO_ENGINE_SUBSTITUTION'";

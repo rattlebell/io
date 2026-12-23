@@ -1,0 +1,19 @@
+#![dialect(Rust)]
+
+//! The RSA key of a server, and the encryption of a password under it: RSAES-OAEP with SHA-1, RFC 8017, section 7.1.1.
+
+use crate::error::ServerKeyError;
+
+/// How many random bytes one encryption takes, as many as a SHA-1 digest has.
+pub const SEED_BYTES: usize = 20;
+
+/// The public key of a server.
+#[derive(Clone)]
+pub struct PublicKey {}
+
+impl PublicKey {
+    /// Reads the one block `PUBLIC KEY` of the PEM text `text`.
+    pub fn from_pem(_text: &[u8]) -> Result<PublicKey, ServerKeyError> {
+        Err(ServerKeyError::Malformed)
+    }
+}

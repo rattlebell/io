@@ -89,6 +89,32 @@
       "integrity": "sha256-UYd11XfKl214HigJdRWu1R2TKIbA+AbVwMTg6XO8hZI=",
       "dependencies": []
     },
+    "rattlebell__mysql": {
+      "source": "registry",
+      "version": "0.1.0",
+      "integrity": "sha256-uJRvstgwpg9OUH14O1aGzIYMA2lZOGHfLboJ6fTzX2A=",
+      "dependencies": [
+        "rattlebell__sha1",
+        "rattlebell__sha2"
+      ]
+    },
+    "rattlebell__mysql_async": {
+      "source": "path",
+      "path": "../packages/mysql_async",
+      "dependencies": [
+        "beasync",
+        "rattlebell__base64",
+        "rattlebell__der",
+        "rattlebell__modular",
+        "rattlebell__mysql",
+        "rattlebell__net_async",
+        "rattlebell__pool_async",
+        "rattlebell__secure_random",
+        "rattlebell__sha1",
+        "rattlebell__tls_async",
+        "rattlebell__url"
+      ]
+    },
     "rattlebell__net_async": {
       "source": "path",
       "path": "../packages/net_async",
@@ -125,6 +151,14 @@
         "rattlebell__base64",
         "rattlebell__hex",
         "rattlebell__rand"
+      ]
+    },
+    "rattlebell__sha1": {
+      "source": "registry",
+      "version": "0.1.0",
+      "integrity": "sha256-7cBUV+wOODCrT1+C7cTE+FJrtAmIfCi8NHRxCUEMk2M=",
+      "dependencies": [
+        "rattlebell__sha2"
       ]
     },
     "rattlebell__sha2": {

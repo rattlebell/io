@@ -14,6 +14,9 @@
       "path": "../packages/http_async"
     },
     "rattlebell__modular": "^0.1.0",
+    "rattlebell__mysql_async": {
+      "path": "../packages/mysql_async"
+    },
     "rattlebell__net_async": {
       "path": "../packages/net_async"
     },

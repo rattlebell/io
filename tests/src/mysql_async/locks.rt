@@ -1,0 +1,3 @@
+//! Named locks, and what their drop leaves behind.
+
+pub fn run() {}

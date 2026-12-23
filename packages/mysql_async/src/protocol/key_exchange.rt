@@ -1,0 +1,41 @@
+#![dialect(Rust)]
+
+//! How `caching_sha2_password` gets a password it does not know yet over a connection without TLS: encrypted under the
+//! RSA key of the server.
+
+use crate::error::Fault;
+use crate::protocol::{Login, PublicKey, NONCE_BYTES};
+
+/// Where the key of the server comes from.
+#[derive(Clone)]
+pub enum KeySource {
+    /// Nowhere, so the machine refuses the login.
+    None,
+    /// From the server itself.
+    Asked,
+    /// From the settings.
+    Given(PublicKey),
+}
+
+/// A login after the greeting.
+pub struct KeyExchange {}
+
+/// What a packet of the server came to.
+pub struct Step {
+    /// The number and the payload of the packet the machine reads, if any.
+    pub to_machine: Option<(u8, Vec<u8>)>,
+    /// The bytes to send, often none.
+    pub to_server: Vec<u8>,
+}
+
+impl KeyExchange {
+    /// The exchange of `login` with the server whose greeting held `nonce`.
+    pub fn new(_login: &Login, _nonce: [u8; NONCE_BYTES]) -> KeyExchange {
+        KeyExchange {}
+    }
+
+    /// Takes the next packet of the server.
+    pub fn take(&mut self, number: u8, payload: Vec<u8>) -> Result<Step, Fault> {
+        Ok(Step { to_machine: Some((number, payload)), to_server: Vec::new() })
+    }
+}

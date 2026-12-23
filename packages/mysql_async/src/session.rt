@@ -1,0 +1,340 @@
+#![dialect(Rust)]
+
+//! A session: one statement after the other, each with the answer that is its own.
+
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Waker};
+use std::time::Duration;
+
+use beasync::time::timeout;
+use beasync::Handle;
+use rattlebell__mysql::{Completion, Connection, Event, ProtocolError, SendError, Statement, Value};
+use rattlebell__net_async::Socket;
+use rattlebell__tls_async::MaybeTls;
+
+use crate::error::{Error, Fault};
+use crate::ledger::{Ledger, Verdict};
+use crate::link::Link;
+use crate::session_state::KNOWN_STATE;
+use crate::statement_cache::StatementCache;
+
+/// Runs statements on a connection, one at a time. `Connection`, `Transaction`, `NamedLock`, and `PooledConnection` are
+/// sessions, so code that only runs statements takes a `&mut Session<S>` and works in each of them.
+///
+/// - `execute`, `fetch_all`, `fetch_first`, `fetch_results`, and `stream` prepare a statement and send its values apart
+///   from it, so no value can change what the statement does. `run_text` and `run_script` take no values, for what
+///   cannot be prepared.
+/// - A call may be dropped before it is ready, as a timeout does it. Its statement may have run or not. The next call
+///   reads the answer nobody waits for to its end, so no statement ever gets the answer of another one. That takes at
+///   most the answer timeout, and else the connection ends.
+/// - After an error that ends the connection each further call gives `Error::Closed`.
+///
+/// It holds the secrets of its connection, so it has no `Debug`, no comparison, and no `Hash`.
+pub struct Session<S> {
+    handle: Handle,
+    link: Link<MaybeTls<S>>,
+    ledger: Ledger,
+    statements: StatementCache<Statement>,
+    answer_timeout: Duration,
+    bounds: Bounds,
+    /// The database of the login.
+    database: Option<String>,
+}
+
+/// What the settings give a session, and a reset gives it again.
+#[derive(Clone, Copy)]
+pub(crate) struct Bounds {
+    pub(crate) answer_timeout: Duration,
+    pub(crate) statement_cache: usize,
+    pub(crate) max_result_bytes: usize,
+}
+
+impl<S: Socket> Session<S> {
+    /// A session on a link whose login is over. `set_up` makes it ready.
+    pub(crate) fn new(handle: &Handle, link: Link<MaybeTls<S>>, bounds: Bounds) -> Session<S> {
+        Session {
+            handle: handle.clone(),
+            link,
+            ledger: Ledger::new(),
+            statements: StatementCache::new(bounds.statement_cache),
+            answer_timeout: bounds.answer_timeout,
+            bounds,
+            database: None,
+        }
+    }
+
+    /// Sets how long this session waits for each packet of an answer, in place of `Settings::answer_timeout`, such as
+    /// for one slow statement. `Duration::MAX` waits for ever. A reset sets the one of the settings again.
+    pub fn set_answer_timeout(&mut self, most: Duration) {
+        self.answer_timeout = most;
+    }
+
+    pub(crate) fn answer_timeout(&self) -> Duration {
+        self.answer_timeout
+    }
+
+    pub(crate) fn max_result_bytes(&self) -> usize {
+        self.bounds.max_result_bytes
+    }
+
+    pub(crate) fn ledger(&mut self) -> &mut Ledger {
+        &mut self.ledger
+    }
+
+    /// Puts a session into the known state after its login, and notes its database.
+    #[unconfined]
+    pub(crate) async fn set_up(&mut self) -> Result<(), Error> {
+        self.complete(|machine| machine.query(KNOWN_STATE)).await?;
+        self.database = self.ask_database().await?;
+        Ok(())
+    }
+
+    /// Takes back all that anyone did to the session: an open transaction, locks, variables, prepared statements, the
+    /// answer timeout. A session whose database is another one now ends, since nothing takes a `USE` back.
+    #[unconfined]
+    pub(crate) async fn reset(&mut self) -> Result<(), Error> {
+        self.read_rest_in_time().await?;
+        self.link.start_reset().map_err(|error| self.refuse(error))?;
+        // The server has forgotten all of it once it reads the command, whatever becomes of this call.
+        self.ledger = Ledger::new();
+        self.statements.clear();
+        self.answer_timeout = self.bounds.answer_timeout;
+        self.read_completion().await?;
+        self.complete(|machine| machine.query(KNOWN_STATE)).await?;
+        if self.ask_database().await? != self.database {
+            self.link.end();
+            return Err(Error::DatabaseChanged);
+        }
+        Ok(())
+    }
+
+    /// Asks the server for an answer that changes nothing.
+    #[unconfined]
+    pub(crate) async fn ping(&mut self) -> Result<(), Error> {
+        self.complete(|machine| machine.ping()).await?;
+        Ok(())
+    }
+
+    /// Whether the session waits for a statement, owes nothing, and the server said nothing since the last answer.
+    #[unconfined]
+    pub(crate) fn is_quiet(&mut self) -> bool {
+        self.ledger.is_clear() && self.link.is_quiet()
+    }
+
+    pub(crate) fn is_ended(&self) -> bool {
+        self.link.is_ended()
+    }
+
+    /// Says goodbye to the server.
+    #[unconfined]
+    pub(crate) async fn close(self) {
+        self.link.close(self.answer_timeout).await;
+    }
+
+    /// Reads what is left of the answer to a call that was dropped, and pays what dropped guards left behind. Each
+    /// command goes out behind it, so it finds an idle connection and gets its own answer. All of it has the answer
+    /// timeout together.
+    #[unconfined]
+    pub(crate) async fn settle(&mut self) -> Result<(), Error> {
+        if self.link.is_ended() {
+            return Err(Error::Closed);
+        }
+        if self.link.is_idle() && self.ledger.is_clear() {
+            return Ok(());
+        }
+        let handle = self.handle.clone();
+        match timeout(&handle, self.answer_timeout, self.pay_debts()).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.link.end();
+                Err(Error::TimedOut)
+            }
+        }
+    }
+
+    /// Settles as far as that goes at once, for the drop of a guard, which cannot wait. The rest is left to the next
+    /// `settle`.
+    #[unconfined]
+    pub(crate) fn settle_at_once(&mut self) {
+        let settling = pin!(self.settle());
+        let _ = settling.poll(&mut Context::from_waker(Waker::noop()));
+    }
+
+    /// Starts a command, once nothing is owed any more and where the transaction it belongs to still stands.
+    #[unconfined]
+    pub(crate) async fn start<F>(&mut self, command: F) -> Result<(), Error>
+    where
+        F: FnOnce(&mut Connection) -> Result<(), SendError>,
+    {
+        self.settle().await?;
+        self.check_transaction().await?;
+        self.start_unchecked(command)
+    }
+
+    /// Runs a command that gives no rows, or whose rows are no matter, to its end.
+    #[unconfined]
+    pub(crate) async fn complete<F>(&mut self, command: F) -> Result<Completion, Error>
+    where
+        F: FnOnce(&mut Connection) -> Result<(), SendError>,
+    {
+        self.start(command).await?;
+        self.read_completion().await
+    }
+
+    /// Starts `sql` with `values`, prepared now or before.
+    #[unconfined]
+    pub(crate) async fn start_prepared(&mut self, sql: &str, values: &[Value]) -> Result<(), Error> {
+        let statement = match self.statements.use_statement(sql) {
+            Some(statement) => statement,
+            None => self.prepare(sql).await?,
+        };
+        self.start(|machine| machine.execute(&statement, values)).await
+    }
+
+    /// The next event of the running command. `Error::Server` is that of `Event::Failed`, after which nothing more
+    /// comes.
+    #[unconfined]
+    pub(crate) async fn next_event(&mut self) -> Result<Event, Error> {
+        self.next_event_within(self.answer_timeout).await
+    }
+
+    #[unconfined]
+    pub(crate) async fn next_event_within(&mut self, most: Duration) -> Result<Event, Error> {
+        match self.link.next_event(most).await? {
+            Event::Failed(error) => Err(Error::Server(error.into())),
+            event => Ok(event),
+        }
+    }
+
+    /// Ends the connection for an answer that does not belong to its command.
+    pub(crate) fn refuse_event(&mut self) -> Error {
+        self.link.end();
+        Error::Protocol(ProtocolError::UnexpectedPacket)
+    }
+
+    fn start_unchecked<F>(&mut self, command: F) -> Result<(), Error>
+    where
+        F: FnOnce(&mut Connection) -> Result<(), SendError>,
+    {
+        self.link.start(command).map_err(|error| self.refuse(error))
+    }
+
+    /// Refuses a statement whose transaction the server has ended. It would run outside of any transaction.
+    #[unconfined]
+    async fn check_transaction(&mut self) -> Result<(), Error> {
+        let mut verdict = self.ledger.judge_statement(self.link.transaction());
+        if let Verdict::AsksFirst = verdict {
+            self.start_unchecked(|machine| machine.ping())?;
+            self.read_completion().await?;
+            verdict = self.ledger.judge_statement(self.link.transaction());
+        }
+        match verdict {
+            Verdict::Runs => Ok(()),
+            Verdict::AsksFirst | Verdict::Lost => Err(Error::TransactionLost),
+        }
+    }
+
+    #[unconfined]
+    async fn prepare(&mut self, sql: &str) -> Result<Statement, Error> {
+        self.start(|machine| machine.prepare(sql)).await?;
+        let Event::Prepared(statement) = self.next_event().await? else { return Err(self.refuse_event()) };
+        if let Some(dropped) = self.statements.keep(sql, statement.clone()) {
+            self.start_unchecked(|machine| machine.close_statement(&dropped))?;
+        }
+        Ok(statement)
+    }
+
+    #[unconfined]
+    async fn ask_database(&mut self) -> Result<Option<String>, Error> {
+        self.start(|machine| machine.query("SELECT DATABASE()")).await?;
+        let mut database = None;
+        loop {
+            match self.next_event().await? {
+                Event::Row(values) => {
+                    database = values.into_iter().next().and_then(|value| match value {
+                        Value::Text(name) => Some(name),
+                        _ => None,
+                    });
+                }
+                Event::Completed(completion) if !completion.has_more_results => return Ok(database),
+                _ => {}
+            }
+        }
+    }
+
+    /// Reads the running answer to its end and gives how its last result ended.
+    #[unconfined]
+    pub(crate) async fn read_completion(&mut self) -> Result<Completion, Error> {
+        loop {
+            match self.next_event().await? {
+                Event::Completed(completion) if !completion.has_more_results => return Ok(completion),
+                Event::Prepared(_) => return Err(self.refuse_event()),
+                _ => {}
+            }
+        }
+    }
+
+    #[unconfined]
+    async fn pay_debts(&mut self) -> Result<(), Error> {
+        loop {
+            self.read_rest().await?;
+            let Some(command) = self.ledger.pay() else { return Ok(()) };
+            self.start_unchecked(|machine| machine.query(&command))?;
+        }
+    }
+
+    #[unconfined]
+    async fn read_rest_in_time(&mut self) -> Result<(), Error> {
+        if self.link.is_ended() {
+            return Err(Error::Closed);
+        }
+        let handle = self.handle.clone();
+        match timeout(&handle, self.answer_timeout, self.read_rest()).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.link.end();
+                Err(Error::TimedOut)
+            }
+        }
+    }
+
+    /// Reads the answer that runs, if any, to its end. That of a payment is judged, and that of a dropped call goes.
+    #[unconfined]
+    async fn read_rest(&mut self) -> Result<(), Error> {
+        while !self.link.is_idle() {
+            match self.link.next_event(self.answer_timeout).await? {
+                Event::Completed(completion) if !completion.has_more_results => {
+                    self.ledger.judge_answer(Ok(()));
+                }
+                Event::Failed(error) => {
+                    if !self.ledger.judge_answer(Err(error.code)) {
+                        self.link.end();
+                        return Err(Error::EndedByServer(error.into()));
+                    }
+                }
+                // Nobody has it, so nobody would ever close it.
+                Event::Prepared(statement) => self.start_unchecked(|machine| machine.close_statement(&statement))?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The error of a command that was not taken, by whose reason the connection goes on or not.
+    fn refuse(&mut self, error: SendError) -> Error {
+        match error {
+            SendError::ParameterCount { expected, given } => Error::ParameterCount { expected, given },
+            SendError::TooLarge { limit } => Error::CommandTooLarge { limit },
+            SendError::Failed(error) => {
+                self.link.end();
+                Fault::Connection(error).into()
+            }
+            // Each command finds an idle connection and has a statement of it, so none of these comes.
+            SendError::Busy | SendError::ForeignStatement | SendError::TlsNotRequested => {
+                self.link.end();
+                Error::Closed
+            }
+        }
+    }
+}

@@ -6,6 +6,7 @@
 mod http_async;
 mod lawful;
 mod memory;
+mod mysql_async;
 mod net_async;
 mod pool_async;
 mod runtime;
@@ -14,6 +15,7 @@ mod tls_async;
 
 fn main() {
     http_async::run();
+    mysql_async::run();
     net_async::run();
     pool_async::run();
     secure_random::run();

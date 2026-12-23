@@ -1,0 +1,74 @@
+#![dialect(Rust)]
+
+//! The typed reading of a value.
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__mysql::Value;
+
+/// A type a value of a row can be read as, by `Row::get`.
+pub trait FromValue: Sized {
+    /// Reads `value`, or says why it is none of this type.
+    fn from_value(value: &Value) -> Result<Self, ValueError>;
+}
+
+impl FromValue for Value {
+    fn from_value(value: &Value) -> Result<Value, ValueError> {
+        Ok(value.clone())
+    }
+}
+
+/// Why a value is none of the type asked for. It does not hold the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ValueError {
+    /// It is `NULL`, which only an `Option` takes.
+    Null,
+    /// The column has values of another kind.
+    WrongKind,
+    /// It is a number that the type cannot hold.
+    OutOfRange,
+}
+
+impl fmt::Display for ValueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            ValueError::Null => "is NULL",
+            ValueError::WrongKind => "is of another kind",
+            ValueError::OutOfRange => "is out of the range of the type",
+        };
+        write!(f, "{}", text)
+    }
+}
+
+/// Why a column was not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReadError {
+    /// The row has no column at this index.
+    NoColumn {
+        /// The index, counted from 0.
+        index: usize,
+    },
+    /// The row has no column of this name.
+    UnknownName,
+    /// More than one column has this name. `AS` gives them names of their own.
+    AmbiguousName,
+    /// The value is none of the type asked for.
+    Value {
+        /// The index of its column, counted from 0.
+        index: usize,
+        /// Why.
+        error: ValueError,
+    },
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ReadError::NoColumn { index } => write!(f, "the row has no column {}", index),
+            ReadError::UnknownName => write!(f, "the row has no column of this name"),
+            ReadError::AmbiguousName => write!(f, "more than one column has this name"),
+            ReadError::Value { index, error } => write!(f, "the value of the column {} {}", index, error),
+        }
+    }
+}

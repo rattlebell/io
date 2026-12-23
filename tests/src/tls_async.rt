@@ -1,4 +1,3 @@
-mod certificates;
 mod dropping;
 mod endings;
 mod exchanges;
@@ -7,8 +6,11 @@ mod harness;
 mod keys;
 mod pem;
 mod roots;
-mod server;
 mod sockets;
+
+// The tests of a package that speaks TLS to its server use them too.
+pub mod certificates;
+pub mod server;
 
 pub fn run() {
     pem::run();

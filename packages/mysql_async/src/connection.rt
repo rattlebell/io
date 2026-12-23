@@ -1,0 +1,75 @@
+#![dialect(Rust)]
+
+//! A session with a connection of its own.
+
+use std::ops::{Deref, DerefMut};
+
+use rattlebell__net_async::Socket;
+
+use crate::error::Error;
+use crate::login::Accepted;
+use crate::session::Session;
+
+/// A connection to a server, whose login is over and whose session is in the known state. It is a `Session`.
+///
+/// `close` is the orderly end. A connection that drops without it closes its socket, and the server rolls back and
+/// releases what it held.
+///
+/// It holds the secrets of its connection, so it has no `Debug`, no comparison, and no `Hash`.
+pub struct Connection<S> {
+    session: Session<S>,
+    accepted: Accepted,
+}
+
+impl<S: Socket> Connection<S> {
+    pub(crate) fn new(session: Session<S>, accepted: Accepted) -> Connection<S> {
+        Connection { session, accepted }
+    }
+
+    /// The version of the server, such as `8.4.3` or `11.4.4-MariaDB`.
+    pub fn server_version(&self) -> &str {
+        &self.accepted.server_version
+    }
+
+    /// The number the server gave the connection, which `KILL` takes.
+    pub fn connection_id(&self) -> u32 {
+        self.accepted.connection_id
+    }
+
+    /// Asks the server for a sign of life.
+    #[unconfined]
+    pub async fn ping(&mut self) -> Result<(), Error> {
+        self.session.ping().await
+    }
+
+    /// Puts the session into the state it had after the login: an open transaction is rolled back, and named locks,
+    /// variables, temporary tables, prepared statements, and `Session::set_answer_timeout` are gone. A pool does it by
+    /// itself.
+    ///
+    /// The one thing that nothing takes back is a `USE`: where the session has another database than after the login,
+    /// this is `Error::DatabaseChanged` and the connection has ended.
+    #[unconfined]
+    pub async fn reset(&mut self) -> Result<(), Error> {
+        self.session.reset().await
+    }
+
+    /// Ends the connection in the way the server expects, within the answer timeout.
+    #[unconfined]
+    pub async fn close(self) {
+        self.session.close().await;
+    }
+}
+
+impl<S> Deref for Connection<S> {
+    type Target = Session<S>;
+
+    fn deref(&self) -> &Session<S> {
+        &self.session
+    }
+}
+
+impl<S> DerefMut for Connection<S> {
+    fn deref_mut(&mut self) -> &mut Session<S> {
+        &mut self.session
+    }
+}

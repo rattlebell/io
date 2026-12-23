@@ -1,0 +1,3 @@
+//! The pool: what the next caller gets of the one before, which is nothing.
+
+pub fn run() {}

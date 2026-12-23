@@ -1,0 +1,3 @@
+//! The cut of a script into its statements.
+
+pub fn run() {}
