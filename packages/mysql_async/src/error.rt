@@ -100,7 +100,8 @@ pub enum WarningLevel {
 pub enum Error {
     /// The server refused the statement or gave it up.
     Server(ServerError),
-    /// The server ended the connection with this error, or refused to take back what a dropped guard left behind.
+    /// The server ended the connection with this error, as with 1153 for a statement above its `max_allowed_packet`, or
+    /// refused to take back what a dropped guard left behind.
     EndedByServer(ServerError),
     /// The server sent what is not the protocol, or a part of it that is always refused, such as the request for a
     /// file of this machine.
@@ -169,7 +170,7 @@ pub enum ConnectError {
     /// The settings demand TLS, and the server offers none, or someone on the way hides that it does.
     TlsUnavailable,
     /// The server asks for the password itself, the connection has no TLS, and `Settings::server_key` is
-    /// `ServerKey::Unused`. A login over TLS works, and so does each one after it until the server starts again.
+    /// `ServerKey::Unused`.
     PasswordNeedsTls,
     /// The password could not be encrypted under the key the server gave, or under the one of the settings.
     ServerKey(ServerKeyError),

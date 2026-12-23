@@ -39,7 +39,8 @@ pub struct Settings {
     /// How the password goes to a server that asks for it over a connection without TLS.
     pub server_key: ServerKey,
     /// How long `Client::connect` may take in all: the lookup, the connection, TLS, the login, and the first
-    /// statements. `Duration::MAX` waits for ever.
+    /// statements. `Duration::MAX` waits for ever. In a `Pool` the reset and the sign of life of a connection have as
+    /// long.
     pub connect_timeout: Duration,
     /// How long the server may take for each packet of an answer, and to take each command. A connection that waited
     /// longer is ended. `Duration::MAX` waits for ever. `Session::set_answer_timeout` changes it for one session.
@@ -52,12 +53,15 @@ pub struct Settings {
     /// The most memory the rows of one call may take where they are collected, as by `Session::fetch_all`.
     /// `Session::stream` holds one row at a time and has no such bound.
     pub max_result_bytes: usize,
+    /// How long a connection may lie idle in a `Pool` before the call that takes it asks the server for a sign of life
+    /// first, which costs that call a round trip. With 0 each idle connection is asked.
+    pub ping_after: Duration,
 }
 
 impl Settings {
     /// The server `host` on the port 3306 with a login as `user`, which has no password and no database. TLS is
     /// demanded, and the roots of the system judge the server. 10 seconds to connect, 60 for an answer, 100 prepared
-    /// statements, packets of 64 MiB, and collected results of 256 MiB.
+    /// statements, packets of 64 MiB, collected results of 256 MiB, and a sign of life after 30 idle seconds.
     pub fn new(host: &str, user: &str) -> Settings {
         Settings {
             host: String::from(host),
@@ -73,6 +77,7 @@ impl Settings {
             statement_cache: 100,
             max_packet_bytes: 64 * 1024 * 1024,
             max_result_bytes: 256 * 1024 * 1024,
+            ping_after: Duration::from_secs(30),
         }
     }
 }
@@ -125,8 +130,9 @@ pub enum Trust {
     Anchors(Vec<TrustAnchor>),
 }
 
-/// The RSA key a password is encrypted under for a server that asks for it without TLS, as `caching_sha2_password` does
-/// at the first login of an account since the start of the server. Over TLS it is not used.
+/// The RSA key a password is encrypted under for a server that asks for it without TLS, as `caching_sha2_password` does:
+/// in MySQL at the first login of an account since the start of the server, and in MariaDB at every one. Over TLS it is
+/// not used.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ServerKey {
     /// None: such a login is refused by `ConnectError::PasswordNeedsTls`.

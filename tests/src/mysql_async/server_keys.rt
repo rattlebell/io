@@ -280,7 +280,8 @@ fn packets_with_wrong_numbers() {
             // A packet that comes before the client has said its own takes the number of that one.
             for behind in [ok(0), key_packet(KEY_2048.pem)] {
                 let server = Server::plain();
-                let answers = vec![FULL_PATH.to_vec(), behind];
+                // With the OK as its last packet, the server would take what comes next for a command.
+                let answers = vec![FULL_PATH.to_vec(), behind, vec![]];
                 server.takes_login(move |before, _| if before == 0 { answers.clone() } else { vec![] });
                 let result = try_connect(&handle, &server, settings(key.clone())).await;
                 assert!(is_out_of_order(&result), "{:?}", result);

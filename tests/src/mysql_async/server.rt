@@ -45,6 +45,8 @@ pub enum Answer {
     Raw(Vec<Vec<u8>>),
     /// This one, once the test calls `Server::release`.
     Held(Box<Answer>),
+    /// This one, and the end of the connection behind it.
+    Last(Box<Answer>),
     /// Nothing, for ever.
     Silence,
     /// The end of the connection, without a word.
@@ -117,7 +119,7 @@ impl Server {
         self.with().capacity = capacity;
     }
 
-    /// Answers the statement `sql` with `answer` from now on.
+    /// Answers the statement `sql` with `answer` from now on, and so each other command by its name, `ping` or `reset`.
     pub fn answers(&self, sql: &str, answer: Answer) {
         self.with().answers.insert(String::from(sql), answer);
     }
@@ -128,7 +130,8 @@ impl Server {
     }
 
     /// What it got since the last call: `query`, `prepare`, and `execute` with the statement, `forget` with the
-    /// statement that was closed, `ping`, `reset`, `quit`, and `end` for the end of the connection.
+    /// statement that was closed, `ping`, `reset`, `quit`, and `end` for the end of the connection. Behind a statement
+    /// on a savepoint that is not set stands `unknown savepoint`.
     pub fn take_log(&self) -> Vec<String> {
         std::mem::take(&mut self.with().log)
     }
@@ -244,12 +247,20 @@ struct Session {
     next_statement: u32,
     /// The bits of the transaction.
     status: u16,
+    /// The names of those that are set, in their order.
+    savepoints: Vec<String>,
     database: &'static str,
 }
 
 impl Session {
     fn new() -> Session {
-        Session { statements: HashMap::new(), next_statement: 1, status: 0, database: "shop" }
+        Session {
+            statements: HashMap::new(),
+            next_statement: 1,
+            status: 0,
+            savepoints: Vec::new(),
+            database: "shop",
+        }
     }
 
     /// Answers one command, and gives whether the connection goes on.
@@ -263,13 +274,9 @@ impl Session {
             }
             0x03 => {
                 let sql = String::from_utf8(body.to_vec()).unwrap();
-                server.note(format!("query {}", sql));
-                return self.run(server, wire, &sql, false).await;
+                return self.run(server, wire, format!("query {}", sql), &sql, false).await;
             }
-            0x0e => {
-                server.note(String::from("ping"));
-                wire.send(&[ok(self.status)]).await;
-            }
+            0x0e => return self.run(server, wire, String::from("ping"), "ping", false).await,
             0x16 => {
                 let sql = String::from_utf8(body.to_vec()).unwrap();
                 server.note(format!("prepare {}", sql));
@@ -277,20 +284,18 @@ impl Session {
             }
             0x17 => {
                 let sql = self.statements[&number()].clone();
-                server.note(format!("execute {}", sql));
                 // Behind the number of the statement, a byte of flags, and a count that is always 1.
                 server.with().values = body[9..].to_vec();
-                return self.run(server, wire, &sql, true).await;
+                return self.run(server, wire, format!("execute {}", sql), &sql, true).await;
             }
             0x19 => {
                 let sql = self.statements.remove(&number()).unwrap();
                 server.note(format!("forget {}", sql));
             }
             0x1f => {
-                server.note(String::from("reset"));
                 // The database stays, as it does at a real server.
                 *self = Session { database: self.database, next_statement: self.next_statement, ..Session::new() };
-                wire.send(&[ok(self.status)]).await;
+                return self.run(server, wire, String::from("reset"), "reset", false).await;
             }
             code => panic!("the command {:#04x}", code),
         }
@@ -319,12 +324,26 @@ impl Session {
         true
     }
 
-    async fn run(&mut self, server: &Server, wire: &mut Wire, sql: &str, is_binary: bool) -> bool {
-        let scripted = server.with().answers.get(sql).cloned();
+    /// Answers the statement or the command `sql`, for which the log gets `line`.
+    async fn run(&mut self, server: &Server, wire: &mut Wire, line: String, sql: &str, is_binary: bool) -> bool {
+        // Under one lock, so that a test that has seen the line can set the answer to the next one.
+        let scripted = {
+            let mut shared = server.with();
+            shared.log.push(line);
+            shared.answers.get(sql).cloned()
+        };
         let mut answer = scripted.unwrap_or_else(|| self.known_answer(sql));
         if let Answer::Held(held) = answer {
             server.gate.acquire().await.unwrap().forget();
             answer = *held;
+        }
+        let mut goes_on = true;
+        if let Answer::Last(last) = answer {
+            goes_on = false;
+            answer = *last;
+        }
+        if let Answer::Fails(1305, ..) = answer {
+            server.note(String::from("unknown savepoint"));
         }
         match answer {
             Answer::Silence => std::future::pending().await,
@@ -333,7 +352,7 @@ impl Session {
                 self.follow(sql, &answer);
                 let payloads = self.payloads(&answer, is_binary, 0);
                 wire.send(&payloads).await;
-                true
+                goes_on
             }
         }
     }
@@ -343,6 +362,8 @@ impl Session {
             Answer::Rows(vec!["DATABASE()"], vec![vec![Value::from(self.database)]])
         } else if sql.starts_with("SELECT GET_LOCK") {
             Answer::Rows(vec!["lock"], vec![vec![Value::Int(1)]])
+        } else if savepoint_in(sql).is_some_and(|name| !self.savepoints.iter().any(|set| set == name)) {
+            Answer::Fails(1305, "42000", "SAVEPOINT does not exist")
         } else {
             Answer::Done(0, 0, 0)
         }
@@ -361,6 +382,16 @@ impl Session {
         };
         if sql == "USE other" {
             self.database = "other";
+        }
+        let place_of = |name: &str| self.savepoints.iter().position(|set| set == name);
+        if self.status == 0 {
+            self.savepoints.clear();
+        } else if let (Some(name), false) = (sql.strip_prefix("SAVEPOINT "), matches!(answer, Answer::Fails(..))) {
+            self.savepoints.retain(|set| set != name);
+            self.savepoints.push(String::from(name));
+        } else if let Some(place) = savepoint_in(sql).and_then(place_of) {
+            // A rollback keeps the savepoint itself, and a release does not.
+            self.savepoints.truncate(place + usize::from(sql.starts_with("ROLLBACK")));
         }
     }
 
@@ -393,7 +424,7 @@ impl Session {
                 payloads
             }
             Answer::Raw(payloads) => payloads.clone(),
-            Answer::Held(_) | Answer::Silence | Answer::Hangup => Vec::new(),
+            Answer::Held(_) | Answer::Last(_) | Answer::Silence | Answer::Hangup => Vec::new(),
         }
     }
 }
@@ -488,6 +519,11 @@ impl Wire {
         self.stream = Stream::Tls(Box::new(server));
         Some(())
     }
+}
+
+/// The savepoint a statement rolls back to or releases.
+fn savepoint_in(sql: &str) -> Option<&str> {
+    sql.strip_prefix("ROLLBACK TO SAVEPOINT ").or_else(|| sql.strip_prefix("RELEASE SAVEPOINT "))
 }
 
 /// The payload of an OK that changed nothing.

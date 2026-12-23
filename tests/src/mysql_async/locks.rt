@@ -1,3 +1,196 @@
 //! Named locks, and what their drop leaves behind.
 
-pub fn run() {}
+use std::time::Duration;
+
+use rattlebell__mysql_async::{Connection, Error, Value};
+
+use super::dropping::run_for;
+use super::server::{error, Answer, Server};
+use crate::memory::MemorySocket;
+use crate::runtime::{poll_once, run_on_runtime, within_patience};
+
+/// The statements for the lock `it's` with a wait of 3 seconds. Its name goes in hexadecimal digits.
+const ASK: &str = "SELECT GET_LOCK(_utf8mb4 x'69742773', 3)";
+const RELEASE: &str = "DO RELEASE_LOCK(_utf8mb4 x'69742773')";
+const WAIT: Duration = Duration::from_secs(3);
+
+pub fn run() {
+    ends();
+    waits();
+    refusals();
+    transaction_under_a_lock();
+    calls_dropped_anywhere();
+    lock_that_comes_after_the_drop();
+    longer_than_an_answer();
+}
+
+fn ends() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        let mut connection = server.connect(&handle).await;
+        for is_dropped in [false, true] {
+            let mut lock = connection.lock("it's", WAIT).await.unwrap().unwrap();
+            lock.run_text("INSERT").await.unwrap();
+            if is_dropped {
+                drop(lock);
+            } else {
+                lock.release().await.unwrap();
+            }
+            connection.run_text("SELECT 1").await.unwrap();
+            let expected = [ASK, "INSERT", RELEASE, "SELECT 1"].map(|sql| format!("query {}", sql));
+            assert_eq!(server.take_log(), expected);
+        }
+        // Nested, each is given back once.
+        let mut outer = connection.lock("it's", WAIT).await.unwrap().unwrap();
+        outer.lock("it's", WAIT).await.unwrap().unwrap().release().await.unwrap();
+        outer.release().await.unwrap();
+        let expected = [ASK, ASK, RELEASE, RELEASE].map(|sql| format!("query {}", sql));
+        assert_eq!(server.take_log(), expected);
+    });
+}
+
+/// The server counts whole seconds, so a part of one counts as one.
+fn waits() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        let mut connection = server.connect(&handle).await;
+        for (wait, seconds) in [
+            (Duration::ZERO, 0),
+            (Duration::from_nanos(1), 1),
+            (Duration::from_millis(2001), 3),
+            (Duration::MAX, 31_536_000),
+        ] {
+            connection.lock("a", wait).await.unwrap().unwrap().release().await.unwrap();
+            assert_eq!(server.take_log()[0], format!("query SELECT GET_LOCK(_utf8mb4 x'61', {})", seconds));
+        }
+    });
+}
+
+/// No answer but a 1 gives a lock, and then none is given back.
+fn refusals() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        let row = |value| Answer::Rows(vec!["lock"], vec![vec![value]]);
+        let mut connection = server.connect(&handle).await;
+        server.answers(ASK, row(Value::Int(0)));
+        assert!(connection.lock("it's", WAIT).await.unwrap().is_none());
+        server.answers(ASK, row(Value::Null));
+        assert!(matches!(connection.lock("it's", WAIT).await, Err(Error::LockRefused)));
+        server.answers(ASK, Answer::Fails(3057, "42000", "Incorrect user-level lock name"));
+        assert!(matches!(connection.lock("it's", WAIT).await, Err(Error::Server(error)) if error.code == 3057));
+        connection.ping().await.unwrap();
+        // A later row that looks like that of a lock is none.
+        server.answers("SELECT 1", row(Value::Int(1)));
+        assert!(poll_once(connection.run_text("SELECT 1")).await.is_none());
+        connection.ping().await.unwrap();
+        assert!(!server.take_log().contains(&format!("query {}", RELEASE)));
+
+        let two_columns = Answer::Rows(vec!["a", "b"], vec![vec![Value::Int(1); 2]]);
+        for answer in [row(Value::Int(2)), row(Value::from("1")), two_columns] {
+            let mut connection = server.connect(&handle).await;
+            server.answers(ASK, answer);
+            assert!(matches!(connection.lock("it's", WAIT).await, Err(Error::Protocol(_))));
+            assert!(matches!(connection.ping().await, Err(Error::Closed)));
+        }
+    });
+}
+
+/// The work under a lock is taken back before anyone else gets the lock.
+fn transaction_under_a_lock() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        let mut connection = server.connect(&handle).await;
+        for is_released in [true, false] {
+            let mut lock = connection.lock("it's", WAIT).await.unwrap().unwrap();
+            let mut transaction = lock.begin().await.unwrap();
+            server.answers("INSERT", Answer::Held(Box::new(Answer::Done(1, 0, 0))));
+            // Its answer is due when both guards go.
+            assert!(poll_once(transaction.run_text("INSERT")).await.is_none());
+            drop(transaction);
+            if is_released {
+                server.wait_for(&handle, "query INSERT").await;
+                server.release();
+                lock.release().await.unwrap();
+            } else {
+                drop(lock);
+                server.release();
+            }
+            connection.ping().await.unwrap();
+            let expected = [ASK, "START TRANSACTION", "INSERT", "ROLLBACK", RELEASE];
+            let expected = expected.map(|sql| format!("query {}", sql));
+            let log = server.take_log();
+            assert!(log[..5] == expected && log[5] == "ping", "{:?}", log);
+        }
+        let mut lock = connection.lock("it's", WAIT).await.unwrap().unwrap();
+        lock.begin().await.unwrap().commit().await.unwrap();
+        lock.release().await.unwrap();
+        assert!(server.take_log().contains(&String::from("query COMMIT")));
+    });
+}
+
+/// A lock that was given is given back once, wherever the work under it was dropped.
+fn calls_dropped_anywhere() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        server.holds(30);
+        let mut connection = server.connect(&handle).await;
+        for turns in 0.. {
+            let ended = run_for(turns, work_under_a_lock(&mut connection)).await;
+            within_patience(&handle, "the next answer", connection.run_text("SELECT 1")).await.unwrap();
+            let log = server.take_log();
+            let count = |wanted: &str| log.iter().filter(|line| line.ends_with(wanted)).count();
+            assert_eq!(count(ASK), count(RELEASE), "{:?}", log);
+            assert_eq!(log.last().unwrap(), "query SELECT 1");
+            if ended.is_some() {
+                break;
+            }
+        }
+    });
+}
+
+async fn work_under_a_lock(connection: &mut Connection<MemorySocket>) {
+    let mut lock = connection.lock("it's", WAIT).await.unwrap().unwrap();
+    lock.begin().await.unwrap().commit().await.unwrap();
+    lock.release().await.unwrap();
+}
+
+/// The server gives the lock to a call that is gone, or does not give it.
+fn lock_that_comes_after_the_drop() {
+    run_on_runtime(|handle| async move {
+        let row = |value| Answer::Rows(vec!["lock"], vec![vec![value]]);
+        let refused = Answer::Raw(vec![error(3058, "HY000", "Deadlock found when trying to get user-level lock")]);
+        for (answer, is_given) in
+            [(row(Value::Int(1)), true), (row(Value::Int(0)), false), (row(Value::Null), false), (refused, false)]
+        {
+            let server = Server::new();
+            server.answers(ASK, Answer::Held(Box::new(answer)));
+            let mut connection = server.connect(&handle).await;
+            assert!(poll_once(connection.lock("it's", WAIT)).await.is_none());
+            server.wait_for(&handle, &format!("query {}", ASK)).await;
+            server.release();
+            connection.ping().await.unwrap();
+            assert_eq!(server.take_log().contains(&format!("query {}", RELEASE)), is_given);
+        }
+    });
+}
+
+/// The answer to a lock has the wait of the lock beside the answer timeout.
+fn longer_than_an_answer() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        server.answers(ASK, Answer::Held(Box::new(Answer::Rows(vec!["lock"], vec![vec![Value::Int(1)]]))));
+        let mut connection = server.connect(&handle).await;
+        connection.set_answer_timeout(Duration::from_millis(1));
+        let waiting = async {
+            beasync::time::sleep(&handle, Duration::from_millis(50)).await;
+            server.release();
+        };
+        let (lock, ()) = beasync::join(connection.lock("it's", WAIT), waiting).await;
+        assert!(lock.unwrap().is_some());
+
+        server.answers("SELECT GET_LOCK(_utf8mb4 x'61', 0)", Answer::Silence);
+        let mut connection = server.connect(&handle).await;
+        connection.set_answer_timeout(Duration::from_millis(50));
+        assert!(matches!(connection.lock("a", Duration::ZERO).await, Err(Error::TimedOut)));
+    });
+}

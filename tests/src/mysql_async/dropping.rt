@@ -142,7 +142,7 @@ fn rows_of(number: i64) -> Answer {
 }
 
 /// Polls `call` until the other tasks had `turns` turns, and drops it then. It gives the output where there was one.
-async fn run_for<F: Future>(turns: usize, call: F) -> Option<F::Output> {
+pub async fn run_for<F: Future>(turns: usize, call: F) -> Option<F::Output> {
     let waiting = async {
         for _ in 0..turns {
             yield_now().await;

@@ -17,6 +17,10 @@ use crate::protocol::Protocol;
 /// How many bytes one read of the socket takes at most.
 const READ_MAX: usize = 16 * 1024;
 
+/// The error for a command above `max_allowed_packet` of the server, which reads no more after it and closes the
+/// connection.
+const PACKET_TOO_LARGE: u16 = 1153;
+
 /// One connection to a server.
 pub struct Link<S> {
     handle: Handle,
@@ -104,7 +108,12 @@ impl<S: Socket> Link<S> {
         if self.is_ended {
             return Err(Fault::Closed);
         }
-        let result = self.receive_event(most).await;
+        let result = match self.receive_event(most).await {
+            Ok(Event::Failed(error)) if error.code == PACKET_TOO_LARGE => {
+                Err(Fault::Connection(ConnectionError::ClosedByServer(error)))
+            }
+            result => result,
+        };
         self.is_ended = result.is_err();
         result
     }

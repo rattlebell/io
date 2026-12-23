@@ -40,6 +40,7 @@ pub struct Client<C> {
     tls: Option<(ClientConfig, ServerName)>,
     connect_timeout: Duration,
     bounds: Bounds,
+    ping_after: Duration,
 }
 
 impl<C: Connector> Client<C> {
@@ -74,7 +75,20 @@ impl<C: Connector> Client<C> {
                 statement_cache: settings.statement_cache,
                 max_result_bytes: settings.max_result_bytes,
             },
+            ping_after: settings.ping_after,
         })
+    }
+
+    pub(crate) fn handle(&self) -> &Handle {
+        &self.handle
+    }
+
+    pub(crate) fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    pub(crate) fn ping_after(&self) -> Duration {
+        self.ping_after
     }
 
     /// Opens a connection within `Settings::connect_timeout`, logs in, and puts the session into the known state.

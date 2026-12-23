@@ -158,8 +158,8 @@ fn refusals() {
 
 fn hostile_logins() {
     run_on_runtime(|handle| async move {
-        // Bytes before TLS, which may be those of someone on the way. The ones that come after the greeting was read are
-        // no record of TLS.
+        // Bytes before TLS, which may be those of someone on the way. The ones that come after the greeting was read
+        // are no record of TLS.
         for mode in [SslMode::Preferred, SslMode::Verified] {
             let server = Server::new();
             server.sends_behind_greeting(&[7, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0]);

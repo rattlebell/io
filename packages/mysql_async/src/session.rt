@@ -4,7 +4,7 @@
 
 use std::future::Future;
 use std::pin::pin;
-use std::task::{Context, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use beasync::time::timeout;
@@ -40,6 +40,8 @@ pub struct Session<S> {
     bounds: Bounds,
     /// The database of the login.
     database: Option<String>,
+    /// What ended the connection in the drop of a guard, which could tell nobody.
+    untold: Option<Error>,
 }
 
 /// What the settings give a session, and a reset gives it again.
@@ -62,6 +64,7 @@ impl<S: Socket> Session<S> {
             answer_timeout: bounds.answer_timeout,
             bounds,
             database: None,
+            untold: None,
         }
     }
 
@@ -139,9 +142,7 @@ impl<S: Socket> Session<S> {
     /// timeout together.
     #[unconfined]
     pub(crate) async fn settle(&mut self) -> Result<(), Error> {
-        if self.link.is_ended() {
-            return Err(Error::Closed);
-        }
+        self.check_link()?;
         if self.link.is_idle() && self.ledger.is_clear() {
             return Ok(());
         }
@@ -156,11 +157,22 @@ impl<S: Socket> Session<S> {
     }
 
     /// Settles as far as that goes at once, for the drop of a guard, which cannot wait. The rest is left to the next
-    /// `settle`.
+    /// `settle`, and so is the error that ended the connection.
     #[unconfined]
     pub(crate) fn settle_at_once(&mut self) {
-        let settling = pin!(self.settle());
-        let _ = settling.poll(&mut Context::from_waker(Waker::noop()));
+        let polled = pin!(self.settle()).poll(&mut Context::from_waker(Waker::noop()));
+        if let Poll::Ready(Err(error)) = polled {
+            self.untold = Some(error);
+        }
+    }
+
+    /// Refuses a connection that has ended. The first call after a drop that saw the end gets its reason.
+    #[unconfined]
+    fn check_link(&mut self) -> Result<(), Error> {
+        if self.link.is_ended() {
+            return Err(self.untold.take().unwrap_or(Error::Closed));
+        }
+        Ok(())
     }
 
     /// Starts a command, once nothing is owed any more and where the transaction it belongs to still stands.
@@ -216,8 +228,9 @@ impl<S: Socket> Session<S> {
         Error::Protocol(ProtocolError::UnexpectedPacket)
     }
 
+    /// Starts a command at once, on a session that is settled, whatever became of the transaction.
     #[unconfined]
-    fn start_unchecked<F>(&mut self, command: F) -> Result<(), Error>
+    pub(crate) fn start_unchecked<F>(&mut self, command: F) -> Result<(), Error>
     where
         F: FnOnce(&mut Connection) -> Result<(), SendError>,
     {
@@ -290,9 +303,7 @@ impl<S: Socket> Session<S> {
 
     #[unconfined]
     async fn read_rest_in_time(&mut self) -> Result<(), Error> {
-        if self.link.is_ended() {
-            return Err(Error::Closed);
-        }
+        self.check_link()?;
         let handle = self.handle.clone();
         match timeout(&handle, self.answer_timeout, self.read_rest()).await {
             Ok(result) => result,
@@ -317,6 +328,7 @@ impl<S: Socket> Session<S> {
                         return Err(Error::EndedByServer(error.into()));
                     }
                 }
+                Event::Row(values) => self.ledger.judge_row(&values),
                 // Nobody has it, so nobody would ever close it.
                 Event::Prepared(statement) => self.start_unchecked(|machine| machine.close_statement(&statement))?,
                 _ => {}

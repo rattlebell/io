@@ -80,8 +80,11 @@ fn unlike_the_client() {
 }
 
 fn without_statements() {
-    for script in ["", " \t\r\n\x0b\x0c", ";", " ; ;\n; ", "-- a", "--", "# a", "/* a */", "/*+ a */;", "/**/;#\n;--\n"] {
-        check(script, &[]);
+    for blanks in ["", " \t\r\n\x0b\x0c", ";", " ; ;\n; "] {
+        check(blanks, &[]);
+    }
+    for comments in ["-- a", "--", "# a", "/* a */", "/*+ a */;", "/**/;#\n;--\n"] {
+        check(comments, &[]);
     }
     check("DELIMITER //", &[]);
     check("DELIMITER //\n//", &[]);

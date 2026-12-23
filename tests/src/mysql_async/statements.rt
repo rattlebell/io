@@ -91,6 +91,12 @@ fn errors_of_the_server() {
         // The statement that failed to prepare is not kept.
         assert!(connection.execute("SELEC", &[]).await.is_err());
         assert_eq!(server.take_log().iter().filter(|line| *line == "prepare SELEC").count(), 2);
+
+        // The server reads no more after this one, whether or not its end of the connection has come yet.
+        server.answers("INSERT 3", Answer::Fails(1153, "08S01", "Got a packet bigger than allowed"));
+        let result = connection.run_text("INSERT 3").await;
+        assert!(matches!(result, Err(Error::EndedByServer(error)) if error.code == 1153));
+        assert!(matches!(connection.ping().await, Err(Error::Closed)));
     });
 }
 
