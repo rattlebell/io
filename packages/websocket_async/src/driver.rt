@@ -146,7 +146,12 @@ impl<R: Side, S: Socket> Driver<R, S> {
                 protocol::Message::Binary(bytes) => {
                     self.shared.update(|traffic| traffic.deliver(Message::Binary(bytes)));
                 }
-                protocol::Message::Ping(_) => self.shared.update(Traffic::owe_reply),
+                protocol::Message::Ping(_) => {
+                    self.shared.update(Traffic::owe_reply);
+                    // The writing side has a turn, so each of several Pings in `bytes` gets its Pong. Where the peer
+                    // takes none, one is due at most, that of the latest Ping (RFC 6455, section 5.5.3).
+                    yield_now().await;
+                }
                 protocol::Message::Pong(_) => {}
                 protocol::Message::Close(reason) => {
                     self.shared.update(|traffic| traffic.end_by_peer(Ending::ByPeer(reason)));

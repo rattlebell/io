@@ -10,11 +10,15 @@ use beasync::{join, Handle};
 use rattlebell__http_async::Answer;
 use rattlebell__net_async::{write_all, Socket};
 use rattlebell__websocket::ServerHandshake;
-use rattlebell__websocket_async::{accept, connect_over, Connection, Deadlines, Origins, Policy, Request, Settings};
+use rattlebell__websocket_async::{
+    accept, connect_over, Connection, Deadlines, Ending, Limits, Message, Origins, Policy, Receiver, Request, Sender,
+    Settings,
+};
 
 use crate::http_async::server::harness::{far_deadlines as far_http_deadlines, serve_one, with_deadlines, with_state};
 use crate::memory::{pair, MemorySocket};
 use crate::runtime::{patience, read_more, within_patience};
+use crate::tls_async::harness::sample;
 
 pub use crate::http_async::server::harness::Stream;
 
@@ -22,6 +26,9 @@ rattlebell__net_async::beasync_connector!(Connecting, Stream);
 
 /// Room for all that a test sends, so that no side waits for the other to read.
 pub const ROOMY: usize = 1 << 20;
+
+/// Less room than any message of `jam` needs.
+pub const NARROW: usize = 64;
 
 /// The first byte of a frame: its end of a message and its kind.
 pub const TEXT: u8 = 0x81;
@@ -97,6 +104,67 @@ pub async fn accepted<S: Socket>(handle: &Handle, socket: S, policy: Policy) -> 
     });
     serve_one(handle, with_deadlines(far_http_deadlines()), socket, handler);
     within_patience(handle, "the connection", opening.recv()).await.unwrap()
+}
+
+/// Sends each message back, until either side ends the connection.
+pub async fn echo(connection: Connection) {
+    let (sender, mut receiver) = connection.split();
+    while let Ok(message) = receiver.receive().await {
+        if sender.send(message).await.is_err() {
+            return;
+        }
+    }
+}
+
+pub async fn next(handle: &Handle, receiver: &mut Receiver) -> Result<Message, Ending> {
+    within_patience(handle, "a message or the end", receiver.receive()).await
+}
+
+pub fn text(content: &str) -> Message {
+    Message::Text(String::from(content))
+}
+
+/// One side of a connection, and the peer that plays the other.
+pub struct Side {
+    pub is_server: bool,
+    pub sender: Sender,
+    pub receiver: Receiver,
+    pub peer: Peer,
+}
+
+/// A server and a client, each on a connection of its own whose sockets hold `capacity` bytes in each direction.
+pub async fn both_sides(handle: &Handle, capacity: usize, settings: Settings) -> [Side; 2] {
+    let server = one_side(handle, true, capacity, settings).await;
+    [server, one_side(handle, false, capacity, settings).await]
+}
+
+/// One of them alone, for a test whose deadlines run from the start of the connection on.
+pub async fn one_side(handle: &Handle, is_server: bool, capacity: usize, settings: Settings) -> Side {
+    let (connection, peer) = if is_server {
+        server_side(handle, capacity, settings).await
+    } else {
+        client_side(handle, capacity, settings).await
+    };
+    let (sender, receiver) = connection.split();
+    Side { is_server, sender, receiver, peer }
+}
+
+/// `far_settings` with a queue that has room only while nothing waits in it.
+pub fn one_by_one() -> Settings {
+    Settings { limits: Limits { queue: 1, ..Limits::default() }, ..far_settings() }
+}
+
+/// What `jam` sends.
+pub fn jam_messages() -> [Vec<u8>; 2] {
+    [sample(5000), sample(6000)]
+}
+
+/// Fills a connection under `one_by_one` over `NARROW` sockets: the first message is on its way and stands still until
+/// the peer reads, and the second waits in the queue.
+pub async fn jam(handle: &Handle, sender: &Sender) {
+    for message in jam_messages() {
+        within_patience(handle, "room in the queue", sender.send(message)).await.unwrap();
+    }
 }
 
 /// A frame as the other side of the connection reads it, without its mask.
@@ -182,6 +250,14 @@ impl<S: Socket> Peer<S> {
     pub async fn expect(&mut self, head: u8, payload: &[u8]) {
         let expected = Some(Frame { head, payload: payload.to_vec() });
         assert!(self.read_frame().await == expected, "another frame than {:02x} came", head);
+    }
+
+    /// Shows that the connection is open. A Close would go out before the second Pong.
+    pub async fn expect_open(&mut self) {
+        for payload in [b"1", b"2"] {
+            self.send_frame(PING, payload).await;
+            self.expect(PONG, payload).await;
+        }
     }
 
     /// Expects the end of the connection before any other frame.

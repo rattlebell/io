@@ -14,10 +14,9 @@ use rattlebell__websocket_async::{
     Settings,
 };
 
-use super::driving::{both_sides, expect_open, jam, jam_messages, next, one_by_one, one_side, text, Side, NARROW};
 use super::harness::{
-    close_payload, connected, far_deadlines, far_settings, frame, open_policy, server_side, Peer, BINARY, CLOSE,
-    HANDSHAKE, PING, PONG, ROOMY, TEXT,
+    both_sides, close_payload, connected, far_deadlines, far_settings, frame, jam, jam_messages, next, one_by_one,
+    one_side, open_policy, server_side, text, Peer, Side, BINARY, CLOSE, HANDSHAKE, NARROW, PING, PONG, ROOMY, TEXT,
 };
 use crate::http_async::server::harness::{
     far_deadlines as far_http_deadlines, serve_scripted, with_deadlines, with_state,
@@ -116,7 +115,7 @@ async fn length_of_a_reason(handle: Handle) {
     // The length counts bytes, of which this has 124 in 62 characters.
     let too_long = "\u{e9}".repeat(62);
     assert_eq!(sender.close(reason(1000, &too_long)), Err(ReasonTooLong { length: 124 }));
-    expect_open(&mut peer).await;
+    peer.expect_open().await;
     assert_eq!(sender.close(reason(1000, &longest)), Ok(()));
     peer.expect(CLOSE, &close_payload(1000, &longest)).await;
 }
@@ -182,7 +181,7 @@ fn closes_that_cross() {
 async fn messages_behind_the_own_close(handle: Handle) {
     for mut side in both_sides(&handle, ROOMY, far_settings()).await {
         side.peer.send_frame(TEXT, b"in time").await;
-        expect_open(&mut side.peer).await;
+        side.peer.expect_open().await;
         side.sender.close(None).unwrap();
         side.peer.send_frame(TEXT, b"late").await;
         side.peer.expect(CLOSE, b"").await;
@@ -208,16 +207,16 @@ async fn last_handle(handle: Handle) {
             let Side { sender, mut receiver, mut peer, .. } = side;
             let another = sender.clone();
             drop(sender);
-            expect_open(&mut peer).await;
+            peer.expect_open().await;
             if is_sender_last {
                 drop(receiver);
-                expect_open(&mut peer).await;
+                peer.expect_open().await;
                 another.send("alone").await.unwrap();
                 peer.expect(TEXT, b"alone").await;
                 drop(another);
             } else {
                 drop(another);
-                expect_open(&mut peer).await;
+                peer.expect_open().await;
                 peer.send_frame(TEXT, b"alone").await;
                 assert_eq!(next(&handle, &mut receiver).await, Ok(text("alone")));
                 drop(receiver);
