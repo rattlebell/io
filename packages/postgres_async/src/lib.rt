@@ -38,7 +38,7 @@ pub use copying::{CopyIn, CopyOut};
 pub use database::Database;
 pub use error::{ChannelError, ColumnError, Error, OpenError, ServerError, UrlError};
 pub use pool::{Pool, PooledConnection, PoolSettings};
-pub use rattlebell__datetime::DateTime;
+pub use rattlebell__datetime::{DateTime, RangeError};
 pub use rattlebell__net_async::ConnectError;
 pub use rattlebell__pool_async::{Limits as PoolLimits, TakeError};
 pub use rattlebell__postgres::{
@@ -47,7 +47,10 @@ pub use rattlebell__postgres::{
     ProtocolErrorKind, Severity, SqlState, Timestamptz, TlsAnswerError, Value,
 };
 pub use rattlebell__secure_random::SourceError;
-pub use rattlebell__tls_async::{HandshakeError, RootsError, ServerNameError, TrustAnchor};
+pub use rattlebell__tls_async::{
+    AlertDescription, CertificateError, ChainError, ChainErrorKind, ConfigError as TlsConfigError, ExtensionFault,
+    HandshakeError, KnownExtension, MessageKind, RootsError, ServerNameError, TlsError, TrustAnchor,
+};
 pub use row::{FromValue, Row};
 pub use row_stream::RowStream;
 pub use session::Statement;
