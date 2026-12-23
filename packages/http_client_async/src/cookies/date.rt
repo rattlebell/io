@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+
+//! The lenient date of `Expires`, section 5.1.1.
+
+use rattlebell__datetime::DateTime;
+
+/// The first year a cookie may name.
+const FIRST_YEAR: u16 = 1601;
+
+const MONTHS: [&[u8; 3]; 12] =
+    [b"jan", b"feb", b"mar", b"apr", b"may", b"jun", b"jul", b"aug", b"sep", b"oct", b"nov", b"dec"];
+
+/// The instant `text` names, or `None`. A day, a month, a year, and a time are read in any order, the first token that
+/// fits each counts, and every other token, such as a weekday or a zone, is passed over.
+pub(crate) fn parse_cookie_date(text: &[u8]) -> Option<DateTime> {
+    let mut time = None;
+    let mut day = None;
+    let mut month = None;
+    let mut year = None;
+    for token in text.split(|byte| is_delimiter(*byte)) {
+        // A token serves the first field that is open and that it fits, in this order.
+        if time.is_none() {
+            time = read_time(token);
+            if time.is_some() {
+                continue;
+            }
+        }
+        if day.is_none() {
+            day = read_number(token, 1, 2);
+            if day.is_some() {
+                continue;
+            }
+        }
+        if month.is_none() {
+            month = read_month(token);
+            if month.is_some() {
+                continue;
+            }
+        }
+        if year.is_none() {
+            year = read_number(token, 2, 4);
+        }
+    }
+    let (hour, minute, second) = time?;
+    let (day, _) = day?;
+    let year = match year?.0 {
+        short @ 0..=69 => short + 2000,
+        short @ 70..=99 => short + 1900,
+        full => full,
+    };
+    if year < FIRST_YEAR {
+        return None;
+    }
+    // A day, an hour, a minute, and a second have two digits at most, so each fits `u8`.
+    DateTime::new(year, month?, day as u8, hour as u8, minute as u8, second as u8, 0).ok()
+}
+
+fn is_delimiter(byte: u8) -> bool {
+    matches!(byte, 0x09 | 0x20..=0x2f | 0x3b..=0x40 | 0x5b..=0x60 | 0x7b..=0x7e)
+}
+
+/// The hour, the minute, and the second at the start of `token`, each of one or two digits.
+fn read_time(token: &[u8]) -> Option<(u16, u16, u16)> {
+    let (hour, rest) = read_number(token, 1, 2)?;
+    let (minute, rest) = read_number(rest.strip_prefix(b":")?, 1, 2)?;
+    let (second, _) = read_number(rest.strip_prefix(b":")?, 1, 2)?;
+    Some((hour, minute, second))
+}
+
+/// The month from 1 whose three letters start `token`, in any case.
+fn read_month(token: &[u8]) -> Option<u8> {
+    let letters = token.get(..3)?;
+    let index = MONTHS.iter().position(|month| letters.eq_ignore_ascii_case(*month))?;
+    Some(index as u8 + 1)
+}
+
+/// The number at the start of `token` and what follows it, when it has `fewest` to `most` digits. `most` is 4 at the
+/// most, so the number fits.
+fn read_number(token: &[u8], fewest: usize, most: usize) -> Option<(u16, &[u8])> {
+    let count = token.iter().position(|byte| !byte.is_ascii_digit()).unwrap_or(token.len());
+    if count < fewest || count > most {
+        return None;
+    }
+    let value = token[..count].iter().fold(0, |value, digit| value * 10 + u16::from(*digit - b'0'));
+    Some((value, &token[count..]))
+}
