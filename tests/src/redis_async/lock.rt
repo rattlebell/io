@@ -1,1 +1,170 @@
-pub fn run() {}
+//! The lock: what it asks the server for, whose lock it touches, and how long it says it is held.
+
+use std::future::Future;
+use std::time::Duration;
+
+use beasync::{join, Handle};
+use rattlebell__redis_async::{Cause, Client, Error, Lock, Settings};
+
+use super::server::{Peer, Server};
+use crate::runtime::{run_on_runtime, within_patience};
+
+pub fn run() {
+    run_on_runtime(lock_that_is_free);
+    run_on_runtime(lock_someone_else_holds);
+    run_on_runtime(extension);
+    run_on_runtime(extension_of_a_lost_lock);
+    run_on_runtime(extension_after_a_break);
+    run_on_runtime(extension_that_failed);
+    run_on_runtime(release);
+    run_on_runtime(calls_that_are_not_repeated);
+    run_on_runtime(lives_at_the_edge);
+    run_on_runtime(dropped_lock);
+}
+
+fn life() -> Duration {
+    Duration::from_secs(30)
+}
+
+fn start(handle: &Handle) -> (Server, Client) {
+    Server::with_client(handle, Settings::new("127.0.0.1", 6379))
+}
+
+/// Reads the next command, answers `reply`, and gives its words. A script comes by its digest, so they are `EVALSHA`,
+/// the digest, the count of keys, the key, and the arguments.
+async fn answer(handle: &Handle, peer: &mut Peer, reply: &str) -> Vec<String> {
+    let line = within_patience(handle, "a command", peer.read_command()).await.unwrap();
+    peer.says(reply).await;
+    line.split(' ').map(String::from).collect()
+}
+
+/// The lock `job` over the next connection of `server`, and its token as the server saw it.
+async fn take(handle: &Handle, server: &Server, client: &Client) -> (Lock, String, Peer) {
+    let granting = async {
+        let mut peer = server.greet().await;
+        let words = answer(handle, &mut peer, "+OK\r\n").await;
+        (words[2].clone(), peer)
+    };
+    let (lock, (token, peer)) = join(client.lock(b"job", life()), granting).await;
+    (lock.unwrap().unwrap(), token, peer)
+}
+
+/// What `call` gives where the server answers `reply` to it, and the words of its command.
+async fn ask<T>(handle: &Handle, peer: &mut Peer, call: impl Future<Output = T>, reply: &str) -> (T, Vec<String>) {
+    join(call, answer(handle, peer, reply)).await
+}
+
+async fn lock_that_is_free(handle: Handle) {
+    let (server, client) = start(&handle);
+    let (lock, token, mut peer) = take(&handle, &server, &client).await;
+    // 128 bits in base64url.
+    assert_eq!(token.len(), 22);
+    assert!(lock.left() <= life() && lock.left() > life() / 2);
+    let (other, words) = ask(&handle, &mut peer, client.lock(b"other", life()), "+OK\r\n").await;
+    assert!(other.unwrap().is_some());
+    assert_eq!(words[..2], ["SET", "other"]);
+    assert_ne!(words[2], token);
+    assert_eq!(words[3..], ["NX", "PX", "30000"]);
+}
+
+async fn lock_someone_else_holds(handle: Handle) {
+    let (server, client) = start(&handle);
+    let (_lock, _, mut peer) = take(&handle, &server, &client).await;
+    let (second, _) = ask(&handle, &mut peer, client.lock(b"job", life()), "_\r\n").await;
+    assert!(second.unwrap().is_none());
+}
+
+async fn extension(handle: Handle) {
+    let (server, client) = start(&handle);
+    let (mut lock, token, mut peer) = take(&handle, &server, &client).await;
+    let (is_held, words) = ask(&handle, &mut peer, lock.extend(life() * 2), ":1\r\n").await;
+    assert!(is_held.unwrap());
+    assert_eq!(words[0], "EVALSHA");
+    assert_eq!(words[2..], ["1", "job", token.as_str(), "60000"]);
+    assert!(lock.left() <= life() * 2 && lock.left() > life());
+}
+
+async fn extension_of_a_lost_lock(handle: Handle) {
+    let (server, client) = start(&handle);
+    let (mut lock, _, mut peer) = take(&handle, &server, &client).await;
+    assert!(!ask(&handle, &mut peer, lock.extend(life()), ":0\r\n").await.0.unwrap());
+    assert_eq!(lock.left(), Duration::ZERO);
+}
+
+/// Twice does no harm, so it goes out again over the next connection.
+async fn extension_after_a_break(handle: Handle) {
+    let (server, client) = start(&handle);
+    let (mut lock, token, mut peer) = take(&handle, &server, &client).await;
+    let breaking = async {
+        within_patience(&handle, "a command", peer.read_command()).await.unwrap();
+        drop(peer);
+        let mut peer = server.greet().await;
+        (answer(&handle, &mut peer, ":1\r\n").await, peer)
+    };
+    let (is_held, (words, _peer)) = join(lock.extend(life()), breaking).await;
+    assert!(is_held.unwrap());
+    assert_eq!(words[3..], ["job", token.as_str(), "30000"]);
+}
+
+/// An error leaves open which expiry the server has, so only the shorter one is certain.
+async fn extension_that_failed(handle: Handle) {
+    let (server, client) = start(&handle);
+    let (mut lock, _, mut peer) = take(&handle, &server, &client).await;
+    for (asked, most) in [(life() * 2, life()), (life() / 3, life() / 3)] {
+        let (failed, _) = ask(&handle, &mut peer, lock.extend(asked), "-LOADING wait\r\n").await;
+        assert!(matches!(failed, Err(Error::Answer(_))));
+        assert!(lock.left() <= most && lock.left() > most / 2);
+    }
+}
+
+async fn release(handle: Handle) {
+    for (reply, was_held) in [(":1\r\n", true), (":0\r\n", false)] {
+        let (server, client) = start(&handle);
+        let (lock, token, mut peer) = take(&handle, &server, &client).await;
+        let (released, words) = ask(&handle, &mut peer, lock.release(), reply).await;
+        assert_eq!(released.unwrap(), was_held);
+        assert_eq!(words[2..], ["1", "job", token.as_str()]);
+    }
+}
+
+/// A second `SET` would find the lock of the first one, and a second release would say that it was lost.
+async fn calls_that_are_not_repeated(handle: Handle) {
+    let (server, client) = start(&handle);
+    let (lock, _, mut peer) = take(&handle, &server, &client).await;
+    let breaking = async {
+        within_patience(&handle, "a command", peer.read_command()).await.unwrap();
+        drop(peer);
+    };
+    let (released, ()) = join(lock.release(), breaking).await;
+    assert!(matches!(released, Err(Error::FateUnknown(Cause::Ended))));
+    let breaking = async {
+        let mut peer = server.greet().await;
+        within_patience(&handle, "a command", peer.read_command()).await.unwrap();
+        drop(peer);
+    };
+    let (locked, ()) = join(client.lock(b"job", life()), breaking).await;
+    assert!(matches!(locked, Err(Error::FateUnknown(Cause::Ended))));
+    assert_eq!(server.dials(), 2);
+}
+
+/// A server takes no expiry of zero, and one beyond its numbers is its error to answer.
+async fn lives_at_the_edge(handle: Handle) {
+    let (server, client) = start(&handle);
+    let (_lock, _, mut peer) = take(&handle, &server, &client).await;
+    let (_, words) = ask(&handle, &mut peer, client.lock(b"a", Duration::ZERO), "+OK\r\n").await;
+    assert_eq!(words[5], "1");
+    let (_, words) = ask(&handle, &mut peer, client.lock(b"b", Duration::from_micros(2900)), "+OK\r\n").await;
+    assert_eq!(words[5], "2");
+    let refusal = "-ERR value is not an integer or out of range\r\n";
+    let (locked, words) = ask(&handle, &mut peer, client.lock(b"c", Duration::MAX), refusal).await;
+    assert!(matches!(locked, Err(Error::Answer(_))));
+    assert_eq!(words[5], u64::MAX.to_string());
+}
+
+async fn dropped_lock(handle: Handle) {
+    let (server, client) = start(&handle);
+    let (lock, _, mut peer) = take(&handle, &server, &client).await;
+    drop(lock);
+    drop(client);
+    peer.is_left().await;
+}
