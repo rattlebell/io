@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use rattlebell__http_async::pace::{find_half_closed_wait, HeadWait, Pace};
+use rattlebell__http_async::pace::{decide_half_closed_wait, HeadWait, Pace};
 
 use crate::lawful;
 
@@ -149,7 +149,7 @@ fn extremes_of_a_head() {
 
 fn half_closed() {
     let left = |since_end: u64, since_taken: u64| {
-        find_half_closed_wait(ten(), seconds(since_end), seconds(since_taken))
+        decide_half_closed_wait(ten(), seconds(since_end), seconds(since_taken))
     };
     assert_eq!(left(0, 0), ten());
     // The later of the two counts: a byte taken since the end, or the end after the last byte taken.
@@ -158,8 +158,8 @@ fn half_closed() {
     assert_eq!(left(60, 0), ten());
     assert_eq!(left(10, 10), Duration::ZERO);
     assert_eq!(left(60, 11), Duration::ZERO);
-    assert_eq!(find_half_closed_wait(Duration::MAX, seconds(1), Duration::MAX), Duration::MAX - seconds(1));
-    assert_eq!(find_half_closed_wait(Duration::ZERO, Duration::ZERO, Duration::ZERO), Duration::ZERO);
+    assert_eq!(decide_half_closed_wait(Duration::MAX, seconds(1), Duration::MAX), Duration::MAX - seconds(1));
+    assert_eq!(decide_half_closed_wait(Duration::ZERO, Duration::ZERO, Duration::ZERO), Duration::ZERO);
 }
 
 fn lawful_traits() {
