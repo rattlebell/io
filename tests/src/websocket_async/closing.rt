@@ -1,29 +1,24 @@
 //! How a connection ends: by either side, by both, by a deadline, or by a break.
 
-use std::future::pending;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use beasync::sync::{channel, oneshot};
+use beasync::sync::oneshot;
 use beasync::time::{sleep, timeout};
-use beasync::{join, join_all, Handle, Runtime};
-use rattlebell__http_async::{Answer, Deadlines as HttpDeadlines};
+use beasync::{join, Handle, Runtime};
+use rattlebell__http_async::Deadlines as HttpDeadlines;
 use rattlebell__net_async::{write_all, Socket};
 use rattlebell__websocket_async::{
-    accept, CloseCode, CloseReason, Closed, Deadlines, Ending, Message, Overflow, ReasonTooLong, Receiver, Sender,
-    Settings,
+    Closed, Deadlines, Ending, Message, Overflow, ReasonTooLong, Receiver, Sender, Settings,
 };
 
 use super::harness::{
-    both_sides, close_payload, connected, far_deadlines, far_settings, frame, jam, jam_messages, next, one_by_one,
-    one_side, open_policy, server_side, text, Peer, Side, BINARY, CLOSE, HANDSHAKE, NARROW, PING, PONG, ROOMY, TEXT,
+    both_sides, close_payload, connected, far_deadlines, far_settings, frame, handing_out, jam, jam_messages, next,
+    one_by_one, one_side, open_policy, reason, server_side, text, upgrading, Peer, Side, BINARY, CLOSE, NARROW, NORMAL,
+    PING, PONG, ROOMY, TEXT,
 };
-use crate::http_async::server::harness::{
-    far_deadlines as far_http_deadlines, serve_scripted, with_deadlines, with_state,
-};
-use crate::memory::{pair, MemorySocket};
-use crate::runtime::{a_while, poll_once, run_on_runtime, within_patience};
-use crate::tls_async::harness::sample;
+use crate::http_async::server::harness::{far_deadlines as far_http_deadlines, serve_scripted, with_deadlines};
+use crate::memory::pair;
+use crate::runtime::{a_while, begin, join_tests, run_on_runtime, sample, within_patience};
 
 pub fn run() {
     run_on_runtime(close_behind_what_is_queued);
@@ -45,10 +40,6 @@ pub fn run() {
     run_on_runtime(end_of_the_runtime);
     run_on_runtime(end_of_the_server);
     run_on_runtime(ending_at_each_call);
-}
-
-fn reason(code: u16, text: &str) -> Option<CloseReason> {
-    Some(CloseReason { code: CloseCode::new(code).unwrap(), text: String::from(text) })
 }
 
 /// Answers the Close of a connection and ends TCP, and expects nothing more of it but its end.
@@ -114,10 +105,10 @@ async fn length_of_a_reason(handle: Handle) {
     let longest = "x".repeat(123);
     // The length counts bytes, of which this has 124 in 62 characters.
     let too_long = "\u{e9}".repeat(62);
-    assert_eq!(sender.close(reason(1000, &too_long)), Err(ReasonTooLong { length: 124 }));
+    assert_eq!(sender.close(reason(NORMAL, &too_long)), Err(ReasonTooLong { length: 124 }));
     peer.expect_open().await;
-    assert_eq!(sender.close(reason(1000, &longest)), Ok(()));
-    peer.expect(CLOSE, &close_payload(1000, &longest)).await;
+    assert_eq!(sender.close(reason(NORMAL, &longest)), Ok(()));
+    peer.expect(CLOSE, &close_payload(NORMAL, &longest)).await;
 }
 
 /// While one message is on its way, one waits in the queue, and a call of `send` waits for room.
@@ -125,8 +116,7 @@ async fn close_of_the_peer(handle: Handle) {
     for side in both_sides(&handle, NARROW, one_by_one()).await {
         let Side { sender, mut receiver, mut peer, .. } = side;
         jam(&handle, &sender).await;
-        let mut waiting = Box::pin(sender.send("waiting"));
-        assert_eq!(poll_once(waiting.as_mut()).await, None);
+        let waiting = begin(sender.send("waiting")).await;
         let payload = close_payload(4001, "why");
         let closing = peer.send_frame(CLOSE, &payload);
         let (sent, ()) = join(within_patience(&handle, "the end of a call", waiting), closing).await;
@@ -221,8 +211,8 @@ async fn last_handle(handle: Handle) {
                 assert_eq!(next(&handle, &mut receiver).await, Ok(text("alone")));
                 drop(receiver);
             }
-            peer.expect(CLOSE, &close_payload(1000, "")).await;
-            answer_close(&mut peer, &close_payload(1000, "")).await;
+            peer.expect(CLOSE, &close_payload(NORMAL, "")).await;
+            answer_close(&mut peer, &close_payload(NORMAL, "")).await;
         }
     }
 }
@@ -279,9 +269,7 @@ async fn deadline_of_a_close(handle: Handle) {
             cases.push(handle.spawn(held_up_close(handle.clone(), side, delay, close)));
         }
     }
-    for outcome in join_all(cases).await {
-        outcome.unwrap();
-    }
+    join_tests(cases).await;
 }
 
 async fn held_up_close(handle: Handle, mut side: Side, delay: Delay, close: Duration) {
@@ -367,21 +355,12 @@ async fn expect_break(handle: &Handle, sender: &Sender, mut receiver: Receiver) 
 async fn end_of_the_server(handle: Handle) {
     let (of_server, of_peer) = pair(NARROW);
     let mut peer = Peer::over(&handle, of_peer, true);
-    let (opened, opening) = channel::channel(1);
-    let state = (handle.clone(), Arc::new(open_policy(one_by_one())), opened);
-    let handler = with_state(state, |(handle, policy, opened), request| async move {
-        let take = move |connection| async move {
-            opened.try_send(connection).ok().unwrap();
-            pending::<()>().await;
-        };
-        let answer: Answer<MemorySocket> = accept(&handle, &request, &policy, take).unwrap();
-        answer
-    });
+    let (take, opening) = handing_out();
+    let handler = upgrading(&handle, open_policy(one_by_one()), take);
     let settings = with_deadlines(HttpDeadlines { stop: Duration::from_millis(50), ..far_http_deadlines() });
     let (stop, stopped) = oneshot::channel::<()>();
     let (_arrivals, serving) = serve_scripted(&handle, settings, of_server, handler, stopped);
-    peer.send(HANDSHAKE.as_bytes()).await;
-    peer.read_head().await;
+    peer.ask_upgrade().await;
     let connection = within_patience(&handle, "the connection", opening.recv()).await.unwrap();
     let (sender, receiver) = connection.split();
     jam(&handle, &sender).await;

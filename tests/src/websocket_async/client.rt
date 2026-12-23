@@ -7,18 +7,17 @@ use std::time::{Duration, Instant};
 
 use beasync::{join, Handle};
 use rattlebell__base64::decode;
-use rattlebell__http_async::Answer;
 use rattlebell__net_async::{self as net, Connector, Socket};
 use rattlebell__tls_async::HandshakeError;
-use rattlebell__websocket_async::{accept, connect, connect_over, ConnectError, Connection, Request};
+use rattlebell__websocket_async::{connect, connect_over, ConnectError, Connection, Request};
 
 use super::harness::{
-    answer_to, client_side, echo, far_settings, frame, next, open_policy, text, Connecting, Peer, Stream, ROOMY, TEXT,
+    answer_to, client_side, echo, far_settings, frame, next, open_policy, text, upgrading, Connecting, Peer, ROOMY,
+    TEXT,
 };
-use crate::http_async::server::harness::{far_deadlines, with_deadlines, with_state, Running};
+use crate::http_async::server::harness::{far_deadlines, with_deadlines, Running};
 use crate::memory::{pair, MemorySocket};
-use crate::pool_async::server::begin;
-use crate::runtime::{bind, patience, run_on_runtime, within_patience};
+use crate::runtime::{begin, bind, patience, run_on_runtime, within_patience};
 use crate::tls_async::certificates::ROOT;
 use crate::tls_async::harness::{connected as connected_by_tls, trusting};
 use crate::tls_async::server::{Script, Server, APPLICATION_DATA};
@@ -136,10 +135,7 @@ async fn headers_of_a_request(handle: Handle) {
 }
 
 async fn echo_over_tcp(handle: Handle) {
-    let handler = with_state(handle.clone(), |handle, request| async move {
-        let answer: Answer<Stream> = accept(&handle, &request, &open_policy(far_settings()), echo).unwrap();
-        answer
-    });
+    let handler = upgrading(&handle, open_policy(far_settings()), echo);
     let running = Running::start(&handle, with_deadlines(far_deadlines()), handler);
     let request = Request::new(&format!("ws://{}/", running.address)).unwrap();
     let client = connect(&handle, &Connecting, None, &request, far_settings(), patience()).await.unwrap();

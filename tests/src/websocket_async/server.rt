@@ -1,24 +1,24 @@
 //! How a request of HTTP becomes a connection or is refused, and how the connection ends with its handler and its
 //! server.
 
-use std::future::{pending, ready, Future, Ready};
+use std::future::{pending, ready, Future};
 use std::time::{Duration, Instant};
 
 use beasync::net::TcpStream;
 use beasync::sync::channel;
 use beasync::time::timeout;
 use beasync::Handle;
-use rattlebell__http_async::{Answer, Body, Deadlines, Incoming, Request, Response, Settings, Socket, Status};
-use rattlebell__websocket_async::{accept, Closed, Connection, Origins, Policy, Sender};
+use rattlebell__http_async::{Deadlines, Settings};
+use rattlebell__websocket_async::{Closed, Connection, Origins, Policy, Sender};
 
-use super::harness::{close_payload, echo, far_settings, frame, open_policy, Peer, CLOSE, HANDSHAKE, ROOMY, TEXT};
+use super::harness::{
+    close_payload, echo, far_settings, frame, open_policy, upgrading, Peer, CLOSE, HANDSHAKE, NORMAL, ROOMY, TEXT,
+};
 use crate::http_async::server::harness::{
-    far_deadlines, get, path_of, serve_one, with_deadlines, Client, DropWitness, Running, Work,
+    far_deadlines, get, serve_one, with_deadlines, Client, DropWitness, Running, Work,
 };
 use crate::memory::{pair, MemorySocket};
 use crate::runtime::{a_while, run_on_runtime, within_patience};
-
-const NORMAL: u16 = 1000;
 
 pub fn run() {
     run_on_runtime(handshake_of_the_rfc_with_a_frame_behind_it);
@@ -29,29 +29,6 @@ pub fn run() {
     run_on_runtime(end_of_the_handler);
     run_on_runtime(seat_of_a_connection);
     run_on_runtime(stop_of_the_server);
-}
-
-/// A handler that answers `/plain` by HTTP, and gives every other request to `accept`.
-fn upgrading<S, T, F>(
-    handle: &Handle,
-    policy: Policy,
-    take: T,
-) -> impl Fn(Request<Incoming>) -> Ready<Answer<S>> + Send + Sync + 'static
-where
-    S: Socket,
-    T: Fn(Connection) -> F + Clone + Send + Sync + 'static,
-    F: Future<Output = ()> + Send + 'static,
-{
-    let handle = handle.clone();
-    move |request| {
-        if path_of(&request) == "/plain" {
-            return ready(Answer::from(Response::new(Status::OK, Body::from("plain"))));
-        }
-        ready(match accept(&handle, &request, &policy, take.clone()) {
-            Ok(answer) => answer,
-            Err(refusal) => Answer::from(refusal.response()),
-        })
-    }
 }
 
 /// The client of a server that serves this one connection by `upgrading`.
@@ -244,8 +221,7 @@ async fn end_of_the_handler(handle: Handle) {
         }
     });
     let mut peer = Peer::over(&handle, client.stream, true);
-    peer.send(HANDSHAKE.as_bytes()).await;
-    peer.read_head().await;
+    peer.ask_upgrade().await;
     let sender = within_patience(&handle, "the sender", keeping.recv()).await.unwrap();
     for text in ["one", "two", "three"] {
         peer.expect(TEXT, text.as_bytes()).await;
@@ -260,8 +236,7 @@ async fn seat_of_a_connection(handle: Handle) {
     let settings = Settings { connections: 1, ..with_deadlines(far_deadlines()) };
     let running = Running::start(&handle, settings, upgrading(&handle, open_policy(far_settings()), end_at_once));
     let mut first = Peer::over(&handle, running.connect().await.stream, true);
-    first.send(HANDSHAKE.as_bytes()).await;
-    first.read_head().await;
+    first.ask_upgrade().await;
     first.expect(CLOSE, &close_payload(NORMAL, "")).await;
 
     // The handler has ended, and the closing handshake has not.
@@ -279,8 +254,7 @@ async fn stop_of_the_server(handle: Handle) {
     let running = Running::start(&handle, with_deadlines(far_deadlines()), upgrading(&handle, policy.clone(), echo));
     let address = running.address;
     let mut peer = Peer::over(&handle, running.connect().await.stream, true);
-    peer.send(HANDSHAKE.as_bytes()).await;
-    peer.read_head().await;
+    peer.ask_upgrade().await;
     let ending = running.stop();
     let refusal = async { while TcpStream::connect(&handle, address).await.is_ok() {} };
     within_patience(&handle, "the end of the listener", refusal).await;
@@ -304,8 +278,7 @@ async fn stop_of_the_server(handle: Handle) {
     });
     let running = Running::start(&handle, with_deadlines(Deadlines { stop, ..far_deadlines() }), handler);
     let mut peer = Peer::over(&handle, running.connect().await.stream, true);
-    peer.send(HANDSHAKE.as_bytes()).await;
-    peer.read_head().await;
+    peer.ask_upgrade().await;
     let start = Instant::now();
     let ending = running.stop();
     // Cut, so without a Close.

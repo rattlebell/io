@@ -7,17 +7,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Wake, Waker};
 
-use beasync::{yield_now, Handle, Runtime};
+use beasync::{yield_now, Handle};
 use rattlebell__net_async::Socket;
 use rattlebell__websocket_async::{
-    Connection, Ending, Hub, Limits, Membership, Message, Overflow, Receiver, Sender, Settings, Tally,
+    Connection, Ending, Hub, Limits, Membership, Overflow, Receiver, Sender, Settings, Tally,
 };
 
-use super::harness::{client_side, close_payload, connected, far_settings, server_side, Peer, CLOSE, ROOMY, TEXT};
-use crate::runtime::{run_on_runtime, wait_until, within_patience};
+use super::harness::{
+    client_side, close_payload, connected, far_settings, one_by_one, server_side, text, Peer, CLOSE, NORMAL, ROOMY,
+    TEXT,
+};
+use crate::runtime::{run_on_runtime, run_on_workers, wait_until, within_patience};
 
-const NORMAL: u16 = 1000;
 const POLICY_VIOLATION: u16 = 1008;
+
+/// For the tests that need more than one, also on a machine with one processor.
+const MANY_WORKERS: usize = 8;
 
 pub fn run() {
     run_on_runtime(joining_and_leaving);
@@ -25,17 +30,10 @@ pub fn run() {
     run_on_runtime(message_held_once);
     run_on_runtime(slow_member_misses_messages);
     run_on_runtime(slow_member_is_closed);
-    run_on_many_workers(one_order_for_all);
+    run_on_workers(MANY_WORKERS, one_order_for_all);
     run_on_runtime(hub_keeps_no_connection_open);
-    run_on_many_workers(waker_that_comes_back);
-    run_on_many_workers(tasks_that_come_back);
-}
-
-/// Runs `test` with more workers than one, also on a machine with one processor.
-fn run_on_many_workers<F: Future<Output = ()>>(test: impl FnOnce(Handle) -> F) {
-    let runtime = Runtime::with_workers(8).unwrap();
-    let handle = runtime.handle();
-    beasync::block_on(within_patience(handle, "the end of a test of the hub", test(handle.clone())));
+    run_on_workers(MANY_WORKERS, waker_that_comes_back);
+    run_on_workers(MANY_WORKERS, tasks_that_come_back);
 }
 
 fn queued(queued: usize) -> Tally {
@@ -273,8 +271,7 @@ impl Wake for ComingBack {
 }
 
 async fn waker_that_comes_back(handle: Handle) {
-    let settings = Settings { limits: Limits { queue: 1, ..Limits::default() }, ..far_settings() };
-    let (connection, _peer) = server_side(&handle, 1, settings).await;
+    let (connection, _peer) = server_side(&handle, 1, one_by_one()).await;
     let (sender, mut receiver) = connection.split();
     let hub = Hub::new();
     let membership = Mutex::new(Some(hub.join(&sender)));
@@ -311,7 +308,7 @@ async fn tasks_that_come_back(handle: Handle) {
             let hub = hub.clone();
             handle.spawn(async move {
                 for _ in 0..ROUNDS {
-                    assert_eq!(incoming.receive().await, Ok(Message::Text(String::from("ball"))));
+                    assert_eq!(incoming.receive().await, Ok(text("ball")));
                     drop(membership);
                     membership = hub.join(&sender);
                     assert_eq!(hub.send_except(&sender, "ball", Overflow::Drop), queued(1));
