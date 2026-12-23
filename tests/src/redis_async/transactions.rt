@@ -8,10 +8,10 @@ use super::server::{bulk, drop_at, plain, request, Exchange, Peer, Server};
 use crate::runtime::run_on_runtime;
 
 /// A transaction of `INCR n` alone.
-const COUNTED: [Exchange; 3] = [("MULTI", "+OK\r\n"), ("INCR n", "+QUEUED\r\n"), ("EXEC", "*1\r\n:1\r\n")];
+const COUNTED: &[Exchange] = &[("MULTI", "+OK\r\n"), ("INCR n", "+QUEUED\r\n"), ("EXEC", "*1\r\n:1\r\n")];
 
 /// The same for a user who may not run `MULTI`, so that `INCR n` runs by itself.
-const SEPARATED: [Exchange; 3] = [
+const SEPARATED: &[Exchange] = &[
     ("MULTI", "-NOPERM this user has no permissions to run the 'multi' command\r\n"),
     ("INCR n", ":1\r\n"),
     ("EXEC", "-ERR EXEC without MULTI\r\n"),
@@ -75,7 +75,7 @@ async fn command_refused_at_its_queueing(handle: Handle) {
 /// Without `MULTI` the commands ran one by one. Nothing was watched, so nothing is left behind.
 async fn refused_multi(handle: Handle) {
     let (server, client) = Server::with_client(&handle, plain());
-    let answers = server.greet_with(&SEPARATED);
+    let answers = server.greet_with(SEPARATED);
     let (result, mut own) = join(client.transaction((commands::incr(b"n"),)), answers).await;
     assert!(matches!(result, Err(Error::Separated(fault)) if fault.code() == "NOPERM"));
     expect_service_over(&client, &mut own).await;
@@ -85,7 +85,7 @@ async fn refused_multi(handle: Handle) {
 async fn refused_multi_under_watched_keys(handle: Handle) {
     let (server, client) = Server::with_client(&handle, plain());
     let (watching, mut own) = watch(&server, &client).await;
-    let (result, ()) = join(watching.execute((commands::incr(b"n"),)), own.plays(&SEPARATED)).await;
+    let (result, ()) = join(watching.execute((commands::incr(b"n"),)), own.plays(SEPARATED)).await;
     assert!(matches!(result, Err(Error::Separated(fault)) if fault.code() == "NOPERM"));
     expect_service_by_a_new_one(&server, &client).await;
     own.expect_leave().await;
@@ -140,7 +140,7 @@ async fn watched_keys(handle: Handle) {
     };
     let answers = async {
         let mut own = server.greet_with(&[("WATCH n m", "+OK\r\n"), ("GET n", "$1\r\n4\r\n")]).await;
-        own.plays(&COUNTED).await;
+        own.plays(COUNTED).await;
         own.plays(&[("WATCH n", "+OK\r\n"), ("MULTI", "+OK\r\n"), ("INCR n", "+QUEUED\r\n"), ("EXEC", "_\r\n")]).await;
         own
     };
@@ -185,12 +185,12 @@ async fn watch(server: &Server, client: &Client) -> (Watching, Peer) {
 
 /// Holds that the next transaction goes over the connection of `own`.
 async fn expect_service_over(client: &Client, own: &mut Peer) {
-    let (result, ()) = join(client.transaction((commands::incr(b"n"),)), own.plays(&COUNTED)).await;
+    let (result, ()) = join(client.transaction((commands::incr(b"n"),)), own.plays(COUNTED)).await;
     assert_eq!(result.unwrap(), (Ok(1),));
 }
 
 /// Holds that the next transaction opens a new connection.
 async fn expect_service_by_a_new_one(server: &Server, client: &Client) {
-    let (result, _own) = join(client.transaction((commands::incr(b"n"),)), server.greet_with(&COUNTED)).await;
+    let (result, _own) = join(client.transaction((commands::incr(b"n"),)), server.greet_with(COUNTED)).await;
     assert_eq!(result.unwrap(), (Ok(1),));
 }
