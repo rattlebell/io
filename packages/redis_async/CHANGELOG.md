@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__redis_async` in each release, the newest
 
 ### Features
 
-- add the package rattlebell__redis_async
+- add the package rattlebell__redis_async (#10)
