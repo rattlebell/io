@@ -6,7 +6,7 @@ use std::lang::rust::native;
 use std::pin::Pin;
 
 use beasync::sync::channel;
-use beasync::{join, Handle};
+use beasync::{join, yield_now, Handle};
 use rattlebell__http_async::{Answer, Body, Incoming, Request as HttpRequest, Response, Status};
 use rattlebell__net_async::{write_all, Socket};
 use rattlebell__websocket::ServerHandshake;
@@ -197,6 +197,16 @@ pub async fn jam(handle: &Handle, sender: &Sender) {
     for message in jam_messages() {
         within_patience(handle, "room in the queue", sender.send(message)).await.unwrap();
     }
+}
+
+/// Sends until the connection takes nothing any more.
+pub async fn send_until_closed(handle: &Handle, sender: &Sender) {
+    let sending = async {
+        while sender.send("nobody reads this").await.is_ok() {
+            yield_now().await;
+        }
+    };
+    within_patience(handle, "the refusal of a message", sending).await;
 }
 
 /// A frame as the other side of the connection reads it, without its mask.
