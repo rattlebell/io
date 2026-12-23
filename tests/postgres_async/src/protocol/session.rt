@@ -11,12 +11,12 @@ use rattlebell__postgres_async::{
 };
 
 use super::samples::ENUM_OID;
-use crate::postgres_async::messages::{
+use crate::messages::{
     authentication, bound, cancel_key, closed, columns_of, complete, copy_data, copy_done, copy_sends, data,
     described_as, done, empty_query, error, failure, message, message_claiming, no_columns, notice, notification,
     parameters, parsed, ready, refused, row, setting, started, suspended, FAILED, IDLE, KEY, OPEN,
 };
-use crate::postgres_async::requests::{close, described_use, first_use, in_one_go, later_use, read_lines};
+use crate::requests::{close, described_use, first_use, in_one_go, later_use, read_lines};
 
 /// The one column of the statements that `prepare` knows.
 const ID: [(&str, DataType); 1] = [("id", DataType::INT4)];

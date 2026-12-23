@@ -1,3 +1,8 @@
+#![dialect(Rust)]
+
+//! The test program of `rattlebell__postgres_async`. It panics at its first failed check, and exit 0 means that it
+//! passed.
+
 mod harness;
 mod messages;
 mod peers;
@@ -5,6 +10,7 @@ mod protocol;
 mod requests;
 mod server;
 
+use io_test_kit::{certificates, lawful, memory, runtime, tls_server};
 use rattlebell__postgres_async::{
     AdvisoryLock, Connection, CopyIn, CopyOut, Database, Pool, PooledConnection, RowStream, Subscription, Transaction,
 };
@@ -25,7 +31,7 @@ struct Kept<'a> {
     copy_out: CopyOut<'a>,
 }
 
-pub fn run() {
+fn main() {
     protocol::run();
     server::run();
     peers::run();

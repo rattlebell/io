@@ -7,9 +7,9 @@ use beasync::{join, join_all, race, Either, Handle};
 use rattlebell__postgres_async::{Channel, Config, Error, Heard, Subscription};
 
 use super::script::{beside, drip, plain_config, Host, Peer, END};
+use crate::harness::code_of;
 use crate::memory::ROOMY;
-use crate::postgres_async::harness::code_of;
-use crate::postgres_async::messages::{complete, done, failure, notice, notification, ready, refused, IDLE};
+use crate::messages::{complete, done, failure, notice, notification, ready, refused, IDLE};
 use crate::runtime::{patience, poll_now, poll_once, run_on_runtime, short_deadline, until_ready};
 
 const LISTEN: &str = "Query LISTEN \"orders\";LISTEN \"Say \"\"hi\"\"\";";

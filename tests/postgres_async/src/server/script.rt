@@ -13,10 +13,10 @@ use beasync::{join, Handle};
 use rattlebell__net_async::{write_all, Connector};
 use rattlebell__postgres_async::{Config, Connection, Database, TlsMode};
 
+use crate::harness::ask;
 use crate::memory::{pair, MemorySocket};
-use crate::postgres_async::harness::ask;
-use crate::postgres_async::messages::{authentication, cancel_key, first_answer, ready, IDLE};
-use crate::postgres_async::requests::{describe_message, first_use, take_message, take_opening};
+use crate::messages::{authentication, cancel_key, first_answer, ready, IDLE};
+use crate::requests::{describe_message, first_use, take_message, take_opening};
 use crate::runtime::{poll_once, read_more, until_ready};
 use crate::tls_server::{Refusal, Script, Server, APPLICATION_DATA};
 

@@ -2,10 +2,10 @@
 //! may run once more.
 
 use super::{assert_ended, open, plain, prepare, receive, run_whole, ID};
-use crate::postgres_async::messages::{
+use crate::messages::{
     bound, closed, complete, described_as, done, error, failure, ready, refused, FAILED, FORGOTTEN, IDLE, OPEN,
 };
-use crate::postgres_async::requests::{first_use, in_one_go, later_use};
+use crate::requests::{first_use, in_one_go, later_use};
 
 const A: &str = "SELECT a";
 const B: &str = "SELECT b";

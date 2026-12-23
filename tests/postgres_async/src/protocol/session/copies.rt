@@ -4,7 +4,7 @@ use rattlebell__postgres_async::session::Owed;
 use rattlebell__postgres_async::{ConnectionError, Error, ProtocolError, ProtocolErrorKind};
 
 use super::{assert_ended, open, prepare, receive, sent};
-use crate::postgres_async::messages::{
+use crate::messages::{
     complete, copy_asks, copy_data, copy_done, copy_sends, done, refused, FAILED, IDLE, OPEN,
 };
 

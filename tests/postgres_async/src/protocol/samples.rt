@@ -4,7 +4,7 @@ use rattlebell__postgres::Options;
 use rattlebell__postgres_async::session::{Session, SessionEvent};
 use rattlebell__postgres_async::{Column, DataType, ServerError};
 
-use crate::postgres_async::messages::error;
+use crate::messages::error;
 
 /// The number of an enum of the database, which the server gave when it was created.
 pub const ENUM_OID: u32 = 70_000;

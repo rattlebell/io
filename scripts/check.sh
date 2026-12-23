@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # The check of the repository that builds and tests, the same on a machine and in CI, with no
-# argument: the tests of the release scripts in scripts/release pass; every package is wired into the
-# test program, depends on nothing but packages of the scope rattlebell and beasync at its one version,
-# carries the root LICENSE and proofs/Lib.antt, and passes the local rules of a publish; then each example
-# pins the toolchain of the test program and builds, and the test program builds and runs, on x86-64 Linux
-# beside the servers of scripts/with-tls-peer.sh, scripts/with-redis-peers.sh, and
-# scripts/with-postgres-peers.sh, as far as there are any. Exit 0 is a pass. scripts/check-verified-build.sh
-# is the other check.
+# argument: the tests of the release scripts in scripts/release pass; every package has a test program of
+# its own or is wired into the one of tests, depends on nothing but packages of the scope rattlebell and
+# beasync at its one version, carries the root LICENSE and proofs/Lib.antt, and passes the local rules of
+# a publish; then each example and each test program pins the toolchain of tests and builds, and each test
+# program runs, on x86-64 Linux beside the servers of scripts/with-tls-peer.sh, scripts/with-redis-peers.sh,
+# and scripts/with-postgres-peers.sh, as far as there are any. Exit 0 is a pass.
+# scripts/check-verified-build.sh is the other check.
 set -eu
 . "$(dirname "$0")/common.sh"
 
@@ -35,17 +35,24 @@ step="find bell"
 for dir in "$root"/packages/*/; do
   name=$(basename "$dir")
 
-  step="find packages/$name in the test program"
+  step="find the tests of packages/$name"
+  if [ -d "$root/tests/$name" ]; then
+    program=tests/$name
+    path=../../packages/$name
+  else
+    program=tests
+    path=../packages/$name
+    # The whole line as main writes it, so a call in a comment or of a longer name does not count. The build
+    # refuses the call without its mod line.
+    grep -Fqx "    $name::run();" "$root/tests/src/main.rt" ||
+      fail "packages/$name has no tests: no tests/$name, and no line $name::run(); in tests/src/main.rt"
+  fi
   node -e '
-    const [manifest, name] = process.argv.slice(1);
+    const [manifest, name, path] = process.argv.slice(1);
     const dependency = (require(manifest).dependencies ?? {})["rattlebell__" + name];
-    process.exit(dependency?.path === "../packages/" + name ? 0 : 1);
-  ' "$root/tests/rattlebell.json" "$name" ||
-    fail "packages/$name: tests/rattlebell.json has no dependency rattlebell__$name with the path ../packages/$name"
-  # The whole line as main writes it, so a call in a comment or of a longer name does not count. The build
-  # refuses the call without its mod line.
-  grep -Fqx "    $name::run();" "$root/tests/src/main.rt" ||
-    fail "packages/$name: tests/src/main.rt does not call $name::run(); on a line of its own"
+    process.exit(dependency?.path === path ? 0 : 1);
+  ' "$root/$program/rattlebell.json" "$name" "$path" ||
+    fail "packages/$name: $program/rattlebell.json has no dependency rattlebell__$name with the path $path"
 
   step="hold packages/$name to the dependencies CONTRIBUTING.md allows"
   refused=$(node -e '
@@ -71,11 +78,12 @@ for dir in "$root"/packages/*/; do
   (cd "$dir" && "$bell" publish --dry-run)
 done
 
-for dir in "$root"/examples/*/ "$root"/tests/; do
-  [ -d "$dir" ] || continue
+for dir in "$root"/examples/*/ "$root"/tests/ "$root"/tests/*/; do
+  dir=${dir%/}
+  # Without a main it is no program, such as tests/kit, which is built with those that use it.
+  [ -f "$dir/src/main.rt" ] || continue
   program=${dir#"$root/"}
-  program=${program%/}
-  step="hold $program to the toolchain of the test program"
+  step="hold $program to the toolchain of tests"
   node -e '
     const [manifest, tests] = process.argv.slice(1);
     process.exit(require(manifest).rattle === require(tests).rattle ? 0 : 1);
@@ -88,17 +96,19 @@ for dir in "$root"/examples/*/ "$root"/tests/; do
   "$bell" install
   step="bell build in $program"
   "$bell" build
-done
 
-# The tests reach no host but the loopback interface, which stands without a network too. In the container it holds no
-# other server, so there the test program says that it leaves them out.
-step="run the test program"
-build="$root/tests/.rattlebell/build"
-if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
-  "$root/scripts/with-tls-peer.sh" "$root/scripts/with-redis-peers.sh" "$root/scripts/with-postgres-peers.sh" \
-    "$build/io_tests"
-else
-  docker run --rm --platform linux/amd64 --network none \
-    --volume "$build:/build:ro" "$runner_image" /build/io_tests
-fi
+  case "$program" in examples/*) continue ;; esac
+  # The tests reach no host but the loopback interface, which stands without a network too. In the container it holds
+  # no other server, so there a test program says that it leaves them out.
+  step="run $program"
+  build="$dir/.rattlebell/build"
+  executable=$(node -p 'require(process.argv[1]).name' "$dir/rattlebell.json")
+  if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+    "$root/scripts/with-tls-peer.sh" "$root/scripts/with-redis-peers.sh" "$root/scripts/with-postgres-peers.sh" \
+      "$build/$executable"
+  else
+    docker run --rm --platform linux/amd64 --network none \
+      --volume "$build:/build:ro" "$runner_image" "/build/$executable"
+  fi
+done
 echo "check.sh: every package passed"

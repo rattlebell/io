@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The verified build of every package, of the test program, and of each example: bell check in the image rattlebell.com
+# The verified build of every package, each test program, and each example: bell check in the image rattlebell.com
 # checks a published version in, with the bell and the Bazel of that image and the toolchain each program pins. The
 # checkout is mounted read-only: the build runs on a copy inside the container, with each rattlebell.lock as it stands.
 # The arguments go to each bell check. Once the installs are through, the exit status is the one of the first bell check
@@ -24,8 +24,9 @@ docker run --rm --init --platform linux/amd64 --user checker --env HOME=/home/ch
     done
     # Without what an earlier build on the machine left behind, the copy starts as a fresh checkout does.
     find project -name .rattlebell -prune -exec rm -rf {} +
-    for program in project/tests project/examples/*; do
-      [ -d "$program" ] || continue
+    for program in project/tests project/tests/* project/examples/*; do
+      # Without a main it is no program, such as tests/kit, which is checked with those that use it.
+      [ -f "$program/src/main.rt" ] || continue
       cd "/home/checker/$program"
       bell toolchain install --proof-kit --frozen-lockfile
       bell install --frozen-lockfile

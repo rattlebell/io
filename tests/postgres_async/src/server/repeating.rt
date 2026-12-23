@@ -5,12 +5,12 @@ use beasync::Handle;
 use rattlebell__postgres_async::Connection;
 
 use super::script::{answered, beside, cut_off, plain_config, Host, Peer};
+use crate::harness::{ask, code_of};
 use crate::memory::ROOMY;
-use crate::postgres_async::harness::{ask, code_of};
-use crate::postgres_async::messages::{
+use crate::messages::{
     bound, closed, complete, described, error, first_answer, ready, refused, row, row_and_end, FORGOTTEN, IDLE,
 };
-use crate::postgres_async::requests::{first_use, in_one_go, later_use};
+use crate::requests::{first_use, in_one_go, later_use};
 use crate::runtime::run_on_runtime;
 
 const SQL: &str = "SELECT * FROM item";

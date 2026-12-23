@@ -6,7 +6,7 @@ use rattlebell__postgres_async::{OpenError, TlsMode};
 use super::login::{config, greeted_within_tls, within_tls};
 use super::script::{beside, expect_own_answer, plain_config, Host, Reach, END};
 use crate::memory::ROOMY;
-use crate::postgres_async::messages::KEY;
+use crate::messages::KEY;
 use crate::runtime::{run_on_runtime, short_deadline, until_ready};
 
 pub fn run() {

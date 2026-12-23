@@ -10,13 +10,13 @@ use rattlebell__postgres_async::{
 };
 
 use super::script::{answered, beside, connected, expect_own_answer, plain_config, Host, END};
+use crate::harness::code_of;
 use crate::memory::ROOMY;
-use crate::postgres_async::harness::code_of;
-use crate::postgres_async::messages::{
+use crate::messages::{
     bound, columns, complete, copy_asks, described, done, failure, first_answer, message, notice, notification, ready,
     row, row_and_end, script_answer, setting, started, IDLE, OPEN,
 };
-use crate::postgres_async::requests::{first_use, in_one_go};
+use crate::requests::{first_use, in_one_go};
 use crate::runtime::{poll_once, run_on_runtime};
 
 const SHUTDOWN: &str = "57P01";

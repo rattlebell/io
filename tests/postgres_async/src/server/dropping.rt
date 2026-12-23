@@ -5,13 +5,13 @@ use beasync::Handle;
 use rattlebell__postgres_async::{Connection, Error, Statement, Transaction, TransactionOptions};
 
 use super::script::{answered, beside, connected, cut_off, drip, expect_own_answer, recover, Peer, END};
+use crate::harness::code_of;
 use crate::memory::ROOMY;
-use crate::postgres_async::harness::code_of;
-use crate::postgres_async::messages::{
+use crate::messages::{
     complete, copy_asks, copy_data, copy_done, copy_sends, done, error, first_answer, ready, refused, row,
     script_answer, started, suspended, IDLE, OPEN,
 };
-use crate::postgres_async::requests::{first_use, in_one_go};
+use crate::requests::{first_use, in_one_go};
 use crate::runtime::{poll_now, poll_once, run_on_runtime};
 
 pub const SAVEPOINT: &str = "Query SAVEPOINT sp_1";

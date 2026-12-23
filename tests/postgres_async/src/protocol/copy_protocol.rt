@@ -1,6 +1,6 @@
 use rattlebell__postgres_async::copy_protocol::{write_data, write_done, write_failure, CopyMessage, CopyProtocol};
 
-use crate::postgres_async::messages::{
+use crate::messages::{
     complete, copy_asks, copy_data, copy_done, copy_sends, message, message_claiming, notice, ready, IDLE,
 };
 

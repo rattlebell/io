@@ -2,11 +2,11 @@
 # Runs a command beside servers of PostgreSQL: with-postgres-peers.sh <command> [<argument>...]
 #
 # POSTGRES_PEER_CONTAINERS names the docker containers of those without TLS, and POSTGRES_TLS_PEER_CONTAINERS those that
-# the script gives the certificate SERVER of tests/src/certificates.rt and switches TLS on in, with a space between two.
-# Each runs an image of PostgreSQL with the password `secret` and publishes the port 5432. The command finds the servers
-# in POSTGRES_PEERS, each by its port on the loopback interface, with /tls behind the one of a server with TLS, and a
-# space between two. The containers stand as before when it ends, but for TLS, and the exit status is the one of the
-# command.
+# the script gives the certificate SERVER of tests/kit/src/certificates.rt and switches TLS on in, with a space between
+# two. Each runs an image of PostgreSQL with the password `secret` and publishes the port 5432. The command finds the
+# servers in POSTGRES_PEERS, each by its port on the loopback interface, with /tls behind the one of a server with TLS,
+# and a space between two. The containers stand as before when it ends, but for TLS, and the exit status is the one of
+# the command.
 #
 # Without both variables the command runs alone and POSTGRES_PEERS is not set. A container that is named and does not
 # answer is a failure.
@@ -36,7 +36,7 @@ done
 for container in ${POSTGRES_TLS_PEER_CONTAINERS:-}; do
   # The server names these files by itself, in the folder of its data, and refuses a key that others can read.
   for file in SERVER:server.crt KEY:server.key; do
-    print_pem "$root/tests/src/certificates.rt" "${file%%:*}" |
+    print_pem "$root/tests/kit/src/certificates.rt" "${file%%:*}" |
       docker exec --interactive --user postgres "$container" sh -euc 'umask 077; cat >"$PGDATA/$1"' sh "${file#*:}"
   done
   docker exec --user postgres "$container" psql --quiet --output /dev/null --set ON_ERROR_STOP=1 \

@@ -5,9 +5,9 @@ use rattlebell__postgres_async::{Connection, CopyIn};
 
 use super::dropping::{begin, begin_within, UNDO_SAVEPOINT};
 use super::script::{answered, beside, connected, cut_off, drip, expect_own_answer, recover, Peer};
+use crate::harness::code_of;
 use crate::memory::ROOMY;
-use crate::postgres_async::harness::code_of;
-use crate::postgres_async::messages::{
+use crate::messages::{
     complete, copy_asks, copy_data, copy_done, copy_sends, done, error, notice, ready, refused, FAILED, IDLE, OPEN,
 };
 use crate::runtime::{poll_now, poll_once, run_on_runtime};

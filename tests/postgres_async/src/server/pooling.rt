@@ -10,8 +10,8 @@ use rattlebell__postgres_async::{Config, Pool, PoolLimits, PoolSettings, PooledC
 use super::dropping::CALLS;
 use super::script::{answered, beside, cut_off, expect_own_answer, plain_config, Host, Peer, Reach, END};
 use crate::memory::ROOMY;
-use crate::postgres_async::messages::{done, failure, notification, ready, refused, script_answer, IDLE, KEY, OPEN};
-use crate::postgres_async::requests::first_use;
+use crate::messages::{done, failure, notification, ready, refused, script_answer, IDLE, KEY, OPEN};
+use crate::requests::first_use;
 use crate::runtime::{poll_once, run_on_runtime, short_deadline, until_ready};
 
 const RESET: &str = "Query CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; \
