@@ -16,7 +16,7 @@ use super::intake::Intake;
 use super::link::{Cut, Link, Silence};
 use crate::body::{Body, BodyFault, BodyWriter, Demand, Incoming, Piece, Producing, Source};
 use crate::message::{Headers, Method, Response, Status, Version};
-use crate::pace::{find_half_closed_wait, Pace};
+use crate::pace::{decide_half_closed_wait, Pace};
 use crate::protocol::{
     decide_next, encode_switch, is_offered, BodyLength, Encoder, Fault, Head, Next, Opening, RequestBody, CONTINUE,
 };
@@ -298,7 +298,7 @@ impl<S: Socket> Exchange<'_, S> {
         match ended_at {
             Some(ended_at) => loop {
                 let since_taken = self.link.taken_at().elapsed();
-                let left = find_half_closed_wait(self.link.deadlines.idle, ended_at.elapsed(), since_taken);
+                let left = decide_half_closed_wait(self.link.deadlines.idle, ended_at.elapsed(), since_taken);
                 if left.is_zero() {
                     return Cut;
                 }

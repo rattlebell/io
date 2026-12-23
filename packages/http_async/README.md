@@ -164,7 +164,7 @@ The module `protocol` is the server side of HTTP/1.1 as values, for another runt
 - `Limits`, as above.
 
 Beside it stand `pace::Pace`, the count behind `body`, `write`, and `slowest`; `pace::HeadWait`, the one behind `head`
-and `idle`; `pace::find_half_closed_wait`, how long a client that ended its side keeps a streamed body; and
+and `idle`; `pace::decide_half_closed_wait`, how long a client that ended its side keeps a streamed body; and
 `accepting::judge_accept_error`, which says by a `Retry` whether the server goes on after a failed accept.
 
 Every type of the message, of `protocol`, of `pace`, and of the settings, and every error has the lawful `Eq`, `Ord`,
