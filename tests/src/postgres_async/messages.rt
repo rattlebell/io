@@ -9,6 +9,9 @@ pub const IDLE: u8 = b'I';
 pub const OPEN: u8 = b'T';
 pub const FAILED: u8 = b'E';
 
+/// The SQLSTATE of a server that holds no prepared statement of the name.
+pub const FORGOTTEN: &str = "26000";
+
 /// The key of every session: the number of its process, and the secret.
 pub const KEY: [u8; 8] = [0, 0, 0x30, 0x39, 0xca, 0xfe, 0xba, 0xbe];
 

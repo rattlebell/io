@@ -169,10 +169,12 @@ nor the variables of libpq, nor its password file.
   around the call, that would give up its hold, so the connection ends in its place.
 - **Prepared statements are kept**, 100 per connection, the least used one closed first. Where the server forgot one, or
   a migration changed its columns or the type behind a parameter, the statement is prepared again and runs once more,
-  unless a transaction is open: that has failed then, and the caller runs it again as a whole. Several statements in one
-  `run` go once more only where the first of them was refused; behind one that had started, the caller gets the error
-  and runs the call again. The first use of a statement reads text, each later one the binary form. A `FETCH`, an
-  `EXECUTE`, and whatever else may answer other columns each time is described at each use, and reads text.
+  unless a transaction is open: that has failed then, and the caller runs it again as a whole. The server refuses a
+  wrong value in the same way as one of a changed type, so at a kept statement such a value costs a second round trip
+  before the caller gets the error. Several statements in one `run` go once more only where the first of them was
+  refused; behind one that had started, the caller gets the error and runs the call again. The first use of a statement
+  reads text, each later one the binary form. A `FETCH`, an `EXECUTE`, and whatever else may answer other columns each
+  time is described at each use, and reads text.
 - **Behind a pooler in its transaction mode**, such as PgBouncer, set `Config::cached_statements` to 0, since two
   statements may meet two sessions there. Advisory locks of the session and `subscribe` do not work through one.
 - **A subscription loses messages, and says when.** `Heard::Listening` comes first, and again after each break; what was

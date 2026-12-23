@@ -8,21 +8,12 @@ use super::script::{answered, beside, cut_off, plain_config, Host, Peer};
 use crate::memory::ROOMY;
 use crate::postgres_async::harness::{ask, code_of};
 use crate::postgres_async::messages::{
-    bound, closed, complete, described, error, first_answer, ready, refused, row, row_and_end, IDLE,
+    bound, closed, complete, described, error, first_answer, ready, refused, row, row_and_end, FORGOTTEN, IDLE,
 };
-use crate::postgres_async::requests::{close, first_use, in_one_go, later_use};
+use crate::postgres_async::requests::{first_use, in_one_go, later_use};
 use crate::runtime::run_on_runtime;
 
 const SQL: &str = "SELECT * FROM item";
-
-/// The server holds no statement of this name.
-const FORGOTTEN: &str = "26000";
-
-/// The statement answers other columns now.
-const CHANGED: &str = "0A000";
-
-/// A column has another type now, which the parameter of the statement does not fit.
-const RETYPED: [&str; 2] = ["42804", "42883"];
 
 pub fn run() {
     run_on_runtime(once_more);
@@ -54,22 +45,14 @@ async fn expect_later_use(connection: &mut Connection, peer: &mut Peer, name: &s
     assert_eq!(answered(peer, ask(connection, SQL), &later_use(name), &answer).await, "later");
 }
 
-/// A server that forgot one statement has most likely forgotten the others, and one that changed a table has not.
 async fn once_more(handle: Handle) {
-    for (code, gone) in
-        [(FORGOTTEN, &["s2", "s1"][..]), (CHANGED, &["s1"]), (RETYPED[0], &["s1"]), (RETYPED[1], &["s1"])]
-    {
-        let (mut connection, mut peer) = prepared(&handle).await;
-        let asking = ask(&mut connection, "SELECT 2");
-        assert_eq!(answered(&mut peer, asking, &first_use("s2", "SELECT 2"), &first_answer("other")).await, "other");
-        expect_later_use(&mut connection, &mut peer, "s1").await;
-        let answering = async {
-            peer.answers(&later_use("s1"), &refused(code, IDLE)).await;
-            hear_anew(&mut peer, gone, "s3").await;
-        };
-        assert_eq!(beside(ask(&mut connection, SQL), answering).await, "anew");
-        expect_later_use(&mut connection, &mut peer, "s3").await;
-    }
+    let (mut connection, mut peer) = prepared(&handle).await;
+    let answering = async {
+        peer.answers(&later_use("s1"), &refused(FORGOTTEN, IDLE)).await;
+        hear_anew(&mut peer, &["s1"], "s2").await;
+    };
+    assert_eq!(beside(ask(&mut connection, SQL), answering).await, "anew");
+    expect_later_use(&mut connection, &mut peer, "s2").await;
 }
 
 async fn stream_once_more(handle: Handle) {
@@ -108,7 +91,7 @@ async fn never_for_another_error(handle: Handle) {
     let (mut connection, mut peer) = prepared(&handle).await;
     // The second comes from the run of the statement, which may have done something by then.
     for (answer, code) in
-        [(refused("22P02", IDLE), "22P02"), ([bound(), refused(FORGOTTEN, IDLE)].concat(), FORGOTTEN)]
+        [(refused("57014", IDLE), "57014"), ([bound(), refused(FORGOTTEN, IDLE)].concat(), FORGOTTEN)]
     {
         let rows = answered(&mut peer, connection.query(SQL, &[]), &later_use("s1"), &answer).await;
         assert_eq!(code_of(rows), code);

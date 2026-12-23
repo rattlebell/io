@@ -3,22 +3,22 @@
 
 use super::{assert_ended, open, plain, prepare, receive, run_whole, ID};
 use crate::postgres_async::messages::{
-    bound, closed, complete, described_as, done, error, failure, ready, refused, FAILED, IDLE, OPEN,
+    bound, closed, complete, described_as, done, error, failure, ready, refused, FAILED, FORGOTTEN, IDLE, OPEN,
 };
 use crate::postgres_async::requests::{first_use, in_one_go, later_use};
 
 const A: &str = "SELECT a";
 const B: &str = "SELECT b";
 
-/// The server holds no statement of this name.
-const FORGOTTEN: &str = "26000";
-
 /// The statement answers other columns now.
 const CHANGED: &str = "0A000";
 
 /// A column has another type now, and the parameter that the server once took to be of the old one does not fit it: at
-/// an assignment, and at an operator.
-const RETYPED: [&str; 2] = ["42804", "42883"];
+/// an assignment, and at an operator. Or the old type is gone, or does not take the value: its form, and its size.
+const RETYPED: [&str; 5] = ["42804", "42883", "XX000", "22P02", "22003"];
+
+/// Somebody cancelled the statement, so it must not start again.
+const CANCELLED: &str = "57014";
 
 pub fn run() {
     one_stale_statement();
@@ -29,7 +29,7 @@ pub fn run() {
 }
 
 fn one_stale_statement() {
-    for code in [CHANGED, RETYPED[0], RETYPED[1]] {
+    for code in [CHANGED].into_iter().chain(RETYPED) {
         let mut session = open(100);
         prepare(&mut session, A);
         run_whole(&mut session, &[plain(A), plain(B)]);
@@ -57,7 +57,7 @@ fn forgotten_statements() {
 }
 
 fn errors_that_repeat_nothing() {
-    for code in [CHANGED, FORGOTTEN, RETYPED[0], RETYPED[1]] {
+    for code in [CHANGED, FORGOTTEN].into_iter().chain(RETYPED) {
         let failed = format!("failed {}", code);
         let failed = failed.as_str();
         let anew = in_one_go(&["s1"], &[first_use("s2", A)]);
@@ -106,7 +106,7 @@ fn errors_that_repeat_nothing() {
     let mut session = open(100);
     prepare(&mut session, A);
     run_whole(&mut session, &[plain(A)]);
-    assert_eq!(receive(&mut session, &refused("22P02", IDLE)), ["failed 22P02", "ready"]);
+    assert_eq!(receive(&mut session, &refused(CANCELLED, IDLE)), ["failed 57014", "ready"]);
     assert_eq!(run_whole(&mut session, &[plain(A)]), later_use("s1"));
 }
 

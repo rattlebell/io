@@ -27,12 +27,19 @@ const FORGOTTEN_STATEMENT: &str = "26000";
 /// `feature_not_supported`, by which a server refuses a prepared statement whose answer has other columns now.
 const CHANGED_PLAN: &str = "0A000";
 
+// The server keeps the types it once inferred for the parameters of a prepared statement. At each Bind it reads the
+// values as those types, and then analyzes the statement anew if a table has changed. So after a migration it refuses
+// one with a code of the three below, though the same text would be right if it were prepared again. None of them tells
+// that from a fault of the caller, which comes back from the second run.
+
+/// `internal_error`, which a type that is gone gives.
+const INTERNAL_ERROR: &str = "XX000";
+
+/// The class of the SQLSTATEs for a value that its type does not take, such as `22P02`.
+const INVALID_VALUE: &str = "22";
+
 /// The class of the SQLSTATEs for a statement that breaks a rule of SQL or of access, such as `42804` and `42883` for
 /// types that do not fit.
-///
-/// The server keeps the types it once inferred for the parameters of a prepared statement. After a migration of a
-/// column it analyzes the statement anew with those types, and refuses it with such a code, though the same text would
-/// be right if it were prepared again.
 const BROKEN_RULE: &str = "42";
 
 /// The most parameters of a statement.
@@ -139,7 +146,7 @@ pub enum SessionEvent {
 pub enum AfterError {
     /// The session goes on.
     GoesOn,
-    /// The session goes on, and the sequence may run once more: a prepared statement did not hold any more, no
+    /// The session goes on, and the sequence may run once more: a prepared statement may not hold any more, no
     /// transaction is open, and no statement had started before.
     MayRunAgain,
     /// The session ended with it.
@@ -568,9 +575,10 @@ impl Session {
         SessionEvent::Failed { error: ServerError { diagnostic: Box::new(diagnostic) }, then }
     }
 
-    /// Whether the error with `code` says that the prepared statement `name` does not hold any more, which the next use
-    /// prepares anew.
+    /// Whether the error with `code` may say that the prepared statement `name` does not hold any more, which the next
+    /// use prepares anew.
     fn drop_stale(&mut self, name: &str, code: &SqlState) -> bool {
+        let may_be_retyped = code.as_str() == INTERNAL_ERROR || matches!(code.class(), INVALID_VALUE | BROKEN_RULE);
         match code.as_str() {
             FORGOTTEN_STATEMENT => {
                 self.statements.discard_all();
@@ -579,9 +587,7 @@ impl Session {
             CHANGED_PLAN => self.statements.discard(name),
             // The server has just taken a statement of this sequence with the types of today, so to prepare it again
             // would change nothing.
-            _ if code.class() == BROKEN_RULE && !self.parsed.iter().any(|parsed| parsed == name) => {
-                self.statements.discard(name)
-            }
+            _ if may_be_retyped && !self.parsed.iter().any(|parsed| parsed == name) => self.statements.discard(name),
             _ => false,
         }
     }

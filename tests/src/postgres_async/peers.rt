@@ -5,13 +5,14 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use beasync::time::timeout;
-use beasync::{join, Handle};
+use beasync::{join, yield_now, Handle};
 use rattlebell__postgres_async::{
-    Array, Channel, Config, Connection, DataType, Database, Date, Error, Heard, IsolationLevel, Numeric, OpenError,
-    PoolLimits, PoolSettings, SqlState, Statement, TlsMode, TransactionOptions, Value,
+    Array, CancelRequest, Channel, Config, Connection, DataType, Database, Date, Error, Heard, IsolationLevel, Numeric,
+    OpenError, PoolLimits, PoolSettings, SqlState, Statement, TlsMode, TransactionOptions, Value,
 };
 
 use super::harness::{ask, code_of, refusal, trusting};
+use super::messages::FORGOTTEN;
 use crate::runtime::{patience, poll_once, run_on_runtime};
 use crate::tls_async::certificates::{ROOT, STRANGER};
 
@@ -223,31 +224,56 @@ async fn prepared_statements_that_do_not_hold(handle: Handle, peer: Peer) {
         connection.run_script("BEGIN; DEALLOCATE ALL").await.unwrap();
         let read_again = connection.query(read, &[]).await;
         if cached_statements > 0 {
-            assert_eq!(code_of(read_again), "26000");
+            assert_eq!(code_of(read_again), FORGOTTEN);
         }
         connection.run_script("ROLLBACK").await.unwrap();
         assert_eq!(connection.query(read, &[]).await.unwrap()[0].columns().len(), 2);
     }
 }
 
-/// The server took each parameter to be a text as it prepared the statement, and there is no cast from that to an enum.
+/// The server keeps the type it took each parameter to be of as it prepared the statement.
 async fn columns_of_another_type(handle: Handle, peer: Peer) {
     let mut connection = peer.connect(&handle).await;
-    connection
-        .run_script("CREATE TYPE pg_temp.mood AS ENUM ('sad', 'glad'); CREATE TEMP TABLE item (mood text)")
-        .await
-        .unwrap();
-    let uses = [
-        ("INSERT INTO item VALUES ($1)", 1),
-        ("UPDATE item SET mood = $1", 1),
-        ("SELECT mood FROM item WHERE mood = $1", 1),
+    let migrations = [
+        ("CREATE TEMP TABLE item (mood text)", "glad"),
+        // There is no cast from a text to an enum.
+        (
+            "CREATE TYPE pg_temp.mood AS ENUM ('sad', 'glad');
+            ALTER TABLE item ALTER mood TYPE pg_temp.mood USING mood::pg_temp.mood",
+            "sad",
+        ),
+        // The type of the parameter is gone.
+        (
+            "ALTER TYPE pg_temp.mood RENAME TO old_mood;
+            CREATE TYPE pg_temp.mood AS ENUM ('sad', 'glad', 'calm');
+            ALTER TABLE item ALTER mood TYPE pg_temp.mood USING mood::text::pg_temp.mood;
+            DROP TYPE pg_temp.old_mood",
+            "calm",
+        ),
     ];
-    for (sql, changed) in uses {
-        assert_eq!(connection.execute(sql, &[Value::from("glad")]).await.unwrap(), changed, "{}", sql);
+    for (rows, (migration, mood)) in (1..).zip(migrations) {
+        connection.run_script(migration).await.unwrap();
+        let uses = [
+            ("INSERT INTO item VALUES ($1)", 1),
+            ("UPDATE item SET mood = $1", rows),
+            ("SELECT mood FROM item WHERE mood = $1", rows),
+        ];
+        for (sql, changed) in uses {
+            assert_eq!(connection.execute(sql, &[Value::from(mood)]).await.unwrap(), changed, "{}: {}", mood, sql);
+        }
     }
-    connection.run_script("ALTER TABLE item ALTER mood TYPE pg_temp.mood USING mood::pg_temp.mood").await.unwrap();
-    for (sql, changed) in [(uses[0].0, 1), (uses[1].0, 2), (uses[2].0, 2)] {
-        assert_eq!(connection.execute(sql, &[Value::from("sad")]).await.unwrap(), changed, "{}", sql);
+
+    // An integer does not take the value that is right once the column is a text.
+    connection.run_script("CREATE TEMP TABLE part (code int4)").await.unwrap();
+    let uses = ["INSERT INTO part VALUES ($1)", "SELECT code FROM part WHERE code = $1"];
+    for sql in uses {
+        assert_eq!(connection.execute(sql, &[Value::from("7")]).await.unwrap(), 1, "{}", sql);
+        assert_eq!(code_of(connection.execute(sql, &[Value::from("A7")]).await), "22P02", "{}", sql);
+    }
+    assert_eq!(connection.execute(uses[1], &[Value::from("7")]).await.unwrap(), 1);
+    connection.run_script("ALTER TABLE part ALTER code TYPE text").await.unwrap();
+    for sql in uses {
+        assert_eq!(connection.execute(sql, &[Value::from("A7")]).await.unwrap(), 1, "{}", sql);
     }
 }
 
@@ -472,29 +498,35 @@ async fn messages_of_a_channel(handle: Handle, peer: Peer) {
     }
 }
 
+/// Sends `request` once `watcher` sees the session of the server process `process` within `pg_sleep`, since the server
+/// ignores a cancel that comes before the statement runs.
+async fn cancel_sleep(database: &Database, watcher: &mut Connection, process: i32, request: &CancelRequest) {
+    let sleeping = "SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND state = 'active' AND wait_event = 'PgSleep'";
+    while watcher.query(sleeping, &[Value::from(process)]).await.unwrap().is_empty() {
+        yield_now().await;
+    }
+    database.cancel(request).await.unwrap();
+}
+
 async fn calls_out_of_time(handle: Handle, peer: Peer) {
     let database = peer.database(&handle);
     let mut connection = database.connect().await.unwrap();
+    let mut holder = database.connect().await.unwrap();
+    let process: i32 = connection.query("SELECT pg_backend_pid()", &[]).await.unwrap()[0].get_at(0).unwrap();
     connection.set_call_deadline(Duration::from_millis(50));
     let request = connection.cancel_request().unwrap();
     assert!(matches!(connection.query("SELECT pg_sleep(60), 'late'", &[]).await, Err(Error::TimedOut)));
     // The call before still runs, so this one waits for it until somebody cancels that.
     assert!(matches!(connection.query("SELECT 'soon'", &[]).await, Err(Error::TimedOut)));
     connection.set_call_deadline(patience());
-    let (answer, cancelled) = join(ask(&mut connection, "SELECT 'now'"), database.cancel(&request)).await;
-    cancelled.unwrap();
-    assert_eq!(answer, "now");
+    let cancelling = cancel_sleep(&database, &mut holder, process, &request);
+    assert_eq!(join(ask(&mut connection, "SELECT 'now'"), cancelling).await.0, "now");
 
-    let (slept, cancelled) = join(connection.query("SELECT pg_sleep(60)", &[]), async {
-        beasync::time::sleep(&handle, Duration::from_millis(100)).await;
-        database.cancel(&request).await
-    })
-    .await;
-    cancelled.unwrap();
+    let cancelling = cancel_sleep(&database, &mut holder, process, &request);
+    let (slept, ()) = join(connection.query("SELECT pg_sleep(60)", &[]), cancelling).await;
     assert_eq!(refusal(slept).diagnostic.code, SqlState::QUERY_CANCELED);
 
     // The lock that comes after its caller left goes back.
-    let mut holder = database.connect().await.unwrap();
     let lock = holder.advisory_lock(811).await.unwrap();
     connection.set_call_deadline(Duration::from_millis(50));
     assert!(matches!(connection.advisory_lock(811).await, Err(Error::TimedOut)));
