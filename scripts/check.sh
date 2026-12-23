@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The check of the repository that builds and tests, the same on a machine and in CI, with no
-# argument: the tests of the release scripts in scripts/release pass; every package has a test program of
-# its own or is wired into the one of tests, depends on nothing but packages of the scope rattlebell and
+# argument: the tests of the scripts themselves pass; every package has a test program of its own or is
+# wired into the one of tests, depends on nothing but packages of the scope rattlebell and
 # beasync at its one version, carries the root LICENSE and proofs/Lib.antt, and passes the local rules of
 # a publish; then each example and each test program pins the toolchain of tests and builds, and each test
 # program runs, on x86-64 Linux beside the servers of scripts/with-tls-peer.sh, scripts/with-redis-peers.sh,
@@ -26,8 +26,8 @@ finish() {
 }
 trap finish EXIT
 
-step="test the release scripts"
-node --test "$root"/scripts/release/*.test.mjs
+step="test the scripts"
+node --test "$root/scripts/**/*.test.mjs"
 
 step="find bell"
 [ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
@@ -36,7 +36,7 @@ for dir in "$root"/packages/*/; do
   name=$(basename "$dir")
 
   step="find the tests of packages/$name"
-  if [ -d "$root/tests/$name" ]; then
+  if [ -f "$root/tests/$name/src/main.rt" ]; then
     program=tests/$name
     path=../../packages/$name
   else
@@ -45,7 +45,7 @@ for dir in "$root"/packages/*/; do
     # The whole line as main writes it, so a call in a comment or of a longer name does not count. The build
     # refuses the call without its mod line.
     grep -Fqx "    $name::run();" "$root/tests/src/main.rt" ||
-      fail "packages/$name has no tests: no tests/$name, and no line $name::run(); in tests/src/main.rt"
+      fail "packages/$name has no tests: no tests/$name/src/main.rt, and no line $name::run(); in tests/src/main.rt"
   fi
   node -e '
     const [manifest, name, path] = process.argv.slice(1);

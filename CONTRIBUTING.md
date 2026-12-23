@@ -155,7 +155,8 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
   `README.md`, `src/lib.rt`, and `LICENSE` and `proofs/Lib.antt` with the bytes of those at the root.
 - `tests/<name>/`, its test program, such as `tests/postgres_async`: a manifest with the toolchain of
   `tests/rattlebell.json` and the dependency `"rattlebell__<name>": { "path": "../../packages/<name>" }`, the lock that
-  `bell install` writes, and `src/main.rt`, which takes what it needs from `tests/kit`.
+  `bell install` writes, and `src/main.rt`, which takes what it needs from `tests/kit`. With each new test program,
+  `timeout-minutes` of the job `verified-build` in `.github/workflows/ci.yml` grows by 60.
 - **Differs:** the section `0.1.0` of `CHANGELOG.md` comes with the pull request that adds the package, once its number
   is known, so that the package stands on `main` ready for its release tag.
 - An example is a private program in `examples/<name>/`, with its own manifest and lock and the toolchain of
