@@ -1,0 +1,47 @@
+use std::net::{Ipv6Addr, SocketAddr};
+use std::time::Duration;
+
+use rattlebell__net_async::order::{alternate_families, decide_head_start};
+
+use crate::runtime::local;
+
+pub fn run() {
+    families_in_turns();
+    head_starts();
+}
+
+fn head_starts() {
+    let millis = Duration::from_millis;
+    // An even share of what is left, up to the 250 milliseconds RFC 8305 recommends and down to the 10 it allows.
+    assert_eq!(decide_head_start(millis(200), 2), millis(100));
+    assert_eq!(decide_head_start(millis(500), 2), millis(250));
+    assert_eq!(decide_head_start(millis(10_000), 2), millis(250));
+    assert_eq!(decide_head_start(millis(100), 10), millis(10));
+    assert_eq!(decide_head_start(millis(5), 10), millis(10));
+    // Nothing left, no end, no address, and more addresses than any host has.
+    assert_eq!(decide_head_start(Duration::ZERO, 2), millis(10));
+    assert_eq!(decide_head_start(Duration::MAX, 1), millis(250));
+    assert_eq!(decide_head_start(millis(200), 0), millis(200));
+    assert_eq!(decide_head_start(Duration::MAX, 0), millis(250));
+    assert_eq!(decide_head_start(millis(200), usize::MAX), millis(10));
+}
+
+fn families_in_turns() {
+    // The family of the first address leads, each keeps its order, and the longer one ends the list.
+    assert_ordered(&[local(1), local(2), local(3), v6(1), v6(2)], &[local(1), v6(1), local(2), v6(2), local(3)]);
+    assert_ordered(&[v6(1), v6(2), local(1), local(2), local(3)], &[v6(1), local(1), v6(2), local(2), local(3)]);
+    assert_ordered(&[local(1), v6(1), v6(2), v6(3)], &[local(1), v6(1), v6(2), v6(3)]);
+    // Families already in turns, one family alone, one address, and none.
+    assert_ordered(&[v6(1), local(1), v6(2), local(2)], &[v6(1), local(1), v6(2), local(2)]);
+    assert_ordered(&[local(2), local(1), local(3)], &[local(2), local(1), local(3)]);
+    assert_ordered(&[v6(1)], &[v6(1)]);
+    assert_ordered(&[], &[]);
+}
+
+fn assert_ordered(addresses: &[SocketAddr], expected: &[SocketAddr]) {
+    assert_eq!(alternate_families(addresses.to_vec()), expected);
+}
+
+fn v6(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv6Addr::LOCALHOST, port))
+}

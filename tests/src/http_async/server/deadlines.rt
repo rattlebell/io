@@ -1,5 +1,5 @@
 //! What becomes of slow and silent clients. Each test sets the deadline it is about short and the others far beyond the
-//! patience of the harness, so a connection that ends shows which one struck.
+//! patience of a test, so a connection that ends shows which one struck.
 
 use std::future::pending;
 use std::time::{Duration, Instant};
@@ -9,9 +9,10 @@ use beasync::{join, join_all, race, Either, Handle};
 use rattlebell__http_async::{serve, Body, Deadlines, Headers, Incoming, Request, Response, Settings, Status};
 
 use super::harness::{
-    far_deadlines, post_chunked, run_on_runtime, with_deadlines, with_state, within_patience, Client, DropWitness,
-    GreedySocket, Reply, Running, SingleListener, Work, GET,
+    answer_in_two_parts, far_deadlines, post_chunked, with_deadlines, with_state, Client, DropWitness, GreedySocket,
+    Reply, Running, SingleListener, Work, GET,
 };
+use crate::runtime::{run_on_runtime, within_patience};
 
 pub fn run() {
     run_on_runtime(slow_and_silent_clients);
@@ -260,14 +261,7 @@ async fn steadily_taken_bytes(handle: Handle) {
 async fn half_closed_client(handle: Handle) {
     let work = Work::new();
     let settings = with_deadlines(far_deadlines());
-    let running = Running::start(&handle, settings, with_state(work.clone(), |work, _| async move {
-        Response::new(Status::OK, Body::stream(move |mut writer| async move {
-            writer.write(b"first ".to_vec()).await?;
-            work.reach_gate().await;
-            writer.write(b"second".to_vec()).await?;
-            Ok(Headers::new())
-        }))
-    }));
+    let running = Running::start(&handle, settings, with_state(work.clone(), answer_in_two_parts));
     let mut client = running.connect().await;
     client.send(GET).await;
     client.end_sending();

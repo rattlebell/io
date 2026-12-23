@@ -1,0 +1,19 @@
+#![dialect(Rust)]
+
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Waker};
+
+use crate::socket::Socket;
+
+/// Whether an idle connection is still fit for use, as far as its socket tells at once: the peer has not ended it, it
+/// is not broken, and it brought no bytes that nobody asked for. A peer that is gone without a word looks quiet.
+///
+/// It polls one read a single time and waits for nothing. After a `false` close the connection, since the read may have
+/// taken a byte out of it.
+#[unconfined]
+pub fn is_quiet<S: Socket>(socket: &S) -> bool {
+    let mut byte = [0];
+    let reading = pin!(socket.read(&mut byte));
+    reading.poll(&mut Context::from_waker(Waker::noop())).is_pending()
+}

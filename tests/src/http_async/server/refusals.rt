@@ -14,9 +14,9 @@ use rattlebell__http_async::{
 use rattlebell__rand::Xoshiro256StarStar;
 
 use super::harness::{
-    a_while, far_deadlines, get, path_of, post, post_chunked, run_on_runtime, with_deadlines, with_state,
-    within_patience, Client, Running, Work, GET,
+    far_deadlines, get, path_of, post, post_chunked, with_deadlines, with_state, Client, Running, Work, GET,
 };
+use crate::runtime::{a_while, run_on_runtime, within_patience};
 
 /// A request behind another one, which nobody may answer once that one is refused.
 const SMUGGLED: &[u8] = b"GET /smuggled HTTP/1.1\r\nHost: a\r\n\r\n";

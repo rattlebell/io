@@ -1,0 +1,35 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::io;
+use std::net::SocketAddr;
+
+/// Why a host was not reached. It holds errors of the kernel, which have no comparison and no hash, so it has none.
+#[derive(Debug)]
+pub enum ConnectError {
+    /// The lookup of the name failed, such as for a host that does not exist.
+    Lookup(io::Error),
+    /// No address of the host took the connection.
+    Refused(
+        /// Each address with its error, in the order they failed.
+        Vec<(SocketAddr, io::Error)>,
+    ),
+    /// The deadline passed during the lookup or while an address had not answered.
+    TimedOut,
+}
+
+impl fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConnectError::Lookup(error) => write!(f, "the lookup of the host failed: {}", error),
+            ConnectError::Refused(failures) => {
+                write!(f, "no address of the host took the connection")?;
+                for (index, (address, error)) in failures.iter().enumerate() {
+                    write!(f, "{} {}: {}", if index == 0 { ":" } else { "," }, address, error)?;
+                }
+                Ok(())
+            }
+            ConnectError::TimedOut => write!(f, "the host was not reached in time"),
+        }
+    }
+}

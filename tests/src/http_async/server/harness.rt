@@ -6,13 +6,15 @@ use std::io;
 use std::net::{Shutdown, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use beasync::net::{TcpListener, TcpStream};
+use beasync::net::TcpStream;
 use beasync::sync::{channel, oneshot, Semaphore};
-use beasync::time::timeout;
 use beasync::{Handle, JoinHandle};
-use rattlebell__http_async::{serve, Answer, Deadlines, Incoming, Listener, Request, Settings, Socket, Target};
+use rattlebell__http_async::{
+    serve, Answer, Body, Deadlines, Headers, Incoming, Listener, Request, Response, Settings, Socket, Status, Target,
+};
+
+use crate::runtime::{bind, patience, within_patience};
 
 rattlebell__http_async::beasync_sockets!(Listening, Stream);
 
@@ -32,24 +34,6 @@ pub fn post_chunked(path: &str, coded: &str) -> Vec<u8> {
     format!("POST {} HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n{}", path, coded).into_bytes()
 }
 
-/// How long a test waits for anything before it counts as hung.
-const PATIENCE_SECONDS: u64 = 20;
-
-/// Runs `test` on a runtime of its own.
-pub fn run_on_runtime<T, F>(test: T)
-where
-    T: FnOnce(Handle) -> F,
-    F: Future<Output = ()>,
-{
-    let runtime = beasync::Runtime::new().unwrap();
-    beasync::block_on(test(runtime.handle().clone()));
-}
-
-/// How long nothing has to happen before it counts as held back.
-pub fn a_while() -> Duration {
-    Duration::from_millis(100)
-}
-
 /// A handler that gets a clone of `state` with each request.
 pub fn with_state<T, H, F>(state: T, handler: H) -> impl Fn(Request<Incoming>) -> F + Send + Sync + 'static
 where
@@ -62,7 +46,7 @@ where
 
 /// Deadlines beyond the patience of a test, for it to shorten the one it is about.
 pub fn far_deadlines() -> Deadlines {
-    let far = Duration::from_secs(3 * PATIENCE_SECONDS);
+    let far = patience() * 3;
     Deadlines { head: far, idle: far, body: far, write: far, slowest: 1000, stop: far }
 }
 
@@ -70,24 +54,10 @@ pub fn with_deadlines(deadlines: Deadlines) -> Settings {
     Settings { deadlines, ..Settings::default() }
 }
 
-/// A listener on a free port of the loopback interface.
-pub fn bind(handle: &Handle) -> (TcpListener, SocketAddr) {
-    let listener = TcpListener::bind(handle, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
-    let address = listener.local_addr().unwrap();
-    (listener, address)
-}
-
 pub fn path_of<B>(request: &Request<B>) -> &str {
     match &request.target {
         Target::Path { path, .. } => path,
         Target::Server => "*",
-    }
-}
-
-pub async fn within_patience<F: Future>(handle: &Handle, awaited: &str, future: F) -> F::Output {
-    match timeout(handle, Duration::from_secs(PATIENCE_SECONDS), future).await {
-        Ok(output) => output,
-        Err(_) => panic!("{} did not come", awaited),
     }
 }
 
@@ -131,6 +101,16 @@ impl Work {
     pub async fn wait_for_drop(&self, handle: &Handle) {
         within_patience(handle, "the drop", self.drops.recv()).await.unwrap();
     }
+}
+
+/// Streams `first `, and `second` once the gate of `work` lets it.
+pub async fn answer_in_two_parts(work: Work, _request: Request<Incoming>) -> Response<Body> {
+    Response::new(Status::OK, Body::stream(move |mut writer| async move {
+        writer.write(b"first ".to_vec()).await?;
+        work.reach_gate().await;
+        writer.write(b"second".to_vec()).await?;
+        Ok(Headers::new())
+    }))
 }
 
 /// Logs and tells that the future which holds it is dropped.
