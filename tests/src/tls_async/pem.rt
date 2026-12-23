@@ -38,6 +38,11 @@ fn whole_texts() {
         format!("{ROOT}\u{feff}{STRANGER}"),
         [ROOT, STRANGER].concat().trim_end().to_string(),
         [ROOT, STRANGER].concat().replace(" CERTIFICATE-----", " X509 CERTIFICATE-----"),
+        // The first file has no line break at its end.
+        format!("{}\u{feff}{STRANGER}", ROOT.trim_end()),
+        format!("{} {STRANGER}", ROOT.trim_end()),
+        // A certificate that someone took out by hand is text between the blocks.
+        format!("{ROOT}# {}\n{STRANGER}", SERVER.trim_end().replace('\n', "\n# ")),
     ];
     for form in forms {
         assert_eq!(parse_roots(form.as_bytes()), both, "{}", form);
@@ -93,11 +98,13 @@ fn blocks_without_a_beginning() {
     assert_eq!(counts(&["-----END CERTIFICATE-----\n", ROOT].concat()), (1, 1));
     assert_eq!(counts("-----END TRUSTED CERTIFICATE-----"), (0, 1));
     assert_eq!(counts("-----END PRIVATE KEY-----"), (0, 0));
-    // Files joined where the first has no line break at its end, so that a line of the next stands behind its last.
+    // Joined files without a line break at their end, so that the last line of one holds the first of the next.
     let root = ROOT.trim_end();
-    assert_eq!(counts(&[root, STRANGER].concat()), (0, 2));
-    assert_eq!(counts(&format!("{root}\u{feff}{STRANGER}")), (0, 2));
-    assert_eq!(counts(&[&KEY[..60], ROOT, STRANGER].concat()), (1, 1));
+    let stranger = STRANGER.trim_end();
+    assert_eq!(counts(&[root, stranger, ROOT].concat()), (3, 0));
+    assert_eq!(counts(&[root, "\u{feff}", stranger, "\u{feff}", ROOT].concat()), (3, 0));
+    assert_eq!(counts(&[STRANGER, KEY.trim_end(), root, KEY].concat()), (2, 0));
+    assert_eq!(counts(&[&KEY[..60], ROOT, STRANGER].concat()), (2, 0));
 }
 
 /// A block is taken as it is or counted, wherever the text is cut or changed.
@@ -110,6 +117,9 @@ fn any_cut_and_any_byte() {
         let expected = if cut < start { (0, 0) } else { (usize::from(cut >= end), usize::from(cut < end)) };
         let roots = parse_roots(&bytes[..cut]);
         assert_eq!((roots.anchors.len(), roots.left_out), expected, "cut after {} bytes", cut);
+        // The file joined behind the cut one is not touched by it.
+        let joined = parse_roots(&[&bytes[..cut], STRANGER.as_bytes()].concat());
+        assert_eq!((joined.anchors.len(), joined.left_out), (expected.0 + 1, expected.1), "cut after {} bytes", cut);
     }
     for place in 0..bytes.len() {
         for byte in [0, b'\n', b'-', b'=', 0xff] {
