@@ -9,9 +9,9 @@ use rattlebell__redis_async::commands::{
     self, Condition, Expiry, GroupStart, ListEnd, ReadOptions, ScanOptions, ScoreBound, ScoredMember, SetOptions,
     StreamBatch, StreamEntry, StreamId, StreamStart, Trim, Wait, XaddOptions, ZaddOptions,
 };
-use rattlebell__redis_async::{Client, Reply, Request, Settings};
+use rattlebell__redis_async::{Client, Reply, Request};
 
-use super::server::{Exchange, Server};
+use super::server::{plain, Exchange, Server};
 use crate::runtime::run_on_runtime;
 
 /// Commands that belong together.
@@ -21,7 +21,7 @@ pub struct Group {
     /// Runs each of them on keys of its own, which it deletes first, and holds each answer.
     pub run: for<'a> fn(&'a Client) -> Pin<Box<dyn Future<Output = ()> + 'a>>,
     /// What goes over the wire meanwhile, in its order.
-    pub script: &'static [Exchange],
+    pub script: &'static [Exchange<'static>],
 }
 
 pub fn groups() -> Vec<Group> {
@@ -40,7 +40,7 @@ pub fn groups() -> Vec<Group> {
 pub fn run() {
     for group in groups() {
         run_on_runtime(async |handle: Handle| {
-            let (server, client) = Server::with_client(&handle, Settings::new("127.0.0.1", 6379));
+            let (server, client) = Server::with_client(&handle, plain());
             server.play(group.script);
             (group.run)(&client).await;
         });

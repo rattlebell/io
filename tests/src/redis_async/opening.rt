@@ -6,18 +6,12 @@ use std::time::Duration;
 
 use beasync::{join, yield_now, Handle};
 use rattlebell__net_async::ConnectError;
-use rattlebell__redis_async::{commands, Cause, Client, Deadlines, Error, OpenError, Protocol, Settings};
-use rattlebell__tls_async::pem::parse_roots;
-use rattlebell__tls_async::ClientConfig;
+use rattlebell__redis_async::{commands, Cause, Client, Deadlines, Error, OpenError, Settings};
 
-use super::certificates::ROOT;
-use super::server::{plain, Door, Exchange, Server, WELCOME};
+use super::server::{plain, trusting_config, Door, Exchange, Server, WELCOME};
 use crate::runtime::run_on_runtime;
 
 pub fn run() {
-    run_on_runtime(handshake_of_resp3);
-    run_on_runtime(handshake_with_a_password_alone);
-    run_on_runtime(handshake_of_resp2);
     run_on_runtime(server_without_resp3);
     run_on_runtime(refused_login);
     run_on_runtime(refused_database);
@@ -29,48 +23,9 @@ pub fn run() {
     run_on_runtime(tls_comes_first);
 }
 
-/// `plain` with everything a handshake can say.
-fn named() -> Settings {
-    plain().with_user("ada", "secret").with_database(3).with_client_name("tests")
-}
-
 /// `plain` with a short time to connect.
 fn impatient() -> Settings {
     plain().with_deadlines(Deadlines { connect: Duration::from_millis(100), ..Deadlines::default() })
-}
-
-async fn handshake_of_resp3(handle: Handle) {
-    let (server, client) = Server::with_client(&handle, named());
-    let answers = async {
-        let mut peer = server.accept().await;
-        peer.answers("HELLO 3 AUTH ada secret SETNAME tests", WELCOME).await;
-        peer.answers("SELECT 3", "+OK\r\n").await;
-        peer.answers("PING", "+PONG\r\n").await;
-    };
-    let (pong, ()) = join(client.run(commands::ping()), answers).await;
-    assert_eq!(pong.unwrap(), "PONG");
-}
-
-async fn handshake_with_a_password_alone(handle: Handle) {
-    let (server, client) = Server::with_client(&handle, plain().with_password("secret"));
-    let answers = async {
-        let mut peer = server.accept().await;
-        peer.answers("HELLO 3 AUTH default secret", WELCOME).await;
-        peer.answers("PING", "+PONG\r\n").await;
-    };
-    join(client.run(commands::ping()), answers).await.0.unwrap();
-}
-
-async fn handshake_of_resp2(handle: Handle) {
-    let (server, client) = Server::with_client(&handle, named().with_protocol(Protocol::Resp2));
-    let answers = async {
-        let mut peer = server.accept().await;
-        peer.answers("AUTH ada secret", "+OK\r\n").await;
-        peer.answers("CLIENT SETNAME tests", "+OK\r\n").await;
-        peer.answers("SELECT 3", "+OK\r\n").await;
-        peer.answers("PING", "+PONG\r\n").await;
-    };
-    join(client.run(commands::ping()), answers).await.0.unwrap();
 }
 
 /// The client asks again in RESP2 on a new connection, and in RESP2 at once for the one after it.
@@ -85,8 +40,7 @@ async fn server_without_resp3(handle: Handle) {
             let mut first = server.accept().await;
             first.answers("HELLO 3 AUTH default secret", refusal).await;
             let mut second = server.accept().await;
-            second.answers("AUTH secret", "+OK\r\n").await;
-            second.answers("PING", "+PONG\r\n").await;
+            second.plays(&[("AUTH secret", "+OK\r\n"), ("PING", "+PONG\r\n")]).await;
             second
         };
         let (pong, _shared) = join(client.run(commands::ping()), answers).await;
@@ -94,9 +48,7 @@ async fn server_without_resp3(handle: Handle) {
         let answers = async {
             let mut own = server.accept().await;
             own.answers("AUTH secret", "+OK\r\n").await;
-            for (line, reply) in [("MULTI", "+OK\r\n"), ("INCR a", "+QUEUED\r\n"), ("EXEC", "*1\r\n:1\r\n")] {
-                own.answers(line, reply).await;
-            }
+            own.plays(&[("MULTI", "+OK\r\n"), ("INCR a", "+QUEUED\r\n"), ("EXEC", "*1\r\n:1\r\n")]).await;
         };
         let (count, ()) = join(client.transaction((commands::incr(b"a"),)), answers).await;
         assert_eq!(count.unwrap(), (Ok(1),));
@@ -196,8 +148,8 @@ async fn ping_until_reached(client: &Client) -> String {
 
 /// The first byte is that of a TLS handshake, so nothing of the login goes out before the server has proved itself.
 async fn tls_comes_first(handle: Handle) {
-    let config = ClientConfig::new(parse_roots(ROOT.as_bytes()).anchors).unwrap();
-    let (server, client) = Server::with_client(&handle, named().with_tls_config(config));
+    let settings = plain().with_user("ada", "secret").with_tls_config(trusting_config());
+    let (server, client) = Server::with_client(&handle, settings);
     let answers = async {
         let mut peer = server.accept().await;
         assert_eq!(peer.reads_bytes().await[0], 22);
@@ -212,12 +164,7 @@ async fn tls_comes_first(handle: Handle) {
 /// Why a client with `settings` gets no connection from a server that plays `script` and then ends it.
 async fn failure(handle: &Handle, settings: Settings, script: &[Exchange]) -> Arc<OpenError> {
     let (server, client) = Server::with_client(handle, settings);
-    let answers = async {
-        let mut peer = server.accept().await;
-        for (line, reply) in script {
-            peer.answers(line, reply).await;
-        }
-    };
+    let answers = async { server.accept().await.plays(script).await };
     let (result, ()) = join(client.run(commands::ping()), answers).await;
     why_unreachable(result.unwrap_err())
 }

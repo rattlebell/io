@@ -5,10 +5,10 @@ use std::fmt::Debug;
 use beasync::{join, Handle};
 use rattlebell__redis_async::commands::{self, StreamId};
 use rattlebell__redis_async::{
-    AnswerError, Command, Double, Error, FromReply, Reply, ReplyError, Request, ServerError, Settings,
+    AnswerError, Command, Double, Error, FromReply, Reply, ReplyError, Request, ServerError,
 };
 
-use super::server::{bulk, Server};
+use super::server::{bulk, plain, Server};
 use crate::runtime::run_on_runtime;
 
 pub fn run() {
@@ -160,13 +160,8 @@ fn errors_inside_an_answer() {
 
 /// Runs `request`, a `PING`, and gives what the caller gets where the server says `reply`.
 async fn answered<T>(handle: &Handle, request: Request<T>, reply: &str) -> Result<T, Error> {
-    let (server, client) = Server::with_client(handle, Settings::new("127.0.0.1", 6379));
-    let answering = async {
-        let mut peer = server.greet().await;
-        peer.answers("PING", reply).await;
-        peer
-    };
-    join(client.run(request), answering).await.0
+    let (server, client) = Server::with_client(handle, plain());
+    join(client.run(request), server.greet_with(&[("PING", reply)])).await.0
 }
 
 async fn own_reader(handle: Handle) {

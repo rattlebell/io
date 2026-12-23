@@ -1,16 +1,12 @@
 //! What a URL means, held by what the server sees of it, since the settings hold a password and show nothing.
 
-use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use beasync::{join, Handle};
-use rattlebell__net_async::Connector;
-use rattlebell__redis_async::{commands, Backlog, Client, Deadlines, Error, Settings, UrlError};
+use rattlebell__redis_async::{commands, Backlog, Deadlines, Error, Settings, UrlError};
 
-use super::server::{Exchange, Server, WELCOME};
-use crate::memory::MemorySocket;
+use super::server::{Door, Exchange, Server, WELCOME};
 use crate::runtime::run_on_runtime;
 
 pub fn run() {
@@ -94,9 +90,7 @@ async fn starts_with(handle: &Handle, url: &str, handshake: &[Exchange]) {
     let (server, client) = Server::with_client(handle, Settings::from_url(url).unwrap());
     let answering = async {
         let mut peer = server.accept().await;
-        for (line, reply) in handshake {
-            peer.answers(line, reply).await;
-        }
+        peer.plays(handshake).await;
         peer.answers("PING", "+PONG\r\n").await;
         peer
     };
@@ -124,18 +118,6 @@ async fn url_with_a_host_alone(handle: Handle) {
     starts_with(&handle, "redis://127.0.0.1/", &[("HELLO 3", WELCOME)]).await;
 }
 
-/// A way to no server, which notes the addresses it was asked for.
-struct Noting(Arc<Mutex<Vec<SocketAddr>>>);
-
-impl Connector for Noting {
-    type Socket = MemorySocket;
-
-    async fn connect(&self, _: &Handle, address: SocketAddr) -> io::Result<MemorySocket> {
-        self.0.lock().unwrap().push(address);
-        Err(io::Error::from(io::ErrorKind::ConnectionRefused))
-    }
-}
-
 /// The brackets of an address of IPv6 are of the URL and not of the address, and the port is 6379 without another.
 async fn address_of_the_host(handle: Handle) {
     let known = [
@@ -144,9 +126,9 @@ async fn address_of_the_host(handle: Handle) {
         ("redis://127.0.0.1", "127.0.0.1:6379"),
     ];
     for (url, address) in known {
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        let client = Client::new(&handle, Noting(asked.clone()), Settings::from_url(url).unwrap());
+        let (server, client) = Server::with_client(&handle, Settings::from_url(url).unwrap());
+        server.set_door(Door::Shut);
         assert!(matches!(client.run(commands::ping()).await, Err(Error::Unreachable(_))), "{}", url);
-        assert_eq!(*asked.lock().unwrap(), [address.parse::<SocketAddr>().unwrap()]);
+        assert_eq!(server.addresses(), [address.parse::<SocketAddr>().unwrap()]);
     }
 }

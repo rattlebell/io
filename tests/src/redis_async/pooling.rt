@@ -51,7 +51,7 @@ async fn caller_dropped_in_the_wait(handle: Handle) {
     let mut own = drop_at(asked, client.run(request("BLPOP gone 5"))).await;
     own.says(&bulk("of the caller who is gone")).await;
     pop_on_a_new_one(&server, &client).await;
-    own.is_left().await;
+    own.expect_leave().await;
     assert_eq!(server.dials(), 2);
 }
 
@@ -66,7 +66,7 @@ async fn timeout_of_the_wait(handle: Handle) {
     assert!(matches!(result, Err(Error::FateUnknown(Cause::TimedOut))));
     own.says(&bulk("too late")).await;
     pop_on_a_new_one(&server, &client).await;
-    own.is_left().await;
+    own.expect_leave().await;
 }
 
 /// One that the server ended, and one that brought bytes nobody asked for.
@@ -76,7 +76,7 @@ async fn connections_spoilt_while_idle(handle: Handle) {
     let mut own = pop_on_a_new_one(&server, &client).await;
     own.says(&bulk("of nobody")).await;
     pop_on_a_new_one(&server, &client).await;
-    own.is_left().await;
+    own.expect_leave().await;
     assert_eq!(server.dials(), 3);
 }
 
@@ -97,18 +97,15 @@ async fn exhausted_pool(handle: Handle) {
 async fn close_with_an_idle_connection(handle: Handle) {
     let (server, client) = Server::with_client(&handle, plain());
     let mut own = pop_on_a_new_one(&server, &client).await;
-    join(client.close(), own.is_left()).await;
+    join(client.close(), own.expect_leave()).await;
     assert!(matches!(client.run(request("BLPOP k 5")).await, Err(Error::Closed)));
 }
 
 /// Runs a blocking command, which has to open a connection, and gives the server's end of it.
 async fn pop_on_a_new_one(server: &Server, client: &Client) -> Peer {
-    let answers = async {
-        let mut own = server.greet().await;
-        own.answers("BLPOP k 5", &bulk("x")).await;
-        own
-    };
-    let (answer, own) = join(client.run(request("BLPOP k 5")), answers).await;
+    let popped = bulk("x");
+    let script = [("BLPOP k 5", popped.as_str())];
+    let (answer, own) = join(client.run(request("BLPOP k 5")), server.greet_with(&script)).await;
     assert_eq!(answer.unwrap().as_bytes(), Some(b"x".as_slice()));
     own
 }
