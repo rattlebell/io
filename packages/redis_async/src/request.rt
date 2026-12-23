@@ -32,13 +32,13 @@ impl Call {
     pub(crate) fn as_one_command(&self) -> Command {
         match self {
             Call::Command(command) => command.clone(),
-            Call::Script { script, keys, arguments } => script.by_source(&slices(keys), &slices(arguments)),
+            Call::Script { script, keys, arguments } => script.by_source(&to_slices(keys), &to_slices(arguments)),
         }
     }
 }
 
 /// `parts` as the machine takes them.
-pub(crate) fn slices(parts: &[Vec<u8>]) -> Vec<&[u8]> {
+pub(crate) fn to_slices(parts: &[Vec<u8>]) -> Vec<&[u8]> {
     parts.iter().map(Vec::as_slice).collect()
 }
 

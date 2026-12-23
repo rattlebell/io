@@ -32,7 +32,6 @@ macro_rules! requests {
     (@ $command:expr, $reader:path) => { Request::read_by($command, $reader) };
 }
 
-// Strings and counters.
 requests! {
     get<T>(key: &[u8]) -> Option<T>;
     set(key: &[u8], value: &[u8]) -> ();
@@ -46,7 +45,6 @@ requests! {
     incrbyfloat(key: &[u8], amount: f64) -> f64;
 }
 
-// Keys.
 requests! {
     del(keys: &[&[u8]]) -> u64;
     unlink(keys: &[&[u8]]) -> u64;
@@ -59,7 +57,6 @@ requests! {
     scan(cursor: u64, options: &ScanOptions) -> ScanPage<Vec<u8>> => commands::read_name_page;
 }
 
-// Hashes.
 requests! {
     hget<T>(key: &[u8], field: &[u8]) -> Option<T>;
     hset(key: &[u8], pairs: &[(&[u8], &[u8])]) -> u64;
@@ -76,7 +73,6 @@ requests! {
     hscan(key: &[u8], cursor: u64, options: &ScanOptions) -> ScanPage<(Vec<u8>, Vec<u8>)> => commands::read_field_page;
 }
 
-// Lists.
 requests! {
     lpush(key: &[u8], values: &[&[u8]]) -> u64;
     rpush(key: &[u8], values: &[&[u8]]) -> u64;
@@ -92,7 +88,6 @@ requests! {
     blmove<T>(source: &[u8], destination: &[u8], from: ListEnd, to: ListEnd, wait: Wait) -> Option<T>;
 }
 
-// Sets.
 requests! {
     sadd(key: &[u8], members: &[&[u8]]) -> u64;
     srem(key: &[u8], members: &[&[u8]]) -> u64;
@@ -104,7 +99,6 @@ requests! {
     sscan(key: &[u8], cursor: u64, options: &ScanOptions) -> ScanPage<Vec<u8>> => commands::read_name_page;
 }
 
-// Sorted sets.
 requests! {
     zadd(key: &[u8], members: &[(&[u8], f64)]) -> u64;
     zadd_with(key: &[u8], members: &[(&[u8], f64)], options: &ZaddOptions) -> u64;
@@ -126,7 +120,6 @@ requests! {
     zscan(key: &[u8], cursor: u64, options: &ScanOptions) -> ScanPage<ScoredMember> => commands::read_scored_page;
 }
 
-// Streams.
 requests! {
     xadd(key: &[u8], fields: &[(&[u8], &[u8])]) -> StreamId;
     xadd_with(key: &[u8], fields: &[(&[u8], &[u8])], options: &XaddOptions) -> Option<StreamId>;
@@ -148,7 +141,6 @@ requests! {
         -> Claimed => commands::read_claimed;
 }
 
-// Scripts and the server.
 requests! {
     eval<T>(source: &[u8], keys: &[&[u8]], arguments: &[&[u8]]) -> T;
     script_load(source: &[u8]) -> String;

@@ -7,12 +7,12 @@ use beasync::{join, Handle};
 use rattlebell__net_async::Connector;
 use rattlebell__redis::Reply;
 
-use crate::batch::{Batch, Calls, Parts};
+use crate::batch::{Batch, Calls};
 use crate::deadline::Deadline;
 use crate::dialing::Dialer;
 use crate::error::{Cause, Error};
 use crate::lending::{new_pool, Lending, Lent};
-use crate::placing::{check_together, place, Place};
+use crate::placing::{check_together, decide_place, Place};
 use crate::request::Request;
 use crate::settings::Settings;
 use crate::shared::Shared;
@@ -56,7 +56,7 @@ impl Client {
     /// nothing by it.
     #[unconfined]
     pub async fn run<T>(&self, request: Request<T>) -> Result<T, Error> {
-        let place = place(&request.call)?;
+        let place = decide_place(&request.call)?;
         let batch = (request,);
         let (answer,) = batch.read_all(self.core.send(batch.calls(), place).await?);
         answer.map_err(Error::Answer)
@@ -120,7 +120,7 @@ impl Core {
                 },
             };
             let may_repeat = calls.is_repeatable && !deadline.left().is_zero();
-            match result.map_err(|error| judge(error, earlier, may_repeat)) {
+            match result.map_err(|error| decide_next(error, earlier, may_repeat)) {
                 Ok(replies) => return Ok(replies),
                 Err(Next::Repeat(cause)) => earlier = Some(cause),
                 Err(Next::Fail(error)) => return Err(error),
@@ -138,7 +138,7 @@ enum Next {
 
 /// Decides whether commands go out again after `error`. `earlier` is how an attempt before this one left their fate
 /// unknown, and `may_repeat` says that they do no harm twice and that there is time left.
-fn judge(error: Error, earlier: Option<Cause>, may_repeat: bool) -> Next {
+fn decide_next(error: Error, earlier: Option<Cause>, may_repeat: bool) -> Next {
     match (error, earlier) {
         (Error::FateUnknown(cause), None) if may_repeat => Next::Repeat(cause),
         // The second attempt sent nothing, so what the caller has to know is the fate of the first.

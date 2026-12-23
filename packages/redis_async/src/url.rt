@@ -8,6 +8,7 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use rattlebell__redis::Protocol;
 use rattlebell__url::{form_decode, parse, percent_decode, Host};
 
+use crate::digits::parse_digits;
 use crate::settings::Settings;
 
 /// The port of a server where the URL names none.
@@ -108,11 +109,7 @@ fn with_login(settings: Settings, login: &str) -> Result<Settings, UrlError> {
 fn read_database(path: &str) -> Result<Option<u32>, UrlError> {
     match path.strip_prefix('/').unwrap_or(path) {
         "" => Ok(None),
-        // `parse` alone would also take a sign.
-        digits if digits.bytes().all(|byte| byte.is_ascii_digit()) => {
-            digits.parse().map(Some).map_err(|_| UrlError::Database)
-        }
-        _ => Err(UrlError::Database),
+        digits => parse_digits(digits).map(Some).ok_or(UrlError::Database),
     }
 }
 

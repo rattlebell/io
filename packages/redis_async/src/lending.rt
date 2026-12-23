@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use beasync::time::timeout;
-use beasync::{race, Either, Handle};
+use beasync::Handle;
 use rattlebell__pool_async::{ConnectionLifecycle, Limits, Pool, Pooled, TakeError};
-use rattlebell__redis::{Command, Event, Execution, Reply, RequestId, SendError};
+use rattlebell__redis::{Command, Event, Execution, Reply};
 
 use crate::dialing::Dialer;
-use crate::error::{Cause, Error, OpenError, Unsendable};
+use crate::error::{Cause, Error, OpenError};
 use crate::link::{new_buffer, Boxed, Link};
 use crate::outstanding::Outstanding;
 use crate::request::Call;
@@ -113,7 +113,7 @@ impl OwnLink {
     #[unconfined]
     pub(crate) async fn exchange(&mut self, calls: &[Call], most: Duration) -> Result<Vec<Reply>, Error> {
         self.begin()?;
-        let requests = self.link.send(calls).map_err(read_refusal)?;
+        let requests = self.link.send(calls)?;
         let mut outstanding = Outstanding::new();
         outstanding.add(requests, (), Instant::now());
         let gathering = async {
@@ -131,12 +131,12 @@ impl OwnLink {
         Ok(replies)
     }
 
-    /// Runs `commands` as one transaction, for `most` at most. Whatever comes of it, nothing is watched after it.
+    /// Runs `commands` as one transaction, for `most` at most. Nothing is watched after it, unless the server refused
+    /// `MULTI`: then no transaction ended, and a connection that watched keys still does.
     #[unconfined]
     pub(crate) async fn execute(&mut self, commands: &[Command], most: Duration) -> Result<Execution, Error> {
         self.begin()?;
-        let sent: RequestId =
-            self.link.with_machine(|machine| machine.send_transaction(commands)).map_err(read_refusal)?;
+        let sent = self.link.send_transaction(commands)?;
         let gathering = async {
             let mut buffer = new_buffer();
             loop {
@@ -148,7 +148,9 @@ impl OwnLink {
         };
         let execution = await_answer(&self.handle, &self.link, most, gathering).await?;
         self.is_busy = false;
-        self.is_watching = false;
+        if !matches!(execution, Execution::Separate { .. }) {
+            self.is_watching = false;
+        }
         Ok(execution)
     }
 
@@ -175,21 +177,8 @@ async fn await_answer<T>(
     most: Duration,
     gathering: impl Future<Output = Result<T, Cause>>,
 ) -> Result<T, Error> {
-    // The answer goes first: a server that refuses a command may close before it has read all of it.
-    match timeout(handle, most, race(gathering, link.write_on())).await {
-        Ok(Either::First(result)) => result.map_err(Error::FateUnknown),
-        Ok(Either::Second(cause)) => Err(Error::FateUnknown(cause)),
+    match timeout(handle, most, link.drive(gathering)).await {
+        Ok(result) => result.map_err(Error::FateUnknown),
         Err(_) => Err(Error::FateUnknown(Cause::TimedOut)),
-    }
-}
-
-/// Why the machine took no request, which left the connection as it was.
-fn read_refusal(error: SendError) -> Error {
-    match error {
-        SendError::Failed(error) => Error::NotSent(Cause::from(error)),
-        // `placing` keeps such a command away, so only one that a later version of the machine refuses gets here.
-        SendError::Reserved { .. } | SendError::Subscribed | SendError::ScriptUnanswered | SendError::NoChannels => {
-            Error::Unsendable(Unsendable::BoundToConnection)
-        }
     }
 }

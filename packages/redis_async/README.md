@@ -267,8 +267,9 @@ are values have the lawful `Eq`, `Ord`, and `Hash`.
 ## Limits
 
 - **No Cluster and no Sentinel** in this version. A client talks to one server, and a `MOVED` or `ASK` of a cluster
-  arrives as the code of a `ServerFault`. Both fit in later without a break: a request is a value whose keys a router
-  can read, and one place in the package decides where a connection goes.
+  arrives as the code of a `ServerFault`. Both fit in later without a break: a request is a value a router can look at
+  before it is sent, and one place in the package decides where a connection goes. To find the keys of a request takes a
+  table by the name of the command, as the package has one for the waits, since only a script names its keys.
 - **No `WAIT` and `WAITAOF`.** They answer for the writes of their own connection, which here are those of everyone.
 - No client certificates, which `rattlebell__tls_async` does not have yet, no client-side caching of RESP3, and no
   sharded publish and subscribe.

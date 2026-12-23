@@ -11,24 +11,21 @@ use crate::request::{Call, Request};
 
 /// The requests of a pipeline or a transaction: a tuple of one to eight of them, whose types may differ, or a `Vec` of
 /// requests of one type, which may be empty. No other type is one.
-pub trait Batch: Parts {
+pub trait Batch {
     /// The answers, in the form and the order of the requests. One that failed leaves the others as they are.
     type Answers;
+
+    /// What the requests send, in order.
+    #[doc(hidden)]
+    fn calls(&self) -> Calls;
 
     /// Reads one reply for each request, in order.
     #[doc(hidden)]
     fn read_all(&self, replies: Vec<Reply>) -> Self::Answers;
 }
 
-/// What the connections see of a batch. No path from outside names it, so no other package makes a batch.
-pub trait Parts {
-    /// What the requests send, in order.
-    #[doc(hidden)]
-    fn calls(&self) -> Calls;
-}
-
-/// What the requests of one batch send, without the types of their answers.
-#[derive(Clone, Default)]
+/// What the requests of one batch send, without the types of their answers. No path from outside names it, so no other
+/// package makes a batch.
 pub struct Calls {
     pub(crate) calls: Vec<Call>,
     /// Whether every one of them may run twice.
@@ -56,14 +53,12 @@ impl<T> Request<T> {
     }
 }
 
-impl<T> Parts for Vec<Request<T>> {
+impl<T> Batch for Vec<Request<T>> {
+    type Answers = Vec<Result<T, AnswerError>>;
+
     fn calls(&self) -> Calls {
         Calls::of(self.iter().map(|request| (&request.call, request.is_repeatable)))
     }
-}
-
-impl<T> Batch for Vec<Request<T>> {
-    type Answers = Vec<Result<T, AnswerError>>;
 
     fn read_all(&self, replies: Vec<Reply>) -> Vec<Result<T, AnswerError>> {
         let mut replies = replies.into_iter();
@@ -73,14 +68,12 @@ impl<T> Batch for Vec<Request<T>> {
 
 macro_rules! tuple_batches {
     ($(($($name:ident $index:tt),+))+) => { $(
-        impl<$($name),+> Parts for ($(Request<$name>,)+) {
+        impl<$($name),+> Batch for ($(Request<$name>,)+) {
+            type Answers = ($(Result<$name, AnswerError>,)+);
+
             fn calls(&self) -> Calls {
                 Calls::of([$((&self.$index.call, self.$index.is_repeatable)),+].into_iter())
             }
-        }
-
-        impl<$($name),+> Batch for ($(Request<$name>,)+) {
-            type Answers = ($(Result<$name, AnswerError>,)+);
 
             fn read_all(&self, replies: Vec<Reply>) -> Self::Answers {
                 let mut replies = replies.into_iter();

@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use rattlebell__redis::{commands, Execution};
 
-use crate::batch::{Batch, Calls, Parts};
+use crate::batch::{Batch, Calls};
 use crate::client::Client;
 use crate::error::{AnswerError, Error, ServerFault};
 use crate::lending::Lent;
-use crate::placing::{check_together, place, Place};
+use crate::placing::{check_together, decide_place, Place};
 use crate::request::{Call, Request};
 
 /// What came of a transaction that depends on watched keys.
@@ -47,7 +47,7 @@ impl Client {
     #[unconfined]
     pub async fn watch(&self, keys: &[&[u8]]) -> Result<Watching, Error> {
         let mut watching =
-            Watching { lent: self.core.lend().await?, answer: self.core.settings.deadlines.answer };
+            Watching { lent: self.core.lend().await?, answer_deadline: self.core.settings.deadlines.answer };
         watching.lent.own().set_watching(true);
         watching.say(Request::new(commands::watch(keys)), Duration::ZERO).await?;
         Ok(watching)
@@ -61,7 +61,7 @@ impl Client {
 pub struct Watching {
     lent: Box<dyn Lent>,
     /// How long the server has for each answer.
-    answer: Duration,
+    answer_deadline: Duration,
 }
 
 impl Watching {
@@ -69,7 +69,7 @@ impl Watching {
     /// watches nothing. After a call that failed without an answer the connection is of no more use.
     #[unconfined]
     pub async fn run<T>(&mut self, request: Request<T>) -> Result<T, Error> {
-        let wait = match place(&request.call)? {
+        let wait = match decide_place(&request.call)? {
             Place::Shared => Duration::ZERO,
             Place::Own { wait } => wait,
         };
@@ -84,7 +84,7 @@ impl Watching {
         if calls.calls.is_empty() {
             return Ok(batch.read_all(Vec::new()));
         }
-        Ok(batch.read_all(self.lent.own().exchange(&calls.calls, self.answer).await?))
+        Ok(batch.read_all(self.lent.own().exchange(&calls.calls, self.answer_deadline).await?))
     }
 
     /// Runs the requests of `batch` as one transaction if none of the watched keys changed. Either way nothing is
@@ -93,7 +93,7 @@ impl Watching {
     pub async fn execute<B: Batch>(mut self, batch: B) -> Result<Executed<B::Answers>, Error> {
         let calls = batch.calls();
         check_together(&calls.calls)?;
-        execute(self.lent.as_mut(), &batch, &calls, self.answer).await
+        execute(self.lent.as_mut(), &batch, &calls, self.answer_deadline).await
     }
 
     /// Gives the keys up without a transaction, and the connection back to the pool. Dropping the `Watching` does so
@@ -109,7 +109,7 @@ impl Watching {
     #[unconfined]
     async fn say<T>(&mut self, request: Request<T>, wait: Duration) -> Result<T, Error> {
         let batch = (request,);
-        let most = self.answer.saturating_add(wait);
+        let most = self.answer_deadline.saturating_add(wait);
         let (answer,) = batch.read_all(self.lent.own().exchange(&batch.calls().calls, most).await?);
         answer.map_err(Error::Answer)
     }
