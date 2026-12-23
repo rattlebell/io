@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use beasync::Handle;
+use beasync::{join, Handle};
 use rattlebell__net_async::Connector;
 use rattlebell__redis::Reply;
 
@@ -81,8 +81,8 @@ impl Client {
     /// server.
     #[unconfined]
     pub async fn close(&self) {
-        self.core.shared.close().await;
-        self.core.pool.close().await;
+        // Side by side, so that the pool refuses new calls too while the shared connection still waits for answers.
+        join(self.core.shared.close(), self.core.pool.close()).await;
     }
 }
 
