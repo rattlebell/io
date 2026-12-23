@@ -13,12 +13,11 @@ use rattlebell__tls_async::pem::parse_roots;
 use super::connector::{Connecting, Stream};
 use crate::certificates::ROOT;
 use crate::peer::Peer;
-use crate::runtime::{bind, local, run_on_runtime};
+use crate::runtime::{bind, local, port_of_peer, run_on_runtime};
 
 pub fn run() {
-    match std::env::var("TLS_PEER_PORT") {
-        Ok(port) => run_on_runtime(|handle| requests_through_a_tunnel(handle, port.parse().unwrap())),
-        Err(_) => println!("http_client_async: openssl is left out, since TLS_PEER_PORT names no port of it"),
+    if let Some(port) = port_of_peer("http_client_async: openssl", "TLS_PEER_PORT") {
+        run_on_runtime(|handle| requests_through_a_tunnel(handle, port));
     }
 }
 

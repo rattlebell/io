@@ -14,9 +14,8 @@ use rattlebell__websocket_async::{Closed, Connection, Origins, Policy, Sender};
 use super::harness::{
     close_payload, echo, far_settings, frame, open_policy, upgrading, Peer, CLOSE, HANDSHAKE, NORMAL, ROOMY, TEXT,
 };
-use crate::http_async::server::harness::{
-    far_deadlines, get, serve_one, with_deadlines, Client, DropWitness, Running, Work,
-};
+use crate::http_async::server::harness::{far_deadlines, get, serve_one, with_deadlines, Client, DropWitness, Work};
+use crate::http_server::Running;
 use crate::memory::{pair, MemorySocket};
 use crate::runtime::{a_while, run_on_runtime, within_patience};
 
@@ -59,7 +58,7 @@ async fn handshake_of_the_rfc_with_a_frame_behind_it(handle: Handle) {
     let handler = upgrading(&handle, open_policy(far_settings()), echo);
     let running = Running::start(&handle, with_deadlines(far_deadlines()), handler);
     let mut peer = Peer::over(&handle, running.connect().await.stream, true);
-    peer.send(&[HANDSHAKE.as_bytes(), &frame(TEXT, b"early", true)].concat()).await;
+    peer.raw.send(&[HANDSHAKE.as_bytes(), &frame(TEXT, b"early", true)].concat()).await;
     let head = peer.read_head().await;
     let mut lines: Vec<String> = head.trim_end().lines().map(str::to_ascii_lowercase).collect();
     lines.retain(|line| !line.starts_with("date: "));

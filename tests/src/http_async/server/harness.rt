@@ -236,7 +236,7 @@ pub type Client<S = Stream> = Peer<S>;
 
 impl<S: Socket> Peer<S> {
     /// Sends `request` and expects a 200 with `body`, behind which the connection stands at the start of a request.
-    pub(super) async fn expect_ok(&mut self, request: &[u8], body: &[u8]) {
+    pub async fn expect_ok(&mut self, request: &[u8], body: &[u8]) {
         self.send(request).await;
         let reply = self.read_reply(false).await;
         assert_eq!((reply.code, reply.body.as_slice()), (200, body));
@@ -261,7 +261,7 @@ impl<S: Socket> Peer<S> {
     }
 
     /// The next response with its body. `to_head` tells that the request was a `HEAD`, whose response has none.
-    pub(super) async fn read_reply(&mut self, to_head: bool) -> Reply {
+    pub async fn read_reply(&mut self, to_head: bool) -> Reply {
         let head = String::from_utf8(self.read_until(b"\r\n\r\n").await).unwrap();
         let mut lines = head.split("\r\n");
         let status_line = lines.next().unwrap();

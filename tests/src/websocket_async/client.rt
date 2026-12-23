@@ -15,12 +15,13 @@ use super::harness::{
     answer_to, client_side, echo, far_settings, frame, next, open_policy, text, upgrading, Connecting, Peer, ROOMY,
     TEXT,
 };
-use crate::http_async::server::harness::{far_deadlines, with_deadlines, Running};
+use crate::certificates::ROOT;
+use crate::http_async::server::harness::{far_deadlines, with_deadlines};
+use crate::http_server::Running;
 use crate::memory::{pair, MemorySocket};
 use crate::runtime::{begin, bind, patience, run_on_runtime, within_patience};
-use crate::tls_async::certificates::ROOT;
 use crate::tls_async::harness::{connected as connected_by_tls, trusting};
-use crate::tls_async::server::{Script, Server, APPLICATION_DATA};
+use crate::tls_server::{Script, Server, APPLICATION_DATA};
 
 pub fn run() {
     run_on_runtime(line_and_host_of_a_request);
@@ -60,9 +61,9 @@ async fn answered(
     let mut peer = Peer::over(handle, of_peer, false);
     let answering = async {
         let head = peer.read_head().await;
-        peer.send(&answer(&head)).await;
+        peer.raw.send(&answer(&head)).await;
         if is_last {
-            peer.socket.shutdown().await.unwrap();
+            peer.raw.stream.shutdown().await.unwrap();
         }
     };
     join(connect_over(handle, of_client, request, far_settings(), patience()), answering).await.0

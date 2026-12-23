@@ -134,7 +134,7 @@ async fn frames_byte_by_byte(handle: Handle) {
     for mut side in both_sides(&handle, 1, far_settings()).await {
         for length in [0, 5, 126] {
             for byte in frame(BINARY, &sample(length), side.is_server) {
-                side.peer.send(&[byte]).await;
+                side.peer.raw.send(&[byte]).await;
             }
             assert_eq!(next(&handle, &mut side.receiver).await, Ok(Message::Binary(sample(length))));
         }
@@ -157,7 +157,7 @@ async fn bytes_behind_the_request(handle: Handle) {
     let (of_server, of_peer) = pair(ROOMY);
     let peer = Peer::over(&handle, of_peer, true);
     let second = frame(TEXT, b"second", true);
-    peer.send(&[HANDSHAKE.as_bytes(), &frame(TEXT, b"first", true), &second[..8]].concat()).await;
+    peer.raw.send(&[HANDSHAKE.as_bytes(), &frame(TEXT, b"first", true), &second[..8]].concat()).await;
     let connection = accepted(&handle, of_server, open_policy(far_settings())).await;
     expect_first_and_second(&handle, connection, peer, &second[8..]).await;
 }
@@ -170,7 +170,7 @@ async fn bytes_behind_the_response(handle: Handle) {
     // Both run in this task, so the client reads only once all of it is there.
     let answering = async {
         let answer = answer_to(&peer.read_head().await, "");
-        peer.send(&[answer.as_bytes(), &frame(TEXT, b"first", false), &second[..4]].concat()).await;
+        peer.raw.send(&[answer.as_bytes(), &frame(TEXT, b"first", false), &second[..4]].concat()).await;
     };
     let connecting = connect_over(&handle, of_client, &request, far_settings(), patience());
     let (connection, ()) = join(connecting, answering).await;
@@ -180,7 +180,7 @@ async fn bytes_behind_the_response(handle: Handle) {
 async fn expect_first_and_second(handle: &Handle, connection: Connection, peer: Peer, rest: &[u8]) {
     let (_open, mut receiver) = connection.split();
     assert_eq!(next(handle, &mut receiver).await, Ok(text("first")));
-    peer.send(rest).await;
+    peer.raw.send(rest).await;
     assert_eq!(next(handle, &mut receiver).await, Ok(text("second")));
 }
 
@@ -192,7 +192,7 @@ async fn frames_of_every_length(handle: Handle) {
             side.sender.send(payload.clone()).await.unwrap();
             if side.is_server {
                 let expected = frame(BINARY, &payload, false);
-                let bytes = read_bytes(&handle, &side.peer.socket, expected.len()).await;
+                let bytes = read_bytes(&handle, &side.peer.raw.stream, expected.len()).await;
                 assert!(bytes == expected, "another frame for {} bytes", length);
             } else {
                 side.peer.expect(BINARY, &payload).await;
@@ -220,7 +220,7 @@ async fn masks_of_a_client(handle: Handle) {
     for message in [shared.clone(), shared, SharedMessage::from("shared")] {
         sender.send(message).await.unwrap();
     }
-    let bytes = read_bytes(&handle, &peer.socket, 3 * 12).await;
+    let bytes = read_bytes(&handle, &peer.raw.stream, 3 * 12).await;
     let mut masks: Vec<&[u8]> = Vec::new();
     for sent in bytes.chunks(12) {
         assert_eq!(sent[..2], [TEXT, 0x80 | 6]);
@@ -263,7 +263,7 @@ async fn pong_without_a_call(handle: Handle) {
 async fn pong_for_each_ping(handle: Handle) {
     for mut side in both_sides(&handle, ROOMY, far_settings()).await {
         let payloads = [b"0", b"1", b"2", b"3", b"4"];
-        side.peer.send(&payloads.map(|payload| frame(PING, payload, side.is_server)).concat()).await;
+        side.peer.raw.send(&payloads.map(|payload| frame(PING, payload, side.is_server)).concat()).await;
         for payload in payloads {
             side.peer.expect(PONG, payload).await;
         }
@@ -321,10 +321,10 @@ async fn any_byte_as_an_answer(handle: Handle, is_server: bool) {
     let start = Instant::now();
     while start.elapsed() < deadlines.pong * 2 {
         side.peer.expect(PING, b"").await;
-        side.peer.send(&message[sent..sent + 1]).await;
+        side.peer.raw.send(&message[sent..sent + 1]).await;
         sent += 1;
     }
-    side.peer.send(&message[sent..]).await;
+    side.peer.raw.send(&message[sent..]).await;
     assert_eq!(next(&handle, &mut side.receiver).await, Ok(Message::Binary(sample(2000))));
 }
 
@@ -353,7 +353,7 @@ async fn peer_held_up_by_the_application(handle: Handle, is_server: bool) {
             assert!(received == Ok(Message::Binary(numbered(index))), "not message {}: {:?}", index, received);
         }
     };
-    join(side.peer.send(&left), receiving).await;
+    join(side.peer.raw.send(&left), receiving).await;
     side.peer.send_frame(PING, b"alive").await;
     loop {
         let came = side.peer.read_frame().await.unwrap();
@@ -369,7 +369,7 @@ async fn untaken_messages_without_a_receiver(handle: Handle) {
         let Side { is_server, sender: _open, receiver, mut peer } = side;
         let left = send_until_held_up(&handle, &peer, is_server).await;
         drop(receiver);
-        peer.send(&left).await;
+        peer.raw.send(&left).await;
         peer.expect_open().await;
     }
 }
@@ -487,7 +487,7 @@ async fn peer_that_takes_nothing(handle: Handle, is_server: bool) {
     side.sender.send(sample(5000)).await.unwrap();
     assert_eq!(next(&handle, &mut side.receiver).await, Err(Ending::TooSlow));
     assert!(start.elapsed() >= write);
-    assert_eq!(read_to_end(&handle, &side.peer.socket).await.len(), NARROW);
+    assert_eq!(read_to_end(&handle, &side.peer.raw.stream).await.len(), NARROW);
 }
 
 /// The peer takes 4 KiB every 10 milliseconds, so the whole message takes longer than the deadline, and no 16 KiB of it
@@ -503,7 +503,7 @@ async fn peer_that_takes_steadily(handle: Handle, is_server: bool) {
     while bytes.len() < whole {
         let due = (bytes.len() + 4096).min(whole);
         while bytes.len() < due {
-            assert!(read_more(&handle, &side.peer.socket, &mut bytes).await.unwrap() > 0);
+            assert!(read_more(&handle, &side.peer.raw.stream, &mut bytes).await.unwrap() > 0);
         }
         sleep(&handle, Duration::from_millis(10)).await;
     }
@@ -516,7 +516,7 @@ async fn broken_protocol(handle: Handle) {
         for (bytes, code, error) in faults(is_server) {
             let mut side = one_side(&handle, is_server, ROOMY, far_settings()).await;
             side.peer.send_frame(TEXT, b"before").await;
-            side.peer.send(&bytes).await;
+            side.peer.raw.send(&bytes).await;
             side.peer.expect(CLOSE, &close_payload(code, "")).await;
             assert_eq!(next(&handle, &mut side.receiver).await, Ok(text("before")));
             assert_eq!(next(&handle, &mut side.receiver).await, Err(Ending::Fault(error)));
@@ -584,7 +584,7 @@ async fn message_beyond_the_limit(handle: Handle) {
         ];
         for (bytes, error) in cases {
             let mut side = one_side(&handle, is_server, ROOMY, at_most(1000)).await;
-            side.peer.send(&bytes).await;
+            side.peer.raw.send(&bytes).await;
             side.peer.expect(CLOSE, &close_payload(1009, "")).await;
             assert_eq!(next(&handle, &mut side.receiver).await, Err(Ending::Fault(error)));
         }

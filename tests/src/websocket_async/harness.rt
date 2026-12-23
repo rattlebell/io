@@ -9,7 +9,7 @@ use beasync::sync::channel;
 use beasync::time::timeout;
 use beasync::{join, yield_now, Handle};
 use rattlebell__http_async::{Answer, Body, Incoming, Request as HttpRequest, Response, Status};
-use rattlebell__net_async::{write_all, Socket};
+use rattlebell__net_async::Socket;
 use rattlebell__websocket::ServerHandshake;
 use rattlebell__websocket_async::{
     accept, connect_over, CloseCode, CloseReason, Connection, Deadlines, Ending, Limits, Message, Origins, Policy,
@@ -17,10 +17,10 @@ use rattlebell__websocket_async::{
 };
 
 use crate::http_async::server::harness::{far_deadlines as far_http_deadlines, path_of, serve_one, with_deadlines};
+use crate::http_server::Stream;
 use crate::memory::{pair, MemorySocket};
-use crate::runtime::{a_while, patience, read_more, sample, within_patience};
-
-pub use crate::http_async::server::harness::Stream;
+use crate::peer;
+use crate::runtime::{a_while, patience, sample, within_patience};
 
 rattlebell__net_async::beasync_connector!(Connecting, Stream);
 
@@ -228,8 +228,8 @@ pub async fn send_until_held_up(handle: &Handle, peer: &Peer, is_server: bool) -
     // the machine is, and once it has, the connection has read the message that holds the peer up.
     let waiting = (64 * 1024usize).div_ceil(numbered(0).len() + 64);
     let mut taken = waiting * (stream.len() / TOO_MANY) + HOLDING;
-    peer.send(&stream[..taken]).await;
-    while let Ok(count) = timeout(handle, a_while(), peer.socket.write(&stream[taken..])).await {
+    peer.raw.send(&stream[..taken]).await;
+    while let Ok(count) = timeout(handle, a_while(), peer.raw.stream.write(&stream[taken..])).await {
         taken += count.unwrap();
         // What the last read had beyond that message comes on top.
         assert!(taken < 80 * 1024, "the peer could write {} bytes", taken);
@@ -247,58 +247,45 @@ pub struct Frame {
 
 /// One end of a connection that sends what the test says, and reads frame by frame.
 pub struct Peer<S = MemorySocket> {
-    handle: Handle,
-    pub socket: S,
-    unread: Vec<u8>,
+    /// The same end, for bytes that are no whole frame.
+    pub raw: peer::Peer<S>,
     /// Whether it plays a client, which masks what it sends.
     is_client: bool,
 }
 
 impl<S: Socket> Peer<S> {
-    pub fn over(handle: &Handle, socket: S, is_client: bool) -> Peer<S> {
-        Peer { handle: handle.clone(), socket, unread: Vec::new(), is_client }
+    pub fn over(handle: &Handle, stream: S, is_client: bool) -> Peer<S> {
+        Peer { raw: peer::Peer::over(handle, stream), is_client }
     }
 
     /// Sends `HANDSHAKE`, and gives the head of the answer.
     pub async fn ask_upgrade(&mut self) -> String {
-        self.send(HANDSHAKE.as_bytes()).await;
+        self.raw.send(HANDSHAKE.as_bytes()).await;
         self.read_head().await
     }
 
     /// Reads the handshake of a client, and accepts it without a subprotocol.
     pub async fn accept_client(&mut self) {
         let head = self.read_head().await;
-        self.send(answer_to(&head, "").as_bytes()).await;
-    }
-
-    /// Sends the bytes as they are.
-    pub async fn send(&self, bytes: &[u8]) {
-        within_patience(&self.handle, "room to send", write_all(&self.socket, bytes)).await.unwrap();
+        self.raw.send(answer_to(&head, "").as_bytes()).await;
     }
 
     pub async fn send_frame(&self, head: u8, payload: &[u8]) {
-        self.send(&frame(head, payload, self.is_client)).await;
+        self.raw.send(&frame(head, payload, self.is_client)).await;
     }
 
     /// The first line and the headers of a request or a response, up to and with its empty line.
     pub async fn read_head(&mut self) -> String {
-        loop {
-            if let Some(start) = self.unread.windows(4).position(|window| window == b"\r\n\r\n") {
-                return String::from_utf8(self.unread.drain(..start + 4).collect()).unwrap();
-            }
-            assert!(self.read_more().await, "the connection ended in a head");
-        }
+        String::from_utf8(self.raw.read_until(b"\r\n\r\n").await).unwrap()
     }
 
-    /// The next frame, or `None` where the connection ends before one.
+    /// The next frame, or `None` where the connection ends before one. It leaves the bytes of a frame that is not whole
+    /// yet, so a dropped call loses none.
     pub async fn read_frame(&mut self) -> Option<Frame> {
-        while self.unread.len() < 2 {
-            if !self.read_more().await {
-                assert!(self.unread.is_empty(), "the connection ended in a frame");
-                return None;
-            }
+        if self.raw.is_at_end().await {
+            return None;
         }
-        let (head, second) = (self.unread[0], self.unread[1]);
+        let second = self.raw.peek(2).await[1];
         assert_eq!(second >= 0x80, !self.is_client, "a client masks each frame, and a server none");
         let wide = match second & 0x7f {
             126 => 2,
@@ -306,20 +293,18 @@ impl<S: Socket> Peer<S> {
             _ => 0,
         };
         let start = 2 + wide + if self.is_client { 0 } else { 4 };
-        self.fill(start).await;
         let length = match wide {
             0 => (second & 0x7f) as usize,
-            _ => self.unread[2..2 + wide].iter().fold(0, |sum, byte| sum << 8 | *byte as usize),
+            _ => self.raw.peek(start).await[2..2 + wide].iter().fold(0, |sum, byte| sum << 8 | *byte as usize),
         };
-        self.fill(start + length).await;
-        let taken: Vec<u8> = self.unread.drain(..start + length).collect();
+        let taken = self.raw.read_exactly(start + length).await;
         let mut payload = taken[start..].to_vec();
         if !self.is_client {
             for (index, byte) in payload.iter_mut().enumerate() {
                 *byte ^= taken[start - 4 + index % 4];
             }
         }
-        Some(Frame { head, payload })
+        Some(Frame { head: taken[0], payload })
     }
 
     /// Expects this frame next.
@@ -339,17 +324,6 @@ impl<S: Socket> Peer<S> {
     /// Expects the end of the connection before any other frame.
     pub async fn expect_end(&mut self) {
         assert_eq!(self.read_frame().await, None);
-    }
-
-    async fn fill(&mut self, count: usize) {
-        while self.unread.len() < count {
-            assert!(self.read_more().await, "the connection ended in a frame");
-        }
-    }
-
-    /// Whether more bytes came before the end of the connection. A reset counts as the end.
-    async fn read_more(&mut self) -> bool {
-        read_more(&self.handle, &self.socket, &mut self.unread).await.unwrap_or(0) > 0
     }
 }
 

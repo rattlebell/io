@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Wake, Waker};
 
 use beasync::{yield_now, Handle};
-use rattlebell__net_async::Socket;
 use rattlebell__websocket_async::{
     Connection, Ending, Hub, Limits, Membership, Overflow, Receiver, Sender, Settings, Tally,
 };
@@ -106,9 +105,8 @@ async fn message_held_once(handle: Handle) {
     let before = resident_bytes();
     assert_eq!(hub.send(vec![1; LENGTH], Overflow::Drop), queued(MEMBERS));
     for (_, _, peer) in &members {
-        // Its first byte shows that the connection has the whole frame.
-        let mut byte = [0; 1];
-        within_patience(&handle, "a byte", peer.socket.read(&mut byte)).await.unwrap();
+        // The first byte shows that the connection has the whole frame.
+        peer.raw.read_one_byte().await;
     }
     let grown = resident_bytes().saturating_sub(before);
     assert!(grown < 8 * LENGTH, "{} bytes for a message of {}", grown, LENGTH);

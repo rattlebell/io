@@ -106,14 +106,15 @@ async fn beat_behind_the_reading(handle: Handle) {
         let farewell = close_payload(4000, "");
         let last = [frame(BINARY, &sample(1000), is_server), frame(CLOSE, &farewell, is_server)];
         // One poll writes both, so one read takes both.
-        peer.send(&last.concat()).await;
+        peer.raw.send(&last.concat()).await;
         peer.expect(PING, b"").await;
 
         let long = sample(120_000);
         sender.send(long.clone()).await.unwrap();
         // It finds room once the long one is on its way.
         within_patience(&handle, "the begin of the long message", sender.send("left out")).await.unwrap();
-        let mut peer = Peer::over(&handle, SteadySocket { handle: handle.clone(), below: peer.socket }, is_server);
+        let steady = SteadySocket { handle: handle.clone(), below: peer.raw.stream };
+        let mut peer = Peer::over(&handle, steady, is_server);
         let receiving = async {
             for _ in 0..62 {
                 assert!(next(&handle, &mut receiver).await == Ok(Message::Binary(sample(1000))));

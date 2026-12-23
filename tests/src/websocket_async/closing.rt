@@ -45,7 +45,7 @@ pub fn run() {
 /// Answers the Close of a connection and ends TCP, and expects nothing more of it but its end.
 async fn answer_close(peer: &mut Peer, payload: &[u8]) {
     peer.send_frame(CLOSE, payload).await;
-    peer.socket.shutdown().await.unwrap();
+    peer.raw.stream.shutdown().await.unwrap();
     peer.expect_end().await;
 }
 
@@ -127,7 +127,7 @@ async fn close_of_the_peer(handle: Handle) {
         let [on_its_way, _] = jam_messages();
         peer.expect(BINARY, &on_its_way).await;
         peer.expect(CLOSE, &close_payload(4001, "")).await;
-        peer.socket.shutdown().await.unwrap();
+        peer.raw.stream.shutdown().await.unwrap();
         peer.expect_end().await;
     }
 }
@@ -160,7 +160,7 @@ fn closes_that_cross() {
             side.peer.send_frame(CLOSE, &close_payload(4001, "")).await;
             let first = side.peer.read_frame().await.unwrap();
             assert_eq!(first.head, CLOSE);
-            side.peer.socket.shutdown().await.unwrap();
+            side.peer.raw.stream.shutdown().await.unwrap();
             side.peer.expect_end().await;
             assert_eq!(next(handle, &mut side.receiver).await, Err(Ending::Closed));
         }
@@ -243,7 +243,7 @@ async fn end_of_tcp_by_the_peer_of_a_client(handle: Handle) {
         let mut client = one_side(&handle, false, ROOMY, far_settings()).await;
         shake_hands(&mut client, does_peer_begin).await;
         assert!(timeout(&handle, a_while(), client.peer.read_frame()).await.is_err(), "the client did not wait");
-        client.peer.socket.shutdown().await.unwrap();
+        client.peer.raw.stream.shutdown().await.unwrap();
         client.peer.expect_end().await;
     }
 }
@@ -288,7 +288,7 @@ async fn held_up_close(handle: Handle, mut side: Side, delay: Delay, close: Dura
     // Its writes fail once the other end is dropped. An empty Pong changes nothing before.
     let pong = frame(PONG, b"", side.is_server);
     let trying = async {
-        while write_all(&side.peer.socket, &pong).await.is_ok() {
+        while write_all(&side.peer.raw.stream, &pong).await.is_ok() {
             sleep(&handle, Duration::from_millis(5)).await;
         }
     };
@@ -304,7 +304,7 @@ async fn end_without_a_close(handle: Handle) {
             let Side { is_server, sender, mut receiver, peer } = side;
             peer.send_frame(TEXT, b"one").await;
             peer.send_frame(TEXT, b"two").await;
-            peer.send(&frame(TEXT, b"never whole", is_server)[..cut]).await;
+            peer.raw.send(&frame(TEXT, b"never whole", is_server)[..cut]).await;
             drop(peer);
             assert_eq!(next(&handle, &mut receiver).await, Ok(text("one")));
             assert_eq!(next(&handle, &mut receiver).await, Ok(text("two")));

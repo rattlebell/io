@@ -12,7 +12,8 @@ use rattlebell__http_async::{
 use rattlebell__websocket_async::{connect, Connection, Limits, Message, Request, Settings};
 
 use super::harness::{echo, open_policy, upgrading, Connecting};
-use crate::http_async::server::harness::{path_of, Running};
+use crate::http_async::server::harness::path_of;
+use crate::http_server::Running;
 use crate::runtime::{patience, port_of_peer};
 
 /// The variable the script hands over the port of the fuzzing server of the suite in.
