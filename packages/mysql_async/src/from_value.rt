@@ -5,9 +5,31 @@
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use rattlebell__mysql::Value;
+use rattlebell__mysql::{Date, DateTime, Decimal, Time, Value};
 
 /// A type a value of a row can be read as, by `Row::get`.
+///
+/// No type here loses a part of a value: a value it cannot hold as a whole is an error. Which columns each reads:
+///
+/// - `i8` to `i128`, `isize`, `u8` to `u128`, `usize`: the integer columns, signed or `UNSIGNED`, and `YEAR`. A number
+///   the type cannot hold is `ValueError::OutOfRange`.
+/// - `bool`: the same columns, `BOOLEAN` among them, where the number is 0 or 1. Any other is `ValueError::OutOfRange`.
+/// - `f64`: `DOUBLE` and `FLOAT`. An integer and a `DECIMAL` are not read, since an `f64` holds only some of them, and
+///   a column should not fail with its first large value: `CAST(… AS DOUBLE)` in the statement says that rounding is
+///   fine.
+/// - `Decimal`: `DECIMAL`, which a `SUM` or an `AVG` of integers gives too.
+/// - `String`: `CHAR`, `VARCHAR`, `TEXT`, `ENUM`, `SET`, and `JSON`.
+/// - `Vec<u8>`: `BINARY`, `VARBINARY`, `BLOB`, `BIT`, and the texts but for the `JSON` of MySQL, as their UTF-8. A text
+///   that is no UTF-8 comes as bytes, so this reads every row of such a column.
+/// - `Date`: `DATE`.
+/// - `Time`: `TIME`.
+/// - `DateTime`: `DATETIME`, and `TIMESTAMP` in the time zone of the session, which is UTC in its known state. The
+///   value names no zone.
+/// - `Option<T>`: what `T` reads, and `NULL` as `None`.
+/// - `Value`: every column, `NULL` too.
+///
+/// `NULL` is `ValueError::Null` for every type but the last two, and a value of any other column
+/// `ValueError::WrongKind`. A program can implement it for types of its own.
 pub trait FromValue: Sized {
     /// Reads `value`, or says why it is none of this type.
     fn from_value(value: &Value) -> Result<Self, ValueError>;
@@ -16,6 +38,76 @@ pub trait FromValue: Sized {
 impl FromValue for Value {
     fn from_value(value: &Value) -> Result<Value, ValueError> {
         Ok(value.clone())
+    }
+}
+
+impl<T: FromValue> FromValue for Option<T> {
+    fn from_value(value: &Value) -> Result<Option<T>, ValueError> {
+        match value {
+            Value::Null => Ok(None),
+            value => T::from_value(value).map(Some),
+        }
+    }
+}
+
+macro_rules! read_integers {
+    ($($integer:ty),*) => {
+        $(impl FromValue for $integer {
+            fn from_value(value: &Value) -> Result<$integer, ValueError> {
+                match value {
+                    Value::Int(number) => <$integer>::try_from(*number).map_err(|_| ValueError::OutOfRange),
+                    Value::UInt(number) => <$integer>::try_from(*number).map_err(|_| ValueError::OutOfRange),
+                    other => Err(refuse(other)),
+                }
+            }
+        })*
+    };
+}
+
+read_integers!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize);
+
+impl FromValue for bool {
+    fn from_value(value: &Value) -> Result<bool, ValueError> {
+        match value {
+            Value::Int(0) | Value::UInt(0) => Ok(false),
+            Value::Int(1) | Value::UInt(1) => Ok(true),
+            Value::Int(_) | Value::UInt(_) => Err(ValueError::OutOfRange),
+            other => Err(refuse(other)),
+        }
+    }
+}
+
+/// The types that take the content of a case as it is.
+macro_rules! read_contents {
+    ($($content:ty: $($case:ident)|+),*) => {
+        $(impl FromValue for $content {
+            fn from_value(value: &Value) -> Result<$content, ValueError> {
+                match value {
+                    $(Value::$case(content))|+ => Ok(content.clone()),
+                    other => Err(refuse(other)),
+                }
+            }
+        })*
+    };
+}
+
+read_contents!(f64: Double, Decimal: Decimal, String: Text | Json, Date: Date, Time: Time, DateTime: DateTime);
+
+impl FromValue for Vec<u8> {
+    fn from_value(value: &Value) -> Result<Vec<u8>, ValueError> {
+        match value {
+            Value::Bytes(bytes) => Ok(bytes.clone()),
+            Value::Text(text) => Ok(text.as_bytes().to_vec()),
+            other => Err(refuse(other)),
+        }
+    }
+}
+
+/// Why `value`, whose kind the type does not take, is not read.
+fn refuse(value: &Value) -> ValueError {
+    match value {
+        Value::Null => ValueError::Null,
+        _ => ValueError::WrongKind,
     }
 }
 
