@@ -1,7 +1,5 @@
 //! The request to cancel, which goes to the server that runs the statement, as well protected as the connection itself.
 
-use std::time::Duration;
-
 use beasync::{join, Handle};
 use rattlebell__postgres_async::{OpenError, TlsMode};
 
@@ -9,7 +7,7 @@ use super::login::{config, greeted_within_tls, within_tls};
 use super::script::{beside, expect_own_answer, plain_config, Host, Reach, END};
 use crate::memory::ROOMY;
 use crate::postgres_async::messages::KEY;
-use crate::runtime::{run_on_runtime, until_ready};
+use crate::runtime::{run_on_runtime, short_deadline, until_ready};
 
 pub fn run() {
     run_on_runtime(over_a_connection_of_its_own);
@@ -67,7 +65,7 @@ async fn within_tls_as_the_connection(handle: Handle) {
 
 async fn server_out_of_reach(handle: Handle) {
     let mut config = plain_config();
-    config.deadlines.connect = Duration::from_millis(60);
+    config.deadlines.connect = short_deadline();
     let host = Host::new(&handle, ROOMY, config);
     let (connection, _peer) = host.connected().await;
     let request = connection.cancel_request().unwrap();

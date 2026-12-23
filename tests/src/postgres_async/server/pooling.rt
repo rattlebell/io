@@ -127,7 +127,7 @@ async fn reset_that_fails(handle: Handle) {
 
 async fn reset_without_an_answer(handle: Handle) {
     let mut config = plain_config();
-    config.deadlines.call = Duration::from_millis(60);
+    config.deadlines.call = short_deadline();
     let (host, pool) = pool_of(&handle, config, Duration::MAX);
     let (mut lent, mut peer) = take_new(&host, &pool).await;
     // The deadline that the caller chose does not hold for the reset.

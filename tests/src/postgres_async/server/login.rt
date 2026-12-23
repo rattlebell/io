@@ -1,7 +1,7 @@
 //! The way to a connection: TLS or not, the login, and all that a server can do wrong there. No error of it shows the
 //! password.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use beasync::{join, join_all, Handle};
 use rattlebell__postgres_async::{
@@ -384,7 +384,7 @@ async fn end_at_each_step(handle: Handle) {
 /// Bytes that never make a login, as fast as the client takes them.
 async fn login_without_an_end(handle: Handle) {
     let mut config = plain_config();
-    config.deadlines.connect = Duration::from_millis(60);
+    config.deadlines.connect = short_deadline();
     config.limits.message = 1 << 12;
     let host = Host::new(&handle, ROOMY, config);
     let settings = setting("application_name", "x").repeat(500);

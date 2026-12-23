@@ -153,11 +153,11 @@ fn impatient_config(silence: u64, call: Duration) -> Config {
 
 /// A server that is gone without a word is found out by a question, and replaced.
 async fn silent_server(handle: Handle) {
-    let (host, mut subscription) = subscribe(&handle, impatient_config(40, Duration::from_millis(60)));
+    let (host, mut subscription) = subscribe(&handle, impatient_config(40, short_deadline()));
     let start = Instant::now();
     let mut peer = listening(&host, &mut subscription).await;
     assert!(matches!(subscription.next().await, Err(Error::TimedOut)));
-    assert!(start.elapsed() >= Duration::from_millis(100));
+    assert!(start.elapsed() >= short_deadline() + Duration::from_millis(40));
     peer.hears(&["Query ", END]).await;
     listening(&host, &mut subscription).await;
 }
