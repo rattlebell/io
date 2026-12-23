@@ -58,8 +58,8 @@ impl<S: Socket> Connection<S> {
     /// the server gave meanwhile. That call waits for the answer to this one, at most for the answer timeout, and else
     /// the connection ends, and the lock with it.
     ///
-    /// A name is compared without its case and has at most 64 characters on MySQL. The server refuses one it cannot
-    /// take by `Error::Server` or `Error::LockRefused`.
+    /// A name is compared without its case. On MySQL it has at most 64 characters, and none that takes four bytes in
+    /// UTF-8, such as an emoji. The server refuses one it cannot take by `Error::Server` or `Error::LockRefused`.
     #[unconfined]
     pub async fn lock(&mut self, name: &str, wait: Duration) -> Result<Option<NamedLock<'_, S>>, Error> {
         lock(&mut self.session, name, wait).await

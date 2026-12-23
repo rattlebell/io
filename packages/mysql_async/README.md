@@ -6,8 +6,8 @@ when they drop, named locks, scripts for migrations, and a pool that resets each
 
 - **MySQL cannot be reached over TLS yet.** MySQL 8.4 and 9.7 agree on a key by P-256, P-384, or P-521 alone, and
   [`rattlebell__tls`][tls] 0.1.0 offers X25519 alone. So such a server refuses each handshake, which is
-  `ConnectError::Tls`, also with `ssl-mode=PREFERRED`. MariaDB takes X25519. Reach MySQL by `ssl-mode=DISABLED`, and
-  only where nobody can be on the way, such as on the same machine.
+  `ConnectError::Tls`, also with `ssl-mode=PREFERRED`. MariaDB takes X25519. "MySQL without TLS" below says how to
+  reach MySQL until then, and where that is safe.
 - **Every session starts in the same state**, whatever the server is set to. "The state of a session" below has it.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
@@ -37,7 +37,7 @@ fn main() -> Result<(), String> {
     })
 }
 
-async fn sell(pool: &Pool<Connecting>, title: &str, count: i64) -> Result<(), String> {
+async fn sell(pool: &Pool<Stream>, title: &str, count: i64) -> Result<(), String> {
     let mut connection = pool.take().await.map_err(text)?;
 
     // Whatever returns before the commit rolls back.
@@ -66,6 +66,8 @@ program declares its sockets.
 
 ## API
 
+Each async function is `#[unconfined]`, and so are `Client::new`, `Pool::new`, and the clone of a `Pool`.
+
 ### Settings
 
 - `Settings::from_url(url) -> Result<Settings, SettingsError>`, or `Settings::new(host, user)`, whose public fields a
@@ -77,18 +79,20 @@ program declares its sockets.
 The URL has the scheme `mysql` or `mariadb`, which mean the same, then the user, the password, the host, the port, and
 the database, each percent-decoded: an `@` of a password is `%40`. Its parameters, each at most once:
 
-| Parameter                | Its value                                 | The field of `Settings`           | Default      |
-| ------------------------ | ----------------------------------------- | --------------------------------- | ------------ |
-| `ssl-mode`               | one of the five names below, in any case  | `ssl_mode`                        | `Verified`   |
-| `ssl-ca`                 | the path of a PEM file                    | `trust`, as `Trust::File`         | `System`     |
-| `get-server-public-key`  | `true` or `false`                         | `server_key`, as `Asked`          | `Unused`     |
-| `server-public-key-path` | the path of a PEM file                    | `server_key`, as `File`           | `Unused`     |
-| `connect-timeout`        | whole seconds, at least 1                 | `connect_timeout`                 | 10 seconds   |
-| `answer-timeout`         | whole seconds, at least 1                 | `answer_timeout`                  | 60 seconds   |
-| `statement-cache`        | a whole number                            | `statement_cache`                 | 100          |
+| Parameter                | Its value                                | The field of `Settings`   | Default    |
+| ------------------------ | ---------------------------------------- | ------------------------- | ---------- |
+| `ssl-mode`               | one of the five names below, in any case | `ssl_mode`                | `Verified` |
+| `ssl-ca`                 | the path of a PEM file                   | `trust`, as `Trust::File` | `System`   |
+| `get-server-public-key`  | `true` or `false`                        | `server_key`, as `Asked`  | `Unused`   |
+| `server-public-key-path` | the path of a PEM file                   | `server_key`, as `File`   | `Unused`   |
+| `connect-timeout`        | whole seconds, at least 1                | `connect_timeout`         | 10 seconds |
+| `answer-timeout`         | whole seconds, at least 1                | `answer_timeout`          | 60 seconds |
+| `statement-cache`        | a whole number                           | `statement_cache`         | 100        |
 
-An unknown parameter is an error, since a typo in `ssl-mode` must not weaken a connection. No `SettingsError` repeats a
-part of the URL. Two fields have no parameter: `max_packet_bytes`, 64 MiB, and `max_result_bytes`, 256 MiB.
+In a parameter a `+` is a blank, as in every query of a URL, and `%2B` is a `+`. An unknown parameter is an error, since
+a typo in `ssl-mode` must not weaken a connection. No `SettingsError` repeats a part of the URL. Three fields have no
+parameter: `max_packet_bytes`, 64 MiB; `max_result_bytes`, 256 MiB; and `ping_after`, 30 seconds, how long a connection
+may lie idle in a pool before the server is asked for a sign of life.
 
 ### Statements
 
@@ -101,8 +105,11 @@ statements takes a `&mut Session<S>` and works in each. All of these are async b
 - `stream(sql, &[Value]) -> Result<Results<'_, S>, Error>`: one row at a time by `next_row`, however many there are;
   `next_result`, `columns`, and `completion` beside it.
 - `run_text(statement) -> Result<Vec<ResultSet>, Error>`: one statement that cannot be prepared, such as `LOCK TABLES`.
-- `run_script(script) -> Result<(), ScriptError>`: many, such as a migration. It is cut at `;` and by `DELIMITER`, as
-  the client `mysql` does it, and stops at the first one that fails, whose number the error has.
+- `run_script(script) -> Result<(), ScriptError>`: many, such as a migration. It is cut at `;` outside of quotes and
+  comments, and by `DELIMITER`, as the client `mysql` does it, and stops at the first one that fails, whose number the
+  error has. Unlike there, `DELIMITER` counts only at the start of a line and takes its word as it stands, without
+  quotes, and no other command of the client is known, such as `source`. The doc of `script::cut_statements` has every
+  difference.
 - `warnings() -> Result<Vec<Warning>, Error>`: those of the last statement.
 - `set_answer_timeout(most)`: for one slow statement.
 
@@ -110,14 +117,29 @@ statements takes a `&mut Session<S>` and works in each. All of these are async b
 from it, so none can change what it does. The two that begin with `run_` take no values, and are for a text you wrote
 yourself: never format a value into it.
 
-A `Row` gives a value by `get::<T>(index)` and `get_named::<T>(name)`, for each `T` that is a `FromValue`, whose doc
-says which columns each type reads. `row.values()` and `row.into_values()` give the `Value`s themselves. `Value`,
-`Decimal`, `Date`, `Time`, `DateTime`, `Column`, and `Completion` are those of [`rattlebell__mysql`][mysql].
+A `Row` gives a value by `get::<T>(index)` and `get_named::<T>(name)`, for each `T` that is a `FromValue`:
+
+| `T`                           | The columns it reads                                                          |
+| ----------------------------- | ----------------------------------------------------------------------------- |
+| every integer, such as `i64`  | the integers and `YEAR`, as far as the type holds the number                  |
+| `bool`                        | the same, where the number is 0 or 1                                          |
+| `f64`                         | `DOUBLE` and `FLOAT`; for a `DECIMAL` or an integer write `CAST(… AS DOUBLE)` |
+| `Decimal`                     | `DECIMAL`, which a `SUM` of integers gives too                                |
+| `String`                      | the texts, `ENUM`, `SET`, and `JSON`                                          |
+| `Vec<u8>`                     | the bytes, `BIT`, and the texts, but not the `JSON` of MySQL                  |
+| `Date`, `Time`, `DateTime`    | `DATE`; `TIME`; `DATETIME` and `TIMESTAMP`                                    |
+| `Option<T>`                   | what `T` reads, and `NULL`                                                    |
+| `Value`                       | every column                                                                  |
+
+None of them loses a part of a value: what a type cannot hold as a whole is a `ReadError`. `row.values()` and
+`row.into_values()` give the `Value`s themselves. `Value`, `Decimal`, `Date`, `Time`, `DateTime`, `Column`, and
+`Completion` are those of [`rattlebell__mysql`][mysql].
 
 ### Transactions and locks
 
 - `connection.begin()`, and `begin_with(TransactionOptions)` for an `Isolation` or a read-only one, give a
-  `Transaction`, which ends by `commit()` or `rollback()`. `savepoint()` gives a `Transaction` inside of it.
+  `Transaction`, which ends by `commit()` or `rollback()`. `savepoint()` gives a `Transaction` inside of it, which can
+  be taken back alone.
 - `connection.lock(name, wait) -> Result<Option<NamedLock>, Error>`: a lock by `GET_LOCK`, or `None` where another
   session kept it for all of `wait`. It ends by `release()`, and has `begin`, `begin_with`, and `lock` as a connection
   does, for a migration under a lock.
@@ -125,10 +147,11 @@ says which columns each type reads. `row.values()` and `row.into_values()` give 
 ### Connections and the pool
 
 - `Connection` has `ping`, `reset`, `close`, `server_version`, and `connection_id`, which `KILL` takes.
-- `Pool::new(PoolLimits, client)`, whose clones are the same pool; `take() -> Result<PooledConnection,
+- `Pool::new(PoolLimits, client) -> Pool<S>`, whose clones are the same pool; `take() -> Result<PooledConnection<S>,
   TakeError<ConnectError>>`; and `close()`. `PoolLimits` and `TakeError` are those of
   [`rattlebell__pool_async`][pool_async], whose README has the defaults, such as 10 connections and 30 seconds of
-  waiting.
+  waiting. `S` is the socket and not the connector: `Pool<Stream>` in the example. Generic code over it asks for
+  `S: Socket`.
 
 ### Errors
 
@@ -148,7 +171,7 @@ Each session is put into it after the login and after each reset, by this one st
 
 ```sql
 SET NAMES utf8mb4, time_zone = '+00:00', autocommit = 1, sql_mode =
-    'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'
+'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION'
 ```
 
 - **No setting changes it**, since code that writes statements rests on it: under this SQL mode a backslash escapes in a
@@ -163,11 +186,11 @@ SET NAMES utf8mb4, time_zone = '+00:00', autocommit = 1, sql_mode =
 - **TLS always checks the chain of the certificate and its name.** There is no mode without the check. To reach a server
   with a certificate of your own, trust its CA by `ssl-ca`. The five names of `ssl-mode` mean:
 
-  | `ssl-mode`                                 | `SslMode`   | What it does here                                         |
-  | ------------------------------------------ | ----------- | --------------------------------------------------------- |
-  | `DISABLED`                                 | `Disabled`  | no TLS                                                    |
-  | `PREFERRED`                                | `Preferred` | checked TLS where the server offers it, else none         |
-  | `REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY` | `Verified`  | checked TLS, or no connection                             |
+  | `ssl-mode`                                 | `SslMode`   | What it does here                                 |
+  | ------------------------------------------ | ----------- | ------------------------------------------------- |
+  | `DISABLED`                                 | `Disabled`  | no TLS                                            |
+  | `PREFERRED`                                | `Preferred` | checked TLS where the server offers it, else none |
+  | `REQUIRED`, `VERIFY_CA`, `VERIFY_IDENTITY` | `Verified`  | checked TLS, or no connection                     |
 
 - **`PREFERRED` protects from nobody who can change bytes**, since such a one hides the offer of the server. It does not
   fall back after a check that failed.
@@ -180,6 +203,22 @@ SET NAMES utf8mb4, time_zone = '+00:00', autocommit = 1, sql_mode =
   `public_key.pem` of the server is the better way.
 - **`LOAD DATA LOCAL INFILE` is always refused**, also where the server allows it: the client never offers it, and a
   server that asks for a file of your machine all the same ends the connection. There is no switch.
+
+### MySQL without TLS
+
+Such a connection keeps the password secret and nothing else: whoever is on the way reads and changes every statement
+and every row. So use it only where nobody can be, such as on the same machine or inside a tunnel. The URL is
+
+```text
+mysql://app:secret@localhost/shop?ssl-mode=DISABLED&server-public-key-path=/etc/db/public_key.pem
+```
+
+- The file is a copy of `public_key.pem` in the data directory of the server. `SHOW STATUS LIKE
+  'Caching_sha2_password_rsa_public_key'` gives its text too.
+- Without a key a login works only while the server remembers the account. A restart or a `FLUSH PRIVILEGES` ends that,
+  and every login is `ConnectError::PasswordNeedsTls` from then on. So always name the key.
+- The key has 2048 to 8192 bits, and an odd exponent above 1 of at most 32 bits. The password has at most as many bytes
+  as the key less 43, which is 213 for a key of 2048 bits.
 
 ## How it behaves
 
@@ -195,10 +234,11 @@ SET NAMES utf8mb4, time_zone = '+00:00', autocommit = 1, sql_mode =
   statement such as `CREATE TABLE` commits it. The next statement, or the `commit`, is then refused and not sent, since
   it would run outside of any transaction. A migration that has DDL in a transaction meets this first: run DDL outside
   of one.
-- **The pool resets a session when it comes back**, in a task of its own and within 5 seconds: an open transaction,
-  locks, variables, temporary tables, prepared statements, and the answer timeout are gone, and the state above is set
-  again. What fails or is cancelled there closes the connection. Until the reset ends the connection keeps its place
-  under the limit. One that lay idle for 30 seconds or longer gets a ping before it goes out.
+- **The pool resets a session when it comes back**, in a task of its own: an open transaction, locks, variables,
+  temporary tables, prepared statements, and the answer timeout are gone, and the state above is set again. What fails
+  or is cancelled there closes the connection. Until the reset ends the connection keeps its place under the limit. One
+  that lay idle for `ping_after` or longer gets a ping before it goes out. The reset and the ping each have
+  `connect_timeout`, since a new connection is there in that time.
 - **A `USE` ends a pooled connection.** No reset takes it back, so a session with another database than after its login
   is closed, and `Connection::reset` gives `Error::DatabaseChanged`. Name the database in the statement, or hold a pool
   for each.
@@ -218,8 +258,9 @@ SET NAMES utf8mb4, time_zone = '+00:00', autocommit = 1, sql_mode =
 
 ## Traits
 
-`SslMode`, `Trust`, `ServerKey`, `ServerError`, `Warning`, `WarningLevel`, `ReadError`, `ValueError`, `SettingsError`,
-and `ServerKeyError` have the lawful `Eq`, `Ord`, and `Hash`. These have fewer traits:
+`SslMode`, `Trust`, `ServerKey`, `TransactionOptions`, `Isolation`, `ServerError`, `Warning`, `WarningLevel`,
+`ReadError`, `ValueError`, `SettingsError`, `ServerKeyError`, and `script::Unclosed` have the lawful `Eq`, `Ord`, and
+`Hash`. These have fewer traits:
 
 - `Settings`, `Password`, and `Client` hold the password, and `Session`, `Connection`, `Results`, `Transaction`,
   `NamedLock`, `Pool`, and `PooledConnection` stand for connections with their secrets. So they have no comparison, no
@@ -239,8 +280,9 @@ and 12.3, and CI does so for each change. The same behaviour is held against a s
 
 - No compression, no client certificates, no other method of authentication such as `client_ed25519`, no replication,
   and no several statements in one command. TLS is 1.3 alone, by [`rattlebell__tls_async`][tls_async].
-- A statement above `max_allowed_packet` of the server, which can be far below `max_packet_bytes`, is the error 1153.
-  The server ends the connection with it, also where it comes as `Error::Server`, and the next call then says so.
+- A statement above `max_allowed_packet` of the server, which can be far below `max_packet_bytes`, is
+  `Error::EndedByServer` with 1153: the server ends the connection for it.
+- The name of a lock has at most 64 characters on MySQL, and none that takes four bytes in UTF-8, such as an emoji.
 - A statement that failed is never sent again by itself. After a deadlock, repeat the whole transaction.
 - No secret is erased from memory when a connection ends, and nobody has audited the code.
 

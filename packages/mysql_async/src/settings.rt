@@ -130,9 +130,9 @@ pub enum Trust {
     Anchors(Vec<TrustAnchor>),
 }
 
-/// The RSA key a password is encrypted under for a server that asks for it without TLS, as `caching_sha2_password` does:
-/// in MySQL at the first login of an account since the start of the server, and in MariaDB at every one. Over TLS it is
-/// not used.
+/// The RSA key a password is encrypted under for a server that asks for it without TLS, as `caching_sha2_password`
+/// does: in MySQL at the first login of an account since the start of the server, and in MariaDB at every one. Over TLS
+/// it is not used.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ServerKey {
     /// None: such a login is refused by `ConnectError::PasswordNeedsTls`.
