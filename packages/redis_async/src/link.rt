@@ -69,15 +69,12 @@ impl<S: Socket> Wire for S {
 /// A connection whose server has accepted the handshake.
 pub(crate) struct Link {
     wire: Box<dyn Wire>,
-    state: Mutex<State>,
+    machine: Mutex<Connection>,
     /// Gets a permit whenever the machine may have something to write.
     unwritten: Semaphore,
-}
-
-struct State {
-    machine: Connection,
-    /// A write is under way. One that was dropped there leaves it set, and a part of a command at the server.
-    is_writing: bool,
+    /// Holds its one permit while no write is under way. A write that was dropped there never gives it back, since it
+    /// left a part of a command at the server.
+    idle: Semaphore,
 }
 
 impl Link {
@@ -86,8 +83,9 @@ impl Link {
     pub(crate) async fn open<S: Socket>(socket: S, options: &Options) -> Result<Link, OpenError> {
         let link = Link {
             wire: Box::new(socket),
-            state: Mutex::new(State { machine: Connection::new(options), is_writing: false }),
+            machine: Mutex::new(Connection::new(options)),
             unwritten: Semaphore::new(1),
+            idle: Semaphore::new(1),
         };
         let mut buffer = new_buffer();
         let cause = match race(link.next_event(&mut buffer), link.write_on()).await {
@@ -102,21 +100,21 @@ impl Link {
     #[unconfined]
     fn refusal(&self) -> Option<ServerFault> {
         // A machine that failed answers why again.
-        match self.state().machine.next_event() {
+        match self.machine().next_event() {
             Err(ConnectionError::Refused(error)) => Some(ServerFault::from(error)),
             Ok(_) | Err(ConnectionError::Protocol(_) | ConnectionError::TransactionOpen(_)) => None,
         }
     }
 
     #[unconfined]
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap()
+    fn machine(&self) -> MutexGuard<'_, Connection> {
+        self.machine.lock().unwrap()
     }
 
     /// Makes one use of the machine, whose output `write_on` then writes. `take` runs under the lock.
     #[unconfined]
     pub(crate) fn with_machine<T>(&self, take: impl FnOnce(&mut Connection) -> T) -> T {
-        let output = take(&mut self.state().machine);
+        let output = take(&mut self.machine());
         self.unwritten.add_permits(1);
         output
     }
@@ -136,24 +134,36 @@ impl Link {
     #[unconfined]
     pub(crate) async fn write_on(&self) -> Cause {
         loop {
-            // The semaphore is never closed, so each round waits for a new permit.
+            // Neither semaphore is ever closed, so each round waits for a new permit.
             if let Ok(permit) = self.unwritten.acquire().await {
                 permit.forget();
             }
-            let output = {
-                let mut state = self.state();
-                let output = state.machine.take_output();
-                state.is_writing = !output.is_empty();
-                output
-            };
+            let idle = self.idle.acquire().await;
+            let output = self.machine().take_output();
             if output.is_empty() {
                 continue;
+            }
+            if let Ok(permit) = idle {
+                permit.forget();
             }
             if let Err(error) = self.wire.write_all(&output).await {
                 return Cause::Socket(error.kind());
             }
-            self.state().is_writing = false;
+            self.idle.add_permits(1);
         }
+    }
+
+    /// Whether no write is under way. What is sent during one piles up behind bytes the server does not take.
+    #[unconfined]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.idle.available_permits() == 1
+    }
+
+    /// Waits until `is_idle`.
+    #[unconfined]
+    pub(crate) async fn until_idle(&self) {
+        // The permit goes back at once.
+        let _ = self.idle.acquire().await;
     }
 
     /// Waits for the next event. A call that is dropped before it is ready loses nothing.
@@ -179,10 +189,10 @@ impl Link {
     #[unconfined]
     pub(crate) fn is_clean(&self) -> bool {
         let is_settled = {
-            let mut state = self.state();
-            !state.is_writing && state.machine.pending() == 0 && matches!(state.machine.next_event(), Ok(None))
+            let mut machine = self.machine();
+            machine.pending() == 0 && matches!(machine.next_event(), Ok(None))
         };
-        is_settled && self.wire.is_quiet()
+        is_settled && self.is_idle() && self.wire.is_quiet()
     }
 
     /// Ends the connection in the way a server expects. It has no deadline of its own.
