@@ -1,9 +1,9 @@
 //! What waits for the reader of a subscriber, through a server that says more than the backlog holds.
 
 use beasync::{join, Handle};
-use rattlebell__redis_async::{Backlog, Settings, Subscriber, SubscriberEvent};
+use rattlebell__redis_async::{Backlog, Subscriber, SubscriberEvent};
 
-use super::server::{Peer, Server};
+use super::server::{confirmation, plain, published, Peer, Server};
 use crate::runtime::{poll_once, run_on_runtime};
 
 pub fn run() {
@@ -15,8 +15,7 @@ pub fn run() {
 
 /// A subscriber to the channel `c` whose reader reads nothing yet, with room for `messages` and `bytes`.
 async fn listen(handle: &Handle, messages: usize, bytes: usize) -> (Server, Subscriber, Peer) {
-    let settings = Settings::new("127.0.0.1", 6379).with_backlog(Backlog { messages, bytes });
-    let (server, client) = Server::with_client(handle, settings);
+    let (server, client) = Server::with_client(handle, plain().with_backlog(Backlog { messages, bytes }));
     let subscriber = client.subscriber();
     let confirming = confirm(&server);
     let (subscribed, peer) = join(subscriber.subscribe(&[b"c"]), confirming).await;
@@ -25,17 +24,17 @@ async fn listen(handle: &Handle, messages: usize, bytes: usize) -> (Server, Subs
 }
 
 async fn confirm(server: &Server) -> Peer {
-    let mut peer = server.greet().await;
-    peer.answers("SUBSCRIBE c", ">3\r\n$9\r\nsubscribe\r\n$1\r\nc\r\n:1\r\n").await;
-    peer
+    server.greet_with(&[("SUBSCRIBE c", &confirmation("subscribe", "c", 1))]).await
 }
 
 /// Publishes `payloads`, and returns once the subscriber has them all.
 async fn publish(subscriber: &Subscriber, peer: &mut Peer, payloads: &[&str]) {
     for payload in payloads {
-        peer.says(&format!(">3\r\n$7\r\nmessage\r\n$1\r\nc\r\n${}\r\n{}\r\n", payload.len(), payload)).await;
+        peer.says(&published("c", payload)).await;
     }
-    let confirming = peer.answers("UNSUBSCRIBE x", ">3\r\n$11\r\nunsubscribe\r\n$1\r\nx\r\n:1\r\n");
+    // The answer comes behind the messages, so they are all in the backlog by then.
+    let confirmed = confirmation("unsubscribe", "x", 1);
+    let confirming = peer.answers("UNSUBSCRIBE x", &confirmed);
     join(subscriber.unsubscribe(&[b"x"]), confirming).await.0.unwrap();
 }
 
@@ -63,13 +62,16 @@ async fn bound_of_the_bytes(handle: Handle) {
     assert_eq!(read_waiting(&subscriber).await, ["aaa", "bbb", "-1", "d", "-1"]);
 }
 
-/// Where the reader takes some and falls behind again, each gap has its mark in its place.
+/// Where the reader takes some and falls behind again, each gap has its mark in its place. One that has caught up hears
+/// the next message.
 async fn marks_between_messages(handle: Handle) {
     let (_server, subscriber, mut peer) = listen(&handle, 2, 1000).await;
     publish(&subscriber, &mut peer, &["1", "2", "3"]).await;
     assert!(matches!(subscriber.next().await, Some(SubscriberEvent::Message(_))));
     publish(&subscriber, &mut peer, &["4", "5", "6"]).await;
     assert_eq!(read_waiting(&subscriber).await, ["2", "-1", "4", "-2"]);
+    publish(&subscriber, &mut peer, &["7"]).await;
+    assert_eq!(read_waiting(&subscriber).await, ["7"]);
 }
 
 /// A full backlog takes the events of the connection into its mark, so a server that comes and goes costs no memory.

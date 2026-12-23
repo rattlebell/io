@@ -1,14 +1,16 @@
 //! Which connection a command runs on, and which commands the client does not send at all.
 
 use beasync::{join, Handle};
+use rattlebell__redis::{Connection, Options, Protocol, SendError};
 use rattlebell__redis_async::commands::{self, Wait};
 use rattlebell__redis_async::{Client, Error, Unsendable};
 
-use super::server::{plain, request, Server};
+use super::server::{command, plain, request, Server};
 use crate::runtime::run_on_runtime;
 
-/// The commands the machine of the protocol refuses itself: the names in `reserved` of `connection.rt` of
-/// `rattlebell__redis` 0.1, and `CLIENT REPLY`. That package is no dependency of this program, so they are written out.
+/// The commands the machine of the protocol, `rattlebell__redis::Connection`, refuses itself. It gives out no list of
+/// them, so they are written out from `reserved` in its `connection.rt`, and `commands_of_the_machine` holds that it
+/// refuses each.
 const RESERVED: [&str; 16] = [
     "HELLO 3",
     "RESET",
@@ -29,7 +31,7 @@ const RESERVED: [&str; 16] = [
 ];
 
 /// The commands that only a shared connection cannot take.
-const BOUND: [&str; 17] = [
+const BOUND: [&str; 19] = [
     "ASKING",
     "AUTH secret",
     "QUIT",
@@ -41,6 +43,8 @@ const BOUND: [&str; 17] = [
     "WAITAOF 1 0 100",
     "WATCH k",
     "CLIENT CACHING YES",
+    "CLIENT CAPA redirect",
+    "CLIENT IMPORT-SOURCE ON",
     "CLIENT NO-EVICT ON",
     "CLIENT NO-TOUCH ON",
     "CLIENT SETINFO LIB-NAME x",
@@ -50,7 +54,7 @@ const BOUND: [&str; 17] = [
 ];
 
 /// Commands that block for ever, or for a time that cannot be read.
-const ENDLESS: [&str; 13] = [
+const ENDLESS: [&str; 15] = [
     "BLPOP k 0",
     "BLPOP k 0.0",
     // Less than a nanosecond.
@@ -65,12 +69,22 @@ const ENDLESS: [&str; 13] = [
     "XREAD BLOCK 0 STREAMS s $",
     "XREAD BLOCK STREAMS s $",
     "XREADGROUP GROUP g c block 0 STREAMS s >",
+    // A group and a consumer with the name of the option that ends the options.
+    "XREADGROUP GROUP streams c BLOCK 0 STREAMS s >",
+    "XREADGROUP GROUP g streams BLOCK 0 STREAMS s >",
 ];
 
 /// Commands that block for five seconds at most.
-const BLOCKING: [&str; 3] = ["BLPOP k 5", "BLMPOP 5 1 k LEFT", "XREAD BLOCK 5000 STREAMS s $"];
+const BLOCKING: [&str; 5] = [
+    "BLPOP k 5",
+    "BLMPOP 5 1 k LEFT",
+    "XREAD BLOCK 5000 STREAMS s $",
+    "XREADGROUP GROUP streams c BLOCK 5000 STREAMS s >",
+    "XREADGROUP GROUP g streams BLOCK 5000 STREAMS s >",
+];
 
 pub fn run() {
+    commands_of_the_machine();
     run_on_runtime(bound_commands);
     run_on_runtime(bound_commands_beside_watched_keys);
     run_on_runtime(waits_without_end);
@@ -82,6 +96,18 @@ pub fn run() {
 /// Each bound command as it is written and in small letters.
 fn bound_lines() -> impl Iterator<Item = String> {
     RESERVED.iter().chain(&BOUND).flat_map(|line| [line.to_string(), line.to_lowercase()])
+}
+
+/// The machine refuses each line of `RESERVED`, and takes each line of `BOUND`, which the client has to know itself.
+fn commands_of_the_machine() {
+    // Without a login or a name RESP2 has no handshake, so it is ready at once.
+    let mut machine = Connection::new(&Options::new(Protocol::Resp2));
+    for line in RESERVED {
+        assert!(matches!(machine.send(&command(line)), Err(SendError::Reserved { .. })), "{}", line);
+    }
+    for line in BOUND {
+        assert!(machine.send(&command(line)).is_ok(), "{}", line);
+    }
 }
 
 async fn bound_commands(handle: Handle) {
@@ -105,12 +131,7 @@ async fn bound_commands_beside_watched_keys(handle: Handle) {
         }
         watching.unwatch().await.unwrap();
     };
-    let answers = async {
-        let mut peer = server.greet().await;
-        peer.answers("WATCH k", "+OK\r\n").await;
-        peer.answers("UNWATCH", "+OK\r\n").await;
-    };
-    join(asking, answers).await;
+    join(asking, server.greet_with(&[("WATCH k", "+OK\r\n"), ("UNWATCH", "+OK\r\n")])).await;
 }
 
 async fn waits_without_end(handle: Handle) {
@@ -151,16 +172,18 @@ async fn blocking_commands_alone(handle: Handle) {
 
 /// Commands that share a word with one that is bound or blocks, and go over the shared connection.
 async fn commands_that_look_alike(handle: Handle) {
-    let lines = ["CLIENT ID", "SCRIPT EXISTS x", "XREAD COUNT 1 STREAMS s 0", "XREAD STREAMS block 0", "LPOP k 0"];
+    let lines = [
+        "CLIENT ID",
+        "SCRIPT EXISTS x",
+        "XREAD COUNT 1 STREAMS s 0",
+        "XREAD STREAMS block 0",
+        "XREADGROUP GROUP block c STREAMS s >",
+        "LPOP k 0",
+    ];
     let (server, client) = Server::with_client(&handle, plain());
-    let answers = async {
-        let mut peer = server.greet().await;
-        for line in lines {
-            peer.answers(line, "_\r\n").await;
-        }
-    };
+    let script = lines.map(|line| (line, "_\r\n"));
     let batch: Vec<_> = lines.iter().map(|line| request(line)).collect();
-    let (replies, ()) = join(client.pipeline(batch), answers).await;
+    let (replies, _peer) = join(client.pipeline(batch), server.greet_with(&script)).await;
     assert!(replies.unwrap().into_iter().all(|reply| reply.unwrap().is_null()));
     assert_eq!(server.dials(), 1);
 }

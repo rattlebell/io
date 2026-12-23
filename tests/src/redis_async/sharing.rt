@@ -1,10 +1,10 @@
 //! The connection that all tasks share: who gets which answer, and what a caller learns when none comes.
 
-use beasync::{join, join_all, race, Either, Handle};
+use beasync::{block_on, join, join_all, race, Either, Handle, Runtime};
 use rattlebell__redis_async::{commands, AnswerError, Cause, Client, Error, ReplyLimits, Request};
 
 use super::server::{bulk, drop_at, hurried, plain, request, Door, Server, WELCOME};
-use crate::runtime::{poll_once, run_on_runtime};
+use crate::runtime::{poll_once, run_on_runtime, within_patience};
 
 /// How many requests the client leaves unanswered on the shared connection before it holds further ones back.
 const UNANSWERED_MOST: usize = 1024;
@@ -21,6 +21,8 @@ pub fn run() {
     run_on_runtime(timeout_behind_too_many_unanswered);
     run_on_runtime(timeout_behind_a_stuck_write);
     run_on_runtime(end_during_a_stuck_write);
+    run_on_runtime(call_behind_a_write_that_ends);
+    error_during_a_stuck_write();
     run_on_runtime(server_that_never_answers);
     run_on_runtime(end_with_a_command_unanswered);
     run_on_runtime(repeatable_request);
@@ -97,13 +99,12 @@ async fn pipeline_as_a_tuple(handle: Handle) {
 async fn pipeline_as_a_vec(handle: Handle) {
     let (server, client) = Server::with_client(&handle, plain());
     let batch = vec![commands::incr(b"a"), commands::incr(b"b"), commands::incr(b"c")];
-    let answers = async {
-        let mut peer = server.greet().await;
-        peer.answers("INCR a", ":1\r\n").await;
-        peer.answers("INCR b", "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n").await;
-        peer.answers("INCR c", ":3\r\n").await;
-    };
-    let (result, ()) = join(client.pipeline(batch), answers).await;
+    let script = [
+        ("INCR a", ":1\r\n"),
+        ("INCR b", "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"),
+        ("INCR c", ":3\r\n"),
+    ];
+    let (result, _peer) = join(client.pipeline(batch), server.greet_with(&script)).await;
     let [a, b, c] = <[_; 3]>::try_from(result.unwrap()).unwrap();
     assert_eq!((a, c), (Ok(1), Ok(3)));
     assert_eq!(code_of(b), "WRONGTYPE");
@@ -203,17 +204,62 @@ async fn end_during_a_stuck_write(handle: Handle) {
     assert_eq!(behind.unwrap(), 1);
 }
 
+/// The call behind it goes out on the same connection once the server has taken the rest, and so does the next one.
+async fn call_behind_a_write_that_ends(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    server.set_room(64);
+    let large = "x".repeat(10_000);
+    let calling_behind = async {
+        let mut peer = server.greet().await;
+        peer.reads_bytes().await;
+        let answers = async {
+            // The second read waits for bytes that the client writes after it has taken up the call.
+            peer.reads_bytes().await;
+            peer.reads_bytes().await;
+            peer.plays(&[(&format!("SET a {}", large), "+OK\r\n"), ("INCR a", ":1\r\n")]).await;
+        };
+        let (behind, ()) = join(client.run(commands::incr(b"a")), answers).await;
+        (behind, peer)
+    };
+    let (set, (behind, mut peer)) = join(client.run(commands::set(b"a", large.as_bytes())), calling_behind).await;
+    set.unwrap();
+    assert_eq!(behind.unwrap(), 1);
+    let (next, ()) = join(client.run(commands::incr(b"a")), peer.answers("INCR a", ":2\r\n")).await;
+    assert_eq!(next.unwrap(), 2);
+    assert_eq!(server.dials(), 1);
+}
+
+/// A server that refuses a command may close before it has read all of it, and the caller still learns why.
+///
+/// The server runs as a task beside that of the client, on a single worker. So it answers and drops the connection in
+/// one step, and the client meets both at once, never the end of its write alone.
+fn error_during_a_stuck_write() {
+    let runtime = Runtime::with_workers(1).unwrap();
+    let handle = runtime.handle();
+    let (server, client) = Server::with_client(handle, plain());
+    server.set_room(64);
+    let refusing = handle.spawn(async move {
+        let mut peer = server.greet().await;
+        peer.reads_bytes().await;
+        peer.says("-ERR too large\r\n").await;
+    });
+    let calls = join(client.run(commands::set(b"a", &[b'x'; 10_000])), refusing);
+    let (result, refused) = block_on(within_patience(handle, "an answer", calls));
+    refused.unwrap();
+    assert!(matches!(result, Err(Error::Answer(AnswerError::Server(fault))) if fault.code() == "ERR"));
+}
+
 /// Its connection is given up, so that the next caller does not wait behind the dead one.
 async fn server_that_never_answers(handle: Handle) {
     let (server, client) = Server::with_client(&handle, hurried(500));
     let silence = async {
         let mut peer = server.greet().await;
         peer.expects("INCR a").await;
-        peer.is_left().await;
+        peer.expect_leave().await;
     };
     let (result, ()) = join(client.run(commands::incr(b"a")), silence).await;
     assert!(matches!(result, Err(Error::FateUnknown(Cause::TimedOut))));
-    is_served(&server, &client).await;
+    expect_service(&server, &client).await;
     assert_eq!(server.dials(), 2);
 }
 
@@ -222,7 +268,7 @@ async fn end_with_a_command_unanswered(handle: Handle) {
     let ending = async { server.greet().await.expects("INCR a").await };
     let (result, ()) = join(client.run(commands::incr(b"a")), ending).await;
     assert!(matches!(result, Err(Error::FateUnknown(Cause::Ended))));
-    is_served(&server, &client).await;
+    expect_service(&server, &client).await;
     assert_eq!(server.dials(), 2);
 }
 
@@ -291,11 +337,11 @@ async fn hostile_answers(handle: Handle) {
         let answering = async {
             let mut peer = server.greet().await;
             peer.answers("GET a", answer).await;
-            peer.is_left().await;
+            peer.expect_leave().await;
         };
         let (result, ()) = join(client.run(request("GET a")), answering).await;
         assert!(matches!(result, Err(Error::FateUnknown(Cause::Protocol(_)))), "{:?}", answer);
-        is_served(&server, &client).await;
+        expect_service(&server, &client).await;
     }
 }
 
@@ -305,11 +351,11 @@ async fn answer_without_a_question(handle: Handle) {
     let answers = async {
         let mut peer = server.greet().await;
         peer.answers("INCR a", ":1\r\n:2\r\n").await;
-        peer.is_left().await;
+        peer.expect_leave().await;
     };
     let (count, ()) = join(client.run(commands::incr(b"a")), answers).await;
     assert_eq!(count.unwrap(), 1);
-    is_served(&server, &client).await;
+    expect_service(&server, &client).await;
 }
 
 /// A push is nobody's answer, and the connection stands.
@@ -332,13 +378,12 @@ async fn script_by_its_digest(handle: Handle) {
             assert_eq!(client.run(Request::<i64>::of_script(&script, &[b"k"], &[b"v"])).await.unwrap(), 1);
         }
     };
-    let answers = async {
-        let mut peer = server.greet().await;
-        peer.answers(by_digest, "-NOSCRIPT No matching script. Please use EVAL.\r\n").await;
-        peer.answers("EVAL return 1 1 k v", ":1\r\n").await;
-        peer.answers(by_digest, ":1\r\n").await;
-    };
-    join(calls, answers).await;
+    let answers = [
+        (by_digest, "-NOSCRIPT No matching script. Please use EVAL.\r\n"),
+        ("EVAL return 1 1 k v", ":1\r\n"),
+        (by_digest, ":1\r\n"),
+    ];
+    join(calls, server.greet_with(&answers)).await;
 }
 
 /// Among others a script goes by its source, so that it runs in its place.
@@ -346,12 +391,8 @@ async fn scripts_in_a_pipeline(handle: Handle) {
     let (server, client) = Server::with_client(&handle, plain());
     let script = commands::script(b"return 1");
     let batch = (Request::<i64>::of_script(&script, &[], &[]), commands::incr(b"a"));
-    let answers = async {
-        let mut peer = server.greet().await;
-        peer.answers("EVAL return 1 0", ":1\r\n").await;
-        peer.answers("INCR a", ":2\r\n").await;
-    };
-    let (result, ()) = join(client.pipeline(batch), answers).await;
+    let answers = server.greet_with(&[("EVAL return 1 0", ":1\r\n"), ("INCR a", ":2\r\n")]);
+    let (result, _peer) = join(client.pipeline(batch), answers).await;
     assert_eq!(result.unwrap(), (Ok(1), Ok(2)));
 }
 
@@ -362,20 +403,21 @@ async fn close(handle: Handle) {
         let mut peer = server.greet().await;
         peer.expects("INCR a").await;
         let rest = async {
-            is_closed(&client.clone()).await;
+            expect_closed(&client.clone()).await;
             peer.says(":1\r\n").await;
-            peer.is_left().await;
+            peer.expect_leave().await;
         };
         join(client.close(), rest).await;
     };
     let (count, ()) = join(client.run(commands::incr(b"a")), closing).await;
     assert_eq!(count.unwrap(), 1);
-    is_closed(&client).await;
+    expect_closed(&client).await;
     client.close().await;
     assert_eq!(server.dials(), 1);
 }
 
-async fn is_closed(client: &Client) {
+/// Holds that every kind of call is refused.
+async fn expect_closed(client: &Client) {
     assert!(matches!(client.run(commands::ping()).await, Err(Error::Closed)));
     assert!(matches!(client.pipeline((commands::ping(),)).await, Err(Error::Closed)));
     assert!(matches!(client.run(request("BLPOP k 1")).await, Err(Error::Closed)));
@@ -384,9 +426,8 @@ async fn is_closed(client: &Client) {
 }
 
 /// Holds that the next call opens a new connection and gets its answer.
-async fn is_served(server: &Server, client: &Client) {
-    let answers = async { server.greet().await.answers("PING", "+PONG\r\n").await };
-    let (pong, ()) = join(client.run(commands::ping()), answers).await;
+async fn expect_service(server: &Server, client: &Client) {
+    let (pong, _peer) = join(client.run(commands::ping()), server.greet_with(&[("PING", "+PONG\r\n")])).await;
     assert_eq!(pong.unwrap(), "PONG");
 }
 

@@ -4,9 +4,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use beasync::{join, Handle};
-use rattlebell__redis_async::{Cause, Client, Error, Lock, Settings};
+use rattlebell__redis_async::{Cause, Client, Error, Lock};
 
-use super::server::{Peer, Server};
+use super::server::{plain, Peer, Server};
 use crate::runtime::{run_on_runtime, within_patience};
 
 pub fn run() {
@@ -27,7 +27,7 @@ fn life() -> Duration {
 }
 
 fn start(handle: &Handle) -> (Server, Client) {
-    Server::with_client(handle, Settings::new("127.0.0.1", 6379))
+    Server::with_client(handle, plain())
 }
 
 /// Reads the next command, answers `reply`, and gives its words. A script comes by its digest, so they are `EVALSHA`,
@@ -166,5 +166,5 @@ async fn dropped_lock(handle: Handle) {
     let (lock, _, mut peer) = take(&handle, &server, &client).await;
     drop(lock);
     drop(client);
-    peer.is_left().await;
+    peer.expect_leave().await;
 }
