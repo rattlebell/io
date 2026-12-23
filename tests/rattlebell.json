@@ -14,7 +14,6 @@
     },
     "rattlebell__base64": "^0.1.0",
     "rattlebell__datetime": "^0.1.0",
-    "rattlebell__hex": "^0.1.0",
     "rattlebell__http_async": {
       "path": "../packages/http_async"
     },

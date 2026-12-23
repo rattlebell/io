@@ -4,7 +4,7 @@ use rattlebell__mysql_async::{ResultSet, Value};
 
 use super::sessions::{wait_for_state, SLEEPS};
 use super::{Connection, Server};
-use crate::runtime::drop_at;
+use crate::runtime::until_ready;
 
 /// 100 000 rows of a number and a text, out of the ten rows of `digits`.
 const MANY: &str = "SELECT a.n + 10 * b.n + 100 * c.n + 1000 * d.n + 10000 * e.n AS number, REPEAT('x', 20) AS text \
@@ -75,7 +75,7 @@ async fn result_left_early(connection: &mut Connection) {
 async fn dropped_while_it_runs(connection: &mut Connection, other: &mut Connection) {
     let id = connection.connection_id();
     let running = connection.execute("DO SLEEP(0.5)", &[]);
-    drop_at(wait_for_state(other, id, SLEEPS), running).await;
+    until_ready(running, wait_for_state(other, id, SLEEPS)).await;
     check_next(connection).await;
 }
 

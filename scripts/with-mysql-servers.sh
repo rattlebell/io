@@ -7,18 +7,16 @@
 # exit status is the one of this script, and at a signal.
 #
 # Each server listens on a port of the loopback interface that the system picks, takes logins with TLS and without, and
-# has the certificate LOCAL of tests/src/certificates.rt. Its data stands in memory. The accounts `sha2` and `native`,
-# named by their method, have the password `open sesame` and may do everything in the database `test`. `open` has no
-# password, may do everything in `test` and `other`, may have the server forget the logins before, and may take the role
-# `reader`.
+# has the certificate LOCAL of tests/kit/src/certificates.rt. Its data stands in memory. The accounts `sha2` and
+# `native`, named by their method, have the password `open sesame` and may do everything in the database `test`. `open`
+# has no password, may do everything in `test` and `other`, may have the server forget the logins before, and may take
+# the role `reader`.
 #
 # It needs Docker and fails without it, so it is a step of its own in CI and no part of scripts/check.sh.
 set -eu
+. "$(dirname "$0")/peer.sh"
 
-# Without the CDPATH of the caller, under which cd may find another folder and print it.
-root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-tests="$root/tests/src/mysql_async/servers.rt"
-. "$root/scripts/peer.sh"
+tests="$root/tests/mysql_async/src/servers.rt"
 
 # The supported LTS versions and the accounts of each with a password: MySQL has mysql_native_password up to 8.4, and
 # MariaDB caching_sha2_password from 11.4 on. Each image stands at the digest its tag named when it was written here.
@@ -70,8 +68,7 @@ pulls=
 # else gets past the folder, which is open to its owner alone.
 mkdir "$folder/server"
 for name in LOCAL KEY; do
-  # openssl skips the two lines of Rattle around each text.
-  sed -n "/^pub const $name:/,/^\";/p" "$root/tests/src/certificates.rt" >"$folder/server/$name.pem"
+  print_pem "$root/tests/kit/src/certificates.rt" "$name" >"$folder/server/$name.pem"
 done
 chmod 755 "$folder/server"
 chmod 644 "$folder"/server/*.pem
@@ -154,8 +151,7 @@ for server in $started; do
     fi
     sleep 0.2
   done
-  address=$(docker port "$container" 3306/tcp)
-  servers="$servers $name:${address##*:}:${server#*:}"
+  servers="$servers $name:$(published "$container" 3306):${server#*:}"
 done
 
 # Beside the shell and not in front of it, so that a signal ends the script at once and not only after the command.

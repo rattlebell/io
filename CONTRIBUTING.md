@@ -116,7 +116,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes:
   `Pool<Lifecycle>` or `Client<Stream>` where the parameter has the bound of an `async` trait. The log says "proofs
   don't support a type" that "depends on an impl whose method gives a future yet". A value in a function passes. So a
   package whose types a program keeps in its own structs hides the sockets once behind a `dyn`, as `dialing` of
-  `postgres_async` does, and gives types without a parameter.
+  `postgres_async` does, and gives types without a parameter. Or it keeps the parameter without the bound on the type
+  and on its `Drop`, as `Transaction` of `mysql_async` does.
 - **A `dyn` whose boxed future is the future of a trait method itself**, such as `Box::pin(Socket::read(self, buffer))`.
   The log says "no proof can be generated yet for a `dyn` that hides a generic associated type with a lifetime". Box an
   `async` block that awaits it.

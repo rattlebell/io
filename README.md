@@ -99,11 +99,11 @@ REDIS_PEER_CONTAINERS="io-redis io-valkey" POSTGRES_PEER_CONTAINERS=io-postgres 
   POSTGRES_TLS_PEER_CONTAINERS=io-postgres-tls pnpm run check
 ```
 
-With MySQL and MariaDB it talks in a step of its own, once the check has built it on x86-64 Linux. The script starts the
-servers in containers and ends them:
+The tests of `mysql_async` talk to servers of MySQL and MariaDB in a step of its own, once the check has built them on
+x86-64 Linux. The script starts the servers in containers and ends them:
 
 ```sh
-scripts/with-mysql-servers.sh tests/.rattlebell/build/io_tests
+scripts/with-mysql-servers.sh tests/mysql_async/.rattlebell/build/mysql_async_tests
 ```
 
 Both sides of `websocket_async` are held against the Autobahn test suite, which plays the cases of RFC 6455. That needs

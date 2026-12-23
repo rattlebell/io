@@ -8,7 +8,7 @@ use rattlebell__mysql_async::{Error, Isolation, Session, Transaction, Transactio
 
 use super::sessions::{wait_for_state, SLEEPS};
 use super::{Connection, Server, Stream};
-use crate::runtime::drop_at;
+use crate::runtime::until_ready;
 
 /// How long a lock may take that nobody else has any more.
 fn soon() -> Duration {
@@ -46,7 +46,7 @@ async fn ends(connection: &mut Connection, other: &mut Connection) {
             2 => transaction.commit().await.unwrap(),
             3 => {
                 let running = transaction.execute("UPDATE accounts SET amount = SLEEP(0.3) + 7 WHERE id = 2", &[]);
-                drop_at(wait_for_state(other, id, SLEEPS), running).await;
+                until_ready(running, wait_for_state(other, id, SLEEPS)).await;
                 drop(transaction);
             }
             4 => {
@@ -230,7 +230,7 @@ async fn named_locks(server: &Server, connection: &mut Connection, other: &mut C
 async fn lock_nobody_waits_for(connection: &mut Connection, other: &mut Connection) {
     let id = connection.connection_id();
     let mut held = other.lock("dropped", Duration::ZERO).await.unwrap().unwrap();
-    drop_at(wait_for_state(&mut held, id, "User lock"), connection.lock("dropped", soon())).await;
+    until_ready(connection.lock("dropped", soon()), wait_for_state(&mut held, id, "User lock")).await;
     held.release().await.unwrap();
     connection.ping().await.unwrap();
     assert!(other.lock("dropped", Duration::ZERO).await.unwrap().is_some());

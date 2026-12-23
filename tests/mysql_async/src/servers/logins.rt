@@ -6,7 +6,7 @@ use rattlebell__tls_async::{HandshakeError, TlsError};
 
 use super::{Server, PASSWORD};
 use crate::certificates::STRANGER;
-use crate::mysql_async::server_keys::private_key::KEY_2048;
+use crate::server_keys::private_key::KEY_2048;
 
 pub async fn run(server: &Server) {
     without_password(server).await;

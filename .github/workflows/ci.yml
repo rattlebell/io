@@ -60,7 +60,7 @@ jobs:
             ${{ job.services.postgres-oldest-tls.id }} ${{ job.services.postgres-newest-tls.id }}
       # Behind the check, which has built the program. The servers are no `services:` of this job: MariaDB takes its
       # certificate at its start alone, and a service starts before the checkout, which holds the one of the tests.
-      - run: scripts/with-mysql-servers.sh tests/.rattlebell/build/io_tests
+      - run: scripts/with-mysql-servers.sh tests/mysql_async/.rattlebell/build/mysql_async_tests
 
   # In a job of its own, so that a registry out of reach fails this one and says nothing of the packages.
   autobahn:
@@ -74,12 +74,12 @@ jobs:
       - run: scripts/check-autobahn.sh
 
   # --timeout bounds each of two runs of Bazel per program, the probe of the version of Bazel and the build, at 1800
-  # seconds, so an hour per program: three for the two test programs and one example. The build of io_tests is the long
+  # seconds, so an hour per program: four for the three test programs and one example. The build of io_tests is the long
   # one, 20 minutes and more. The limit of the job leaves 15 minutes more for the pull of the image and the installs, so
   # the job does not end before bell reports. Each further program needs an hour more, up to the six a job may have.
   verified-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 195
+    timeout-minutes: 255
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

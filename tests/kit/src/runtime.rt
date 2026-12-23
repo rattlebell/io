@@ -120,14 +120,6 @@ pub async fn let_run(turns: usize) {
     }
 }
 
-/// Lets `call` go on until `moment` is there, and drops it then. It must not have ended before.
-pub async fn drop_at<M: Future, C: Future>(moment: M, call: C) -> M::Output {
-    match race(moment, call).await {
-        Either::First(output) => output,
-        Either::Second(_) => panic!("the call ended before it was dropped"),
-    }
-}
-
 /// Begins a call that has to wait, by its first poll, which is what puts it into a line.
 pub async fn begin<F: Future>(call: F) -> Pin<Box<F>> {
     let mut call = Box::pin(call);
