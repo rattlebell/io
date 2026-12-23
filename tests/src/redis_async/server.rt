@@ -2,15 +2,16 @@
 //! test holds the other end of each, reads what the client sends, and answers as a server does, or as none should.
 
 use std::collections::VecDeque;
-use std::future::pending;
+use std::future::{pending, Future};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use beasync::sync::channel::{channel, Receiver, Sender};
-use beasync::Handle;
+use beasync::{race, Either, Handle};
 use rattlebell__net_async::{write_all, Connector, Socket};
-use rattlebell__redis_async::{Client, Settings};
+use rattlebell__redis_async::{Client, Command, Deadlines, Reply, Request, Settings};
 
 use crate::memory::{pair, MemorySocket};
 use crate::runtime::{read_more, within_patience};
@@ -206,6 +207,31 @@ impl Peer {
         let handle = self.handle.clone();
         let command = within_patience(&handle, "the end of a connection", self.read_command()).await;
         assert_eq!(command, None);
+    }
+}
+
+/// Settings that ask for RESP3 and nothing else, as `Server::greet` expects them.
+pub fn plain() -> Settings {
+    Settings::new("127.0.0.1", 6379)
+}
+
+/// `plain`, with `milliseconds` for each answer.
+pub fn hurried(milliseconds: u64) -> Settings {
+    plain().with_deadlines(Deadlines { answer: Duration::from_millis(milliseconds), ..Deadlines::default() })
+}
+
+/// The request that sends `line`, whose words have one space between two.
+pub fn request(line: &str) -> Request<Reply> {
+    let mut words = line.split(' ');
+    let name = Command::new(words.next().unwrap());
+    Request::new(words.fold(name, |command, word| command.arg(word.as_bytes())))
+}
+
+/// Lets `call` go on until `moment` is there, and drops it then. It must not have ended before.
+pub async fn drop_at<M: Future, C: Future>(moment: M, call: C) -> M::Output {
+    match race(moment, call).await {
+        Either::First(output) => output,
+        Either::Second(_) => panic!("the call ended before it was dropped"),
     }
 }
 
