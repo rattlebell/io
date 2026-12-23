@@ -1,0 +1,3 @@
+//! What holds without IO: the modules that decide over values and bytes alone.
+
+pub fn run() {}

@@ -12,6 +12,7 @@ mod memory;
 mod net_async;
 mod peer;
 mod pool_async;
+mod postgres_async;
 mod redis_async;
 mod runtime;
 mod secure_random;
@@ -24,6 +25,7 @@ fn main() {
     http_client_async::run();
     net_async::run();
     pool_async::run();
+    postgres_async::run();
     redis_async::run();
     secure_random::run();
     tls_async::run();
