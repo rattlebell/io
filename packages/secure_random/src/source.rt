@@ -1,0 +1,46 @@
+#![dialect(Rust)]
+
+//! The one place that asks the kernel, through `getrandom` of Linux.
+
+use std::os::linux;
+
+use crate::answer::bytes_written;
+use crate::error::SourceError;
+use crate::uniform::Uniform;
+
+/// No flag: the call takes the source of `/dev/urandom`, and waits until the kernel has seeded it, which can only
+/// happen early in the boot of the machine.
+const WAIT_UNTIL_SEEDED: u32 = 0;
+
+/// Fills `bytes` with random bytes of the kernel, fit for a secret.
+///
+/// A call that is interrupted or fills a part goes on until all is filled. After an `Err` the bytes hold no secret:
+/// some of them may still be what they were.
+#[unconfined]
+pub fn fill(bytes: &mut [u8]) -> Result<(), SourceError> {
+    let mut filled = 0;
+    while filled < bytes.len() {
+        filled += bytes_written(linux::getrandom(&mut bytes[filled..], WAIT_UNTIL_SEEDED))?;
+    }
+    Ok(())
+}
+
+/// `N` random bytes of the kernel, such as a key: `let key: [u8; 32] = array()?`.
+#[unconfined]
+pub fn array<const N: usize>() -> Result<[u8; N], SourceError> {
+    let mut bytes = [0; N];
+    fill(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// A value of `range`, each as likely, from random words of the kernel.
+///
+/// It asks for another word where `Uniform::pick` rejects one, which is less than one more on average.
+#[unconfined]
+pub fn draw(range: &Uniform) -> Result<u64, SourceError> {
+    loop {
+        if let Some(value) = range.pick(u64::from_le_bytes(array()?)) {
+            return Ok(value);
+        }
+    }
+}

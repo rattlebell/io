@@ -1,0 +1,181 @@
+use rattlebell__secure_random::{
+    array, base64url_token, bytes_written, draw, fill, hex_token, RangeError, SourceError, TokenError, Uniform,
+};
+
+use crate::lawful;
+
+// The kernel gives no known answer, so what it gives is checked by its form and by odds: a check below that rests on
+// chance fails for a sound source less than once in 2^64 runs. What is decided without the kernel, the reading of its
+// answer and the choice of a value, is checked against answers worked out by hand.
+
+pub fn run() {
+    answers_of_the_kernel();
+    filling();
+    refused_ranges();
+    picks();
+    draws();
+    tokens();
+    errors();
+    lawful_traits();
+}
+
+fn answers_of_the_kernel() {
+    // A full and a short call count alike: `fill` goes on where the count left off.
+    assert_eq!(bytes_written(1), Ok(1));
+    assert_eq!(bytes_written(256), Ok(256));
+    assert_eq!(bytes_written(isize::MAX), Ok(isize::MAX as usize));
+    // EINTR: nothing came, and nothing failed.
+    assert_eq!(bytes_written(-4), Ok(0));
+    // EPERM, EAGAIN, EFAULT, EINVAL, and ENOSYS.
+    for code in [1, 11, 14, 22, 38] {
+        assert_eq!(bytes_written(-(code as isize)), Err(SourceError::Failed { code }));
+    }
+    assert_eq!(bytes_written(0), Err(SourceError::NothingWritten));
+    // No Linux answers this, and it is no panic all the same.
+    assert_eq!(bytes_written(isize::MIN), Err(SourceError::Failed { code: i32::MAX }));
+}
+
+fn filling() {
+    let mut empty: [u8; 0] = [];
+    assert_eq!(fill(&mut empty), Ok(()));
+    assert_eq!(array::<0>(), Ok([]));
+
+    // Past the 256 bytes that Linux gives in one piece whatever happens. Each 16 bytes in a row stay zero with odds
+    // of 2^-128, so no part was left out.
+    let mut bytes = vec![0; 100_000];
+    assert_eq!(fill(&mut bytes), Ok(()));
+    for piece in bytes.chunks(16) {
+        assert!(piece.iter().any(|byte| *byte != 0));
+    }
+
+    let first: [u8; 32] = array().unwrap();
+    let second: [u8; 32] = array().unwrap();
+    assert!(first != second);
+}
+
+fn refused_ranges() {
+    assert_eq!(Uniform::new(5, 5), Err(RangeError::Empty { start: 5, end: 5 }));
+    assert_eq!(Uniform::new(6, 5), Err(RangeError::Empty { start: 6, end: 5 }));
+    assert_eq!(Uniform::new(0, 0), Err(RangeError::Empty { start: 0, end: 0 }));
+    assert_eq!(Uniform::new_inclusive(6, 5), Err(RangeError::Reversed { low: 6, high: 5 }));
+    // The same range in its two forms.
+    assert_eq!(Uniform::new(3, 9), Uniform::new_inclusive(3, 8));
+}
+
+fn picks() {
+    const HALF: u64 = 1 << 63;
+
+    // One value takes every word: 2^64 mod 1 is 0.
+    let one = Uniform::new_inclusive(7, 7).unwrap();
+    for word in [0, 1, HALF, u64::MAX] {
+        assert_eq!(one.pick(word), Some(7));
+    }
+
+    // Two values halve the words, with none rejected.
+    let two = Uniform::new(10, 12).unwrap();
+    assert_eq!(two.pick(0), Some(10));
+    assert_eq!(two.pick(HALF - 1), Some(10));
+    assert_eq!(two.pick(HALF), Some(11));
+    assert_eq!(two.pick(u64::MAX), Some(11));
+
+    // 2^64 = 3 * 0x5555555555555555 + 1, so of three values one word too many is rejected, the word 0, and each value
+    // has 0x5555555555555555 words.
+    let three = Uniform::new_inclusive(0, 2).unwrap();
+    assert_eq!(three.pick(0), None);
+    assert_eq!(three.pick(1), Some(0));
+    assert_eq!(three.pick(0x5555555555555555), Some(0));
+    assert_eq!(three.pick(0x5555555555555556), Some(1));
+    assert_eq!(three.pick(0xaaaaaaaaaaaaaaaa), Some(1));
+    assert_eq!(three.pick(0xaaaaaaaaaaaaaaab), Some(2));
+    assert_eq!(three.pick(u64::MAX), Some(2));
+
+    // Of 2^63 + 1 values, 2^64 mod (2^63 + 1) = 2^63 - 1 words are rejected, the most a range rejects. For an even word
+    // 2k the low word of the product is 2k, for an odd one 2k + 1 it is 2^63 + 2k + 1.
+    let most_rejected = Uniform::new_inclusive(0, HALF).unwrap();
+    assert_eq!(most_rejected.pick(HALF - 2), None);
+    assert_eq!(most_rejected.pick(HALF), Some(HALF / 2));
+    assert_eq!(most_rejected.pick(1), Some(0));
+    assert_eq!(most_rejected.pick(3), Some(1));
+
+    // One value short of all: the word 0 is rejected, and any other stands for the value one below it.
+    let all_but_one = Uniform::new(0, u64::MAX).unwrap();
+    assert_eq!(all_but_one.pick(0), None);
+    assert_eq!(all_but_one.pick(1), Some(0));
+    assert_eq!(all_but_one.pick(u64::MAX), Some(u64::MAX - 1));
+
+    // All values: each word stands for itself.
+    let all = Uniform::new_inclusive(0, u64::MAX).unwrap();
+    for word in [0, 1, HALF, u64::MAX] {
+        assert_eq!(all.pick(word), Some(word));
+    }
+
+    // The upper end of `u64` overflows nowhere.
+    let top = Uniform::new_inclusive(u64::MAX - 1, u64::MAX).unwrap();
+    assert_eq!(top.pick(0), Some(u64::MAX - 1));
+    assert_eq!(top.pick(u64::MAX), Some(u64::MAX));
+}
+
+fn draws() {
+    let die = Uniform::new_inclusive(1, 6).unwrap();
+    let mut counts = [0; 7];
+    for _ in 0..6000 {
+        counts[draw(&die).unwrap() as usize] += 1;
+    }
+    assert_eq!(counts[0], 0);
+    // 1000 each on average, with a deviation of 29, so 700 to 1300 is more than ten deviations away.
+    for count in &counts[1..] {
+        assert!((700..=1300).contains(count));
+    }
+
+    let one = Uniform::new(9, 10).unwrap();
+    assert_eq!(draw(&one), Ok(9));
+    let all = Uniform::new_inclusive(0, u64::MAX).unwrap();
+    assert!(draw(&all) != draw(&all));
+    // This range rejects almost every second word, so the loop goes round.
+    let most_rejected = Uniform::new_inclusive(0, 1 << 63).unwrap();
+    for _ in 0..200 {
+        assert!(draw(&most_rejected).unwrap() <= 1 << 63);
+    }
+}
+
+fn tokens() {
+    // Bits, characters in base64url, digits in hex.
+    for (bits, characters, digits) in [
+        (1, 2, 2),
+        (8, 2, 2),
+        (9, 3, 4),
+        (128, 22, 32),
+        (129, 23, 34),
+        (256, 43, 64),
+        (u16::MAX, 10923, 16384),
+    ] {
+        let token = base64url_token(bits).unwrap();
+        assert_eq!(token.len(), characters);
+        assert!(token.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'));
+        let token = hex_token(bits).unwrap();
+        assert_eq!(token.len(), digits);
+        assert!(token.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+    }
+    assert!(base64url_token(128) != base64url_token(128));
+    assert!(hex_token(128) != hex_token(128));
+
+    assert_eq!(base64url_token(0), Err(TokenError::NoStrength));
+    assert_eq!(hex_token(0), Err(TokenError::NoStrength));
+}
+
+fn errors() {
+    let failed = SourceError::Failed { code: 38 };
+    assert_eq!(failed.to_string(), "getrandom failed with the error number 38");
+    assert_eq!(SourceError::NothingWritten.to_string(), "getrandom wrote nothing and named no error");
+    assert_eq!(TokenError::NoStrength.to_string(), "a token of 0 bits is no secret");
+    assert_eq!(TokenError::from(failed), TokenError::Source(failed));
+    assert_eq!(TokenError::Source(failed).to_string(), failed.to_string());
+}
+
+fn lawful_traits() {
+    let uniform = |low: u64| Uniform::new_inclusive(low, 9).unwrap();
+    assert!(lawful::holds_laws(&uniform(1), &uniform(1), &uniform(2)));
+    let failed = |code: i32| SourceError::Failed { code };
+    assert!(lawful::holds_laws(&failed(1), &failed(1), &SourceError::NothingWritten));
+    assert!(lawful::holds_laws(&TokenError::NoStrength, &TokenError::NoStrength, &TokenError::Source(failed(1))));
+}
