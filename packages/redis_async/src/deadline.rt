@@ -1,0 +1,24 @@
+#![dialect(Rust)]
+
+use std::time::{Duration, Instant};
+
+/// A time for several steps together. `Duration::MAX` has no end.
+#[derive(Clone, Copy)]
+pub(crate) struct Deadline {
+    began: Instant,
+    most: Duration,
+}
+
+impl Deadline {
+    /// `most` from now on.
+    #[unconfined]
+    pub(crate) fn new(most: Duration) -> Deadline {
+        Deadline { began: Instant::now(), most }
+    }
+
+    /// What is left for the next step.
+    #[unconfined]
+    pub(crate) fn left(&self) -> Duration {
+        self.most.saturating_sub(self.began.elapsed())
+    }
+}

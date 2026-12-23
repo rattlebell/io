@@ -1,0 +1,237 @@
+#![dialect(Rust)]
+
+//! What can go wrong, and what each fault says about the command: whether it ran, did not run, or may have.
+//!
+//! No text here shows an argument or a value. What the server wrote of a fault can repeat one, so `ServerFault` shows
+//! its code alone.
+
+use std::fmt;
+use std::io;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::Arc;
+
+use rattlebell__net_async::ConnectError;
+use rattlebell__redis::{ProtocolError, ReplyError, ServerError};
+use rattlebell__secure_random::TokenError;
+use rattlebell__tls_async::{HandshakeError, RootsError, ServerNameError};
+
+/// Why a call gave no answer. It may hold an error of the kernel, which has no comparison and no hash, so it has none.
+#[derive(Debug, Clone)]
+pub enum Error {
+    /// No connection could be opened. The command was not sent.
+    Unreachable(
+        /// Why, shared by every call that waited for that connection.
+        Arc<OpenError>,
+    ),
+    /// The package does not send this command this way. It was not sent.
+    Unsendable(Unsendable),
+    /// The call failed before the command was written. It did not run.
+    NotSent(Cause),
+    /// The call failed after the command was written and before its answer came. **It may have run or not.** Only a
+    /// command its caller marked as `repeatable` was sent a second time before this.
+    FateUnknown(Cause),
+    /// The answer came, and it is no value of the type asked for.
+    Answer(AnswerError),
+    /// The server refused the transaction. None of its commands ran.
+    Refused {
+        /// The first command the server refused, by its index from 0, or `None` if it refused `EXEC` itself.
+        command: Option<usize>,
+        /// What the server said to it.
+        fault: ServerFault,
+    },
+    /// The server refused `MULTI`, as for a user without the right to it, so the commands ran, but not as one. Their
+    /// answers are dropped: what they did is no transaction, so the caller has to look at its data either way.
+    Separated(ServerFault),
+    /// No connection of the pool became free within `PoolLimits::wait`. The command was not sent.
+    PoolExhausted,
+    /// The kernel gave no random bytes for the token of a lock, which was not asked for then.
+    NoToken(TokenError),
+    /// The client is closed, or its runtime has ended. The command was not sent.
+    Closed,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Unreachable(error) => write!(f, "no connection to the server: {}", error),
+            Error::Unsendable(reason) => write!(f, "the command was not sent: {}", reason),
+            Error::NotSent(cause) => write!(f, "the command was not sent: {}", cause),
+            Error::FateUnknown(cause) => write!(f, "the command may have run or not: {}", cause),
+            Error::Answer(error) => write!(f, "{}", error),
+            Error::Refused { command: Some(index), fault } => {
+                write!(f, "the transaction was refused at its command {}, and nothing ran: {}", index, fault)
+            }
+            Error::Refused { command: None, fault } => {
+                write!(f, "the transaction was refused, and nothing ran: {}", fault)
+            }
+            Error::Separated(fault) => write!(f, "the commands ran, but not as one transaction: {}", fault),
+            Error::PoolExhausted => write!(f, "no connection of the pool became free in time"),
+            Error::NoToken(error) => write!(f, "the lock got no token: {}", error),
+            Error::Closed => write!(f, "the client is closed"),
+        }
+    }
+}
+
+/// Why the package does not send a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Unsendable {
+    /// It is about the connection it runs on, which others use before it and after it: it changes that connection, such
+    /// as `SELECT` or `MONITOR`, or asks what ran there, such as `WAIT`. The settings, `transaction`, `watch`, and
+    /// `subscriber` are the ways to what most of these commands do.
+    BoundToConnection,
+    /// The server would hold its answer back for ever, or for a time the package cannot read, such as `BLPOP` with a
+    /// wait of 0. Every wait here has an end.
+    WithoutEnd,
+    /// It is one of several, and the server may hold its answer back, and with it the others. Run it alone.
+    BlocksOthers,
+}
+
+impl fmt::Display for Unsendable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Unsendable::BoundToConnection => "it changes or asks about the connection it runs on",
+            Unsendable::WithoutEnd => "it blocks, and its wait has no end",
+            Unsendable::BlocksOthers => "it blocks, and others wait behind it",
+        };
+        write!(f, "{}", text)
+    }
+}
+
+impl From<Unsendable> for Error {
+    fn from(reason: Unsendable) -> Error {
+        Error::Unsendable(reason)
+    }
+}
+
+/// Why an answer is no value of the type asked for. The command reached the server, and the connection stands.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AnswerError {
+    /// The server answered an error.
+    Server(ServerFault),
+    /// The answer has another shape. The command ran.
+    Unexpected {
+        /// What was expected, such as `an integer`.
+        expected: &'static str,
+    },
+}
+
+impl From<ReplyError> for AnswerError {
+    fn from(error: ReplyError) -> AnswerError {
+        match error {
+            ReplyError::Server(error) => AnswerError::Server(ServerFault::from(error)),
+            ReplyError::Unexpected { expected } => AnswerError::Unexpected { expected },
+        }
+    }
+}
+
+impl fmt::Display for AnswerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AnswerError::Server(fault) => write!(f, "{}", fault),
+            AnswerError::Unexpected { expected } => write!(f, "expected {} in the answer", expected),
+        }
+    }
+}
+
+/// An error the server answered. `Debug` and `Display` show its code alone, because its text can repeat an argument of
+/// the command, such as a password.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ServerFault {
+    error: ServerError,
+}
+
+impl ServerFault {
+    /// The code: the first word where that is one in upper case, such as `WRONGTYPE`, `NOPERM`, or `MOVED`, else empty.
+    pub fn code(&self) -> &str {
+        &self.error.code
+    }
+
+    /// The text after the code, as the server wrote it. **It can repeat a key, a value, or a password**, so keep it out
+    /// of a log.
+    pub fn message(&self) -> &str {
+        &self.error.message
+    }
+}
+
+impl From<ServerError> for ServerFault {
+    fn from(error: ServerError) -> ServerFault {
+        ServerFault { error }
+    }
+}
+
+impl fmt::Debug for ServerFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ServerFault({})", self.error.code)
+    }
+}
+
+impl fmt::Display for ServerFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.error.code.as_str() {
+            "" => write!(f, "the server answered an error without a code"),
+            code => write!(f, "the server answered the error {}", code),
+        }
+    }
+}
+
+/// Why a call ended without its answer, or a connection came to its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Cause {
+    /// The deadline passed. The connection may stand.
+    TimedOut,
+    /// The server closed the connection.
+    Ended,
+    /// The socket failed.
+    Socket(io::ErrorKind),
+    /// The server sent bytes that are not the protocol, or an answer that fits no command.
+    Protocol(ProtocolError),
+    /// The server refused `EXEC` and left the transaction open, as Redis before 6.0.6 does while it loads its data.
+    TransactionOpen,
+    /// An earlier call on the same `Watching` was dropped or failed before its answer came, or the server answered it
+    /// without taking all of it, so the connection is of no more use.
+    Abandoned,
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Cause::TimedOut => write!(f, "the deadline passed"),
+            Cause::Ended => write!(f, "the server closed the connection"),
+            Cause::Socket(kind) => write!(f, "the socket failed: {}", kind),
+            Cause::Protocol(error) => write!(f, "the server broke the protocol: {}", error),
+            Cause::TransactionOpen => write!(f, "the server left a transaction open"),
+            Cause::Abandoned => write!(f, "an earlier call on the connection did not come to its end"),
+        }
+    }
+}
+
+/// Why no connection could be opened. It may hold an error of the kernel, which has no comparison and no hash, so it
+/// has none.
+#[derive(Debug)]
+pub enum OpenError {
+    /// The host was not reached.
+    Connect(ConnectError),
+    /// The machine has no roots to judge the certificate of the server by.
+    Roots(RootsError),
+    /// The host of the settings is no name a certificate can hold.
+    Name(ServerNameError),
+    /// The TLS handshake failed.
+    Tls(HandshakeError),
+    /// The server refused the login, the database, or the name of the client.
+    Refused(ServerFault),
+    /// The connection came to its end before the server had accepted it, or `Deadlines::connect` passed.
+    Broken(Cause),
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OpenError::Connect(error) => write!(f, "{}", error),
+            OpenError::Roots(error) => write!(f, "{}", error),
+            OpenError::Name(error) => write!(f, "the host cannot be checked against a certificate: {}", error),
+            OpenError::Tls(error) => write!(f, "{}", error),
+            OpenError::Refused(fault) => write!(f, "the server refused the login or the settings: {}", fault),
+            OpenError::Broken(cause) => write!(f, "{}", cause),
+        }
+    }
+}

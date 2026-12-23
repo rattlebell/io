@@ -1,0 +1,172 @@
+#![dialect(Rust)]
+
+//! Where a command may run. Many tasks share one connection, so a command that is about its connection, or that the
+//! server may hold back, must not get there. The decision reads the command itself, never its caller's word for it.
+
+use std::time::Duration;
+
+use rattlebell__redis::Command;
+
+use crate::digits::parse_digits;
+use crate::error::Unsendable;
+use crate::request::Call;
+
+/// The connection one command runs on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Place {
+    /// The one that all tasks share.
+    Shared,
+    /// One that no one else uses meanwhile, for as long as the server may hold the answer back.
+    Own { wait: Duration },
+}
+
+/// Commands that change the connection they run on, or how the server answers on it, or that ask what ran there. The
+/// machine refuses a part of them itself: a test sends each name that it refuses to the machine and here. One that a
+/// later version of the machine adds is caught at the send.
+const BOUND: [&str; 25] = [
+    "ASKING",
+    "AUTH",
+    "DISCARD",
+    "EXEC",
+    "HELLO",
+    "MONITOR",
+    "MULTI",
+    "PSUBSCRIBE",
+    "PSYNC",
+    "PUNSUBSCRIBE",
+    "QUIT",
+    "READONLY",
+    "READWRITE",
+    "REPLCONF",
+    "RESET",
+    "SELECT",
+    "SSUBSCRIBE",
+    "SUBSCRIBE",
+    "SUNSUBSCRIBE",
+    "SYNC",
+    "UNSUBSCRIBE",
+    "UNWATCH",
+    // The two ask how many replicas have the writes of their own connection, which here are those of everyone.
+    "WAIT",
+    "WAITAOF",
+    "WATCH",
+];
+
+/// The subcommands that do so, each behind its command.
+const BOUND_SUBCOMMANDS: [(&str, &str); 10] = [
+    ("CLIENT", "CACHING"),
+    ("CLIENT", "CAPA"),
+    ("CLIENT", "IMPORT-SOURCE"),
+    ("CLIENT", "NO-EVICT"),
+    ("CLIENT", "NO-TOUCH"),
+    ("CLIENT", "REPLY"),
+    ("CLIENT", "SETINFO"),
+    ("CLIENT", "SETNAME"),
+    ("CLIENT", "TRACKING"),
+    ("SCRIPT", "DEBUG"),
+];
+
+/// Commands that block for the seconds their last argument says.
+const BLOCKING_BY_LAST: [&str; 6] = ["BLMOVE", "BLPOP", "BRPOP", "BRPOPLPUSH", "BZPOPMAX", "BZPOPMIN"];
+
+/// Commands that block for the seconds their first argument says.
+const BLOCKING_BY_FIRST: [&str; 2] = ["BLMPOP", "BZMPOP"];
+
+/// Commands that block for the milliseconds behind their option `BLOCK`, where they have it.
+const BLOCKING_BY_OPTION: [&str; 2] = ["XREAD", "XREADGROUP"];
+
+/// Where `call` runs when it is sent alone.
+pub(crate) fn decide_place(call: &Call) -> Result<Place, Unsendable> {
+    let command = match call {
+        Call::Command(command) => command,
+        // A script cannot change its connection, and a blocking command inside one does not block.
+        Call::Script { .. } => return Ok(Place::Shared),
+    };
+    if is_bound(command) {
+        return Err(Unsendable::BoundToConnection);
+    }
+    match find_wait(command) {
+        None => Ok(Place::Shared),
+        Some(Some(wait)) if !wait.is_zero() => Ok(Place::Own { wait }),
+        Some(_) => Err(Unsendable::WithoutEnd),
+    }
+}
+
+/// Whether each of `calls` can run between others.
+pub(crate) fn check_together(calls: &[Call]) -> Result<(), Unsendable> {
+    for call in calls {
+        match decide_place(call) {
+            Ok(Place::Shared) => {}
+            Ok(Place::Own { .. }) | Err(Unsendable::WithoutEnd) => return Err(Unsendable::BlocksOthers),
+            Err(reason) => return Err(reason),
+        }
+    }
+    Ok(())
+}
+
+fn is_bound(command: &Command) -> bool {
+    let subcommand = command.arguments().first().map_or(b"".as_slice(), Vec::as_slice);
+    is_among(command, &BOUND)
+        || BOUND_SUBCOMMANDS.iter().any(|(name, inner)| {
+            command.name().eq_ignore_ascii_case(name.as_bytes()) && subcommand.eq_ignore_ascii_case(inner.as_bytes())
+        })
+}
+
+/// How long the server may hold the answer to `command` back: `None` where it does not, and `Some(None)` where the
+/// command does not say it in a form that can be read. A wait of zero is for ever.
+fn find_wait(command: &Command) -> Option<Option<Duration>> {
+    let arguments = command.arguments();
+    if is_among(command, &BLOCKING_BY_LAST) {
+        return Some(arguments.last().and_then(|text| read_seconds(text)));
+    }
+    if is_among(command, &BLOCKING_BY_FIRST) {
+        return Some(arguments.first().and_then(|text| read_seconds(text)));
+    }
+    if is_among(command, &BLOCKING_BY_OPTION) {
+        return find_block_option(arguments);
+    }
+    None
+}
+
+/// What the option `BLOCK` among `arguments` says, as `find_wait` gives it. It walks the options as the server does, so
+/// a group or a consumer named like an option is none.
+fn find_block_option(arguments: &[Vec<u8>]) -> Option<Option<Duration>> {
+    let mut wait = None;
+    let mut rest = arguments.iter();
+    while let Some(word) = rest.next() {
+        if word.eq_ignore_ascii_case(b"STREAMS") {
+            break;
+        } else if word.eq_ignore_ascii_case(b"GROUP") {
+            // The group and the consumer.
+            rest.nth(1);
+        } else if word.eq_ignore_ascii_case(b"COUNT") {
+            rest.next();
+        } else if word.eq_ignore_ascii_case(b"BLOCK") {
+            // The last one counts.
+            wait = Some(rest.next().and_then(|text| read_milliseconds(text)));
+        }
+    }
+    wait
+}
+
+fn is_among(command: &Command, names: &[&str]) -> bool {
+    names.iter().any(|name| command.name().eq_ignore_ascii_case(name.as_bytes()))
+}
+
+/// The seconds that `text` writes as decimal digits, with a fraction or without. A server also takes other forms, such
+/// as `1e3`, which nothing here writes.
+fn read_seconds(text: &[u8]) -> Option<Duration> {
+    let text = std::str::from_utf8(text).ok()?;
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
+    let seconds = parse_digits(whole)?;
+    if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // Filled up or cut to nine digits, the fraction is the nanoseconds.
+    Some(Duration::new(seconds, format!("{:0<9.9}", fraction).parse().ok()?))
+}
+
+/// The milliseconds that `text` writes as decimal digits.
+fn read_milliseconds(text: &[u8]) -> Option<Duration> {
+    parse_digits(std::str::from_utf8(text).ok()?).map(Duration::from_millis)
+}

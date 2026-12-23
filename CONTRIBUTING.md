@@ -59,8 +59,9 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
 
    **Differs:** a test may talk to a foreign program as its peer. Rattle starts no process, so a script does, which runs
    the test program beside the peer and names the port in the environment: `scripts/with-tls-peer.sh` starts the server
-   of `openssl` for `tls_async`. Without the peer the test program says that it left it out, and passes. So a peer only
-   confirms: each behaviour is also held against a server inside the test program.
+   of `openssl` for `tls_async`, and `scripts/with-redis-peers.sh` takes the containers of Redis and Valkey that CI runs
+   for `redis_async`. Without the peer the test program says that it left it out, and passes. So a peer only confirms:
+   each behaviour is also held against a server inside the test program.
 8. **`proofs/Lib.antt` and nothing else of proofs.** **Differs:** safe code that calls the kernel or awaits a future
    leaves goals, so each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default
    tactic of Rattle try them. No function states a contract yet, as "State" in the README says, so no manifest has a
@@ -82,9 +83,10 @@ your machine" in the README says how to run it.
 With the bell of the image `scripts/check-verified-build.sh` runs in, which calls itself 0.3.0, the verified build
 leaves a crate undecided, and so fails, at forms that `bell build` takes:
 
-- **A constant in two forms**: a `const` whose value calls a `const fn`, and a `const` table whose rows name another
-  `const`. The log shows the fault as "the codegen interfaces don't describe" a generated name. Write such a value out
-  and hold it by a test, as "The verified build" of `fundamentals` describes.
+- **A constant in three forms**: a `const` whose value calls a `const fn`, a `const` table whose rows name another
+  `const`, and a `const` array to which an `async fn` takes a reference. The log shows the fault as "the codegen
+  interfaces don't describe" a generated name. Write a value of the first two out and hold it by a test, as "The
+  verified build" of `fundamentals` describes, and make the array a slice, such as `const ROWS: &[Row] = &[…]`.
 - **A library that names a socket future of `beasync`**, the one of `TcpStream::read`, `write`, and what calls them, and
   of `TcpListener::accept`. The log says "the MIR of" the crate "fails its type check". A program that names the same
   future is accepted. The cause is no fault of `beasync`: it takes a public `async fn` that awaits a private generic

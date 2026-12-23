@@ -1,0 +1,134 @@
+//! What a URL means, held by what the server sees of it, since the settings hold a password and show nothing.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use beasync::{join, Handle};
+use rattlebell__redis_async::{commands, Backlog, Deadlines, Error, Settings, UrlError};
+
+use super::server::{Door, Exchange, Server, WELCOME};
+use crate::runtime::run_on_runtime;
+
+pub fn run() {
+    defaults();
+    tls_by_the_scheme();
+    urls_that_hold_no_settings();
+    texts_of_the_errors();
+    run_on_runtime(url_with_every_part);
+    run_on_runtime(url_with_every_part_over_resp2);
+    run_on_runtime(password_alone);
+    run_on_runtime(url_with_a_host_alone);
+    run_on_runtime(address_of_the_host);
+}
+
+fn defaults() {
+    let deadlines = Deadlines { connect: Duration::from_secs(5), answer: Duration::from_secs(10) };
+    assert_eq!(Deadlines::default(), deadlines);
+    assert_eq!(Backlog::default(), Backlog { messages: 1024, bytes: 16_777_216 });
+}
+
+fn tls_by_the_scheme() {
+    let is_tls = |url: &str| Settings::from_url(url).unwrap().is_tls();
+    assert!(!is_tls("redis://localhost"));
+    assert!(is_tls("rediss://localhost"));
+    assert!(is_tls("REDISS://localhost"));
+}
+
+/// Every URL here holds the password `hunter2` where it has room for one, and no error repeats it.
+fn urls_that_hold_no_settings() {
+    let refused = [
+        ("", UrlError::Scheme),
+        ("localhost", UrlError::Scheme),
+        ("http://:hunter2@localhost", UrlError::Scheme),
+        ("redis://:hunter2@localhost:port", UrlError::Malformed),
+        ("redis://:hunter2#@localhost", UrlError::Malformed),
+        ("redis://:hunter2/@localhost", UrlError::Malformed),
+        ("redis://:hunter2@@localhost", UrlError::Malformed),
+        ("redis://hunter2@localhost", UrlError::Login),
+        ("redis://hunter2:@localhost", UrlError::Login),
+        ("redis://:@localhost", UrlError::Login),
+        ("redis://:hunter2%FF@localhost", UrlError::Login),
+        ("redis://%FF:hunter2@localhost", UrlError::Login),
+        ("redis://", UrlError::Host),
+        ("redis:///2", UrlError::Host),
+        ("redis://:hunter2@", UrlError::Host),
+        ("redis://:hunter2@localhost/hunter2", UrlError::Database),
+        ("redis://:hunter2@localhost/+1", UrlError::Database),
+        ("redis://:hunter2@localhost/-1", UrlError::Database),
+        ("redis://:hunter2@localhost/1/2", UrlError::Database),
+        ("redis://:hunter2@localhost/4294967296", UrlError::Database),
+        ("redis://localhost?password=hunter2", UrlError::Parameter),
+        ("redis://localhost?protocol=hunter2", UrlError::Parameter),
+        ("redis://localhost?protocol=3&protocol=3", UrlError::Parameter),
+        ("redis://localhost?client_name=a&client_name=b", UrlError::Parameter),
+        ("redis://:hunter2@localhost#hunter2", UrlError::Fragment),
+    ];
+    for (url, expected) in refused {
+        let error = Settings::from_url(url).err().unwrap_or_else(|| panic!("{} holds settings", url));
+        assert_eq!(error, expected, "{}", url);
+        assert!(!format!("{} {:?}", error, error).contains("hunter2"), "{}", url);
+    }
+}
+
+fn texts_of_the_errors() {
+    let texts = [
+        (UrlError::Malformed, "it is no URL, or a byte in it has to be escaped"),
+        (UrlError::Scheme, "the scheme is neither redis nor rediss"),
+        (UrlError::Login, "the login is neither user:password nor :password"),
+        (UrlError::Host, "it has no host"),
+        (UrlError::Database, "the path is no number of a database"),
+        (UrlError::Parameter, "the query has a parameter that is unknown, doubled, or has a wrong value"),
+        (UrlError::Fragment, "it has a fragment"),
+    ];
+    for (error, reason) in texts {
+        assert_eq!(error.to_string(), format!("the URL of the server cannot be used: {}", reason));
+    }
+}
+
+/// Holds that a client of `url` starts its connection with the commands of `handshake`.
+async fn starts_with(handle: &Handle, url: &str, handshake: &[Exchange]) {
+    let (server, client) = Server::with_client(handle, Settings::from_url(url).unwrap());
+    let answering = async {
+        let mut peer = server.accept().await;
+        peer.plays(handshake).await;
+        peer.answers("PING", "+PONG\r\n").await;
+        peer
+    };
+    assert_eq!(join(client.run(commands::ping()), answering).await.0.unwrap(), "PONG");
+}
+
+async fn url_with_every_part(handle: Handle) {
+    let url = "redis://w%C3%B6rker:p%40s%2Fs%23%3A%25@127.0.0.1:6380/2?protocol=3&client_name=web%2D1";
+    let hello = "HELLO 3 AUTH w\u{f6}rker p@s/s#:% SETNAME web-1";
+    starts_with(&handle, url, &[(hello, WELCOME), ("SELECT 2", "+OK\r\n")]).await;
+}
+
+async fn url_with_every_part_over_resp2(handle: Handle) {
+    let url = "redis://worker:secret@127.0.0.1/2?client_name=web&protocol=2";
+    let handshake = [("AUTH worker secret", "+OK\r\n"), ("CLIENT SETNAME web", "+OK\r\n"), ("SELECT 2", "+OK\r\n")];
+    starts_with(&handle, url, &handshake).await;
+}
+
+async fn password_alone(handle: Handle) {
+    starts_with(&handle, "redis://:secret@127.0.0.1", &[("HELLO 3 AUTH default secret", WELCOME)]).await;
+}
+
+async fn url_with_a_host_alone(handle: Handle) {
+    starts_with(&handle, "redis://127.0.0.1", &[("HELLO 3", WELCOME)]).await;
+    starts_with(&handle, "redis://127.0.0.1/", &[("HELLO 3", WELCOME)]).await;
+}
+
+/// The brackets of an address of IPv6 are of the URL and not of the address, and the port is 6379 without another.
+async fn address_of_the_host(handle: Handle) {
+    let known = [
+        ("redis://[::1]:6380", "[::1]:6380"),
+        ("redis://[::1]", "[::1]:6379"),
+        ("redis://127.0.0.1", "127.0.0.1:6379"),
+    ];
+    for (url, address) in known {
+        let (server, client) = Server::with_client(&handle, Settings::from_url(url).unwrap());
+        server.set_door(Door::Shut);
+        assert!(matches!(client.run(commands::ping()).await, Err(Error::Unreachable(_))), "{}", url);
+        assert_eq!(server.addresses(), [address.parse::<SocketAddr>().unwrap()]);
+    }
+}

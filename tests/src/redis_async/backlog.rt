@@ -1,0 +1,91 @@
+//! What waits for the reader of a subscriber, through a server that says more than the backlog holds.
+
+use beasync::{join, Handle};
+use rattlebell__redis_async::{Backlog, Subscriber, SubscriberEvent};
+
+use super::server::{confirmation, plain, published, Peer, Server};
+use crate::runtime::{poll_once, run_on_runtime};
+
+pub fn run() {
+    run_on_runtime(bound_of_the_bytes);
+    run_on_runtime(marks_between_messages);
+    run_on_runtime(events_of_the_connection);
+    run_on_runtime(no_room_at_all);
+}
+
+/// A subscriber to the channel `c` whose reader reads nothing yet, with room for `messages` and `bytes`.
+async fn listen(handle: &Handle, messages: usize, bytes: usize) -> (Server, Subscriber, Peer) {
+    let (server, client) = Server::with_client(handle, plain().with_backlog(Backlog { messages, bytes }));
+    let subscriber = client.subscriber();
+    let confirming = confirm(&server);
+    let (subscribed, peer) = join(subscriber.subscribe(&[b"c"]), confirming).await;
+    subscribed.unwrap();
+    (server, subscriber, peer)
+}
+
+async fn confirm(server: &Server) -> Peer {
+    server.greet_with(&[("SUBSCRIBE c", &confirmation("subscribe", "c", 1))]).await
+}
+
+/// Publishes `payloads`, and returns once the subscriber has them all.
+async fn publish(subscriber: &Subscriber, peer: &mut Peer, payloads: &[&str]) {
+    for payload in payloads {
+        peer.says(&published("c", payload)).await;
+    }
+    // The answer comes behind the messages, so they are all in the backlog by then.
+    let confirmed = confirmation("unsubscribe", "x", 1);
+    let confirming = peer.answers("UNSUBSCRIBE x", &confirmed);
+    join(subscriber.unsubscribe(&[b"x"]), confirming).await.0.unwrap();
+}
+
+/// Everything that waits, each event as a word: the payload of a message, or the name of the event.
+async fn read_waiting(subscriber: &Subscriber) -> Vec<String> {
+    let mut words = Vec::new();
+    while let Some(event) = poll_once(subscriber.next()).await {
+        words.push(match event.unwrap() {
+            SubscriberEvent::Message(message) => String::from_utf8(message.payload).unwrap(),
+            SubscriberEvent::Interrupted(_) => String::from("interrupted"),
+            SubscriberEvent::Unreachable(_) => String::from("unreachable"),
+            SubscriberEvent::Resumed => String::from("resumed"),
+            SubscriberEvent::Refused { .. } => String::from("refused"),
+            SubscriberEvent::Overflowed { count } => format!("-{}", count),
+        });
+    }
+    words
+}
+
+/// The name of the channel counts too, so each of these messages has four bytes, and one that finds no room does not
+/// keep a smaller one out.
+async fn bound_of_the_bytes(handle: Handle) {
+    let (_server, subscriber, mut peer) = listen(&handle, 100, 10).await;
+    publish(&subscriber, &mut peer, &["aaa", "bbb", "ccc", "d", "e"]).await;
+    assert_eq!(read_waiting(&subscriber).await, ["aaa", "bbb", "-1", "d", "-1"]);
+}
+
+/// Where the reader takes some and falls behind again, each gap has its mark in its place. One that has caught up hears
+/// the next message.
+async fn marks_between_messages(handle: Handle) {
+    let (_server, subscriber, mut peer) = listen(&handle, 2, 1000).await;
+    publish(&subscriber, &mut peer, &["1", "2", "3"]).await;
+    assert!(matches!(subscriber.next().await, Some(SubscriberEvent::Message(_))));
+    publish(&subscriber, &mut peer, &["4", "5", "6"]).await;
+    assert_eq!(read_waiting(&subscriber).await, ["2", "-1", "4", "-2"]);
+    publish(&subscriber, &mut peer, &["7"]).await;
+    assert_eq!(read_waiting(&subscriber).await, ["7"]);
+}
+
+/// A full backlog takes the events of the connection into its mark, so a server that comes and goes costs no memory.
+async fn events_of_the_connection(handle: Handle) {
+    let (server, subscriber, mut peer) = listen(&handle, 1, 1000).await;
+    publish(&subscriber, &mut peer, &["1"]).await;
+    drop(peer);
+    let mut peer = confirm(&server).await;
+    publish(&subscriber, &mut peer, &["2"]).await;
+    assert_eq!(read_waiting(&subscriber).await, ["1", "-3"]);
+}
+
+async fn no_room_at_all(handle: Handle) {
+    let (_server, subscriber, mut peer) = listen(&handle, 0, 0).await;
+    publish(&subscriber, &mut peer, &["1", "2"]).await;
+    assert_eq!(read_waiting(&subscriber).await, ["-2"]);
+}

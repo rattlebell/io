@@ -1,0 +1,287 @@
+//! A subscriber: what it asks for, what it hears, and how it comes back.
+
+use beasync::{join, Handle};
+use rattlebell__redis_async::{
+    commands, AnswerError, Cause, Error, Message, Protocol, Subscriber, SubscriberEvent, Topic,
+};
+
+use super::server::{confirmation, drop_at, hurried, plain, published, Door, Peer, Server};
+use crate::runtime::{poll_once, run_on_runtime, wait_until, within_patience};
+
+pub fn run() {
+    run_on_runtime(messages);
+    run_on_runtime(messages_under_resp2);
+    run_on_runtime(end_of_a_subscription);
+    run_on_runtime(refused_topic);
+    run_on_runtime(topic_refused_after_its_call_is_gone);
+    run_on_runtime(nothing_to_listen_to);
+    run_on_runtime(return_after_a_break);
+    run_on_runtime(return_to_what_is_still_wanted);
+    run_on_runtime(topic_refused_at_the_return);
+    run_on_runtime(call_over_a_break);
+    run_on_runtime(server_that_is_not_there);
+    run_on_runtime(server_that_falls_silent);
+    run_on_runtime(server_that_does_not_confirm);
+    run_on_runtime(answer_that_is_no_protocol);
+    run_on_runtime(dropped_subscriber);
+    run_on_runtime(closed_client);
+}
+
+/// Reads `line`, a command with one topic, and confirms it. The connection listens to `count` topics then.
+async fn confirm(peer: &mut Peer, line: &str, count: usize) {
+    let (command, name) = line.split_once(' ').unwrap();
+    peer.answers(line, &confirmation(&command.to_ascii_lowercase(), name, count)).await;
+}
+
+fn message(channel: &str, pattern: Option<&str>, payload: &str) -> Message {
+    let bytes = |text: &str| text.as_bytes().to_vec();
+    Message { channel: bytes(channel), pattern: pattern.map(bytes), payload: bytes(payload) }
+}
+
+async fn next(handle: &Handle, subscriber: &Subscriber) -> SubscriberEvent {
+    within_patience(handle, "an event", subscriber.next()).await.unwrap()
+}
+
+/// The next event, which has to be a message.
+async fn next_message(handle: &Handle, subscriber: &Subscriber) -> Message {
+    match next(handle, subscriber).await {
+        SubscriberEvent::Message(message) => message,
+        other => panic!("{:?}", other),
+    }
+}
+
+/// The next event has to tell that the server refused `channel` with `NOPERM`.
+async fn expect_refusal(handle: &Handle, subscriber: &Subscriber, channel: &str) {
+    match next(handle, subscriber).await {
+        SubscriberEvent::Refused { topic, fault } => {
+            assert_eq!(topic, Topic::Channel(channel.as_bytes().to_vec()));
+            assert_eq!(fault.code(), "NOPERM");
+        }
+        other => panic!("{:?}", other),
+    }
+}
+
+/// Listens to the channel `news` over the next connection of `server`.
+async fn listen(server: &Server, subscriber: &Subscriber) -> Peer {
+    let confirming = async {
+        let mut peer = server.greet().await;
+        confirm(&mut peer, "SUBSCRIBE news", 1).await;
+        peer
+    };
+    let (subscribed, peer) = join(subscriber.subscribe(&[b"news"]), confirming).await;
+    subscribed.unwrap();
+    peer
+}
+
+async fn messages(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    let subscriber = client.subscriber();
+    let mut peer = listen(&server, &subscriber).await;
+    let confirming = confirm(&mut peer, "PSUBSCRIBE n*", 2);
+    join(subscriber.psubscribe(&[b"n*"]), confirming).await.0.unwrap();
+    peer.says(&published("news", "one")).await;
+    peer.says(">4\r\n$8\r\npmessage\r\n$2\r\nn*\r\n$4\r\nnews\r\n$3\r\none\r\n").await;
+    assert_eq!(next_message(&handle, &subscriber).await, message("news", None, "one"));
+    assert_eq!(next_message(&handle, &subscriber).await, message("news", Some("n*"), "one"));
+    assert!(poll_once(subscriber.next()).await.is_none());
+}
+
+/// RESP2 has no push, so a message looks like an answer there.
+async fn messages_under_resp2(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain().with_protocol(Protocol::Resp2));
+    let subscriber = client.subscriber();
+    let confirming = async {
+        let mut peer = server.accept().await;
+        peer.answers("SUBSCRIBE news", "*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n").await;
+        peer.says("*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$3\r\none\r\n").await;
+        peer
+    };
+    let (subscribed, _peer) = join(subscriber.subscribe(&[b"news"]), confirming).await;
+    subscribed.unwrap();
+    assert_eq!(next_message(&handle, &subscriber).await, message("news", None, "one"));
+}
+
+async fn end_of_a_subscription(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    let subscriber = client.subscriber();
+    let mut peer = listen(&server, &subscriber).await;
+    peer.says(&published("news", "last")).await;
+    let confirming = confirm(&mut peer, "UNSUBSCRIBE news", 0);
+    join(subscriber.unsubscribe(&[b"news"]), confirming).await.0.unwrap();
+    assert_eq!(next_message(&handle, &subscriber).await, message("news", None, "last"));
+    // Nothing is wanted any more, so the end of the connection is no news, and no reason for another one before
+    // something is.
+    peer.ends().await;
+    let mut peer = listen(&server, &subscriber).await;
+    peer.says(&published("news", "again")).await;
+    assert_eq!(next_message(&handle, &subscriber).await, message("news", None, "again"));
+}
+
+/// One of two channels is refused: the call says so, and the other is heard, also after a break.
+async fn refused_topic(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    let subscriber = client.subscriber();
+    let refusing = async {
+        let mut peer = server.greet().await;
+        confirm(&mut peer, "SUBSCRIBE news", 1).await;
+        peer.answers("SUBSCRIBE secret", "-NOPERM no access to the channel secret\r\n").await;
+        peer
+    };
+    let (subscribed, peer) = join(subscriber.subscribe(&[b"news", b"secret"]), refusing).await;
+    match subscribed {
+        Err(Error::Answer(AnswerError::Server(fault))) => assert_eq!(fault.code(), "NOPERM"),
+        other => panic!("{:?}", other),
+    }
+    drop(peer);
+    let mut peer = server.greet().await;
+    confirm(&mut peer, "SUBSCRIBE news", 1).await;
+    assert!(matches!(next(&handle, &subscriber).await, SubscriberEvent::Interrupted(Cause::Ended)));
+    assert!(matches!(next(&handle, &subscriber).await, SubscriberEvent::Resumed));
+}
+
+/// Nobody waits for the outcome of the call any more, so the reader hears of the refusal.
+async fn topic_refused_after_its_call_is_gone(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    let subscriber = client.subscriber();
+    let asked = async {
+        let mut peer = server.greet().await;
+        peer.expects("SUBSCRIBE secret").await;
+        peer
+    };
+    let mut peer = drop_at(asked, subscriber.subscribe(&[b"secret"])).await;
+    peer.says("-NOPERM no access to the channel secret\r\n").await;
+    expect_refusal(&handle, &subscriber, "secret").await;
+}
+
+async fn nothing_to_listen_to(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    let subscriber = client.subscriber();
+    subscriber.subscribe(&[]).await.unwrap();
+    subscriber.unsubscribe(&[b"news"]).await.unwrap();
+    assert_eq!(server.dials(), 0);
+}
+
+async fn return_after_a_break(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    let subscriber = client.subscriber();
+    let mut peer = listen(&server, &subscriber).await;
+    peer.says(&published("news", "before")).await;
+    drop(peer);
+    let mut peer = server.greet().await;
+    confirm(&mut peer, "SUBSCRIBE news", 1).await;
+    peer.says(&published("news", "after")).await;
+    assert_eq!(next_message(&handle, &subscriber).await, message("news", None, "before"));
+    assert!(matches!(next(&handle, &subscriber).await, SubscriberEvent::Interrupted(Cause::Ended)));
+    assert!(matches!(next(&handle, &subscriber).await, SubscriberEvent::Resumed));
+    assert_eq!(next_message(&handle, &subscriber).await, message("news", None, "after"));
+}
+
+/// What changes while no connection stands counts for the next one.
+async fn return_to_what_is_still_wanted(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    let subscriber = client.subscriber();
+    let peer = listen(&server, &subscriber).await;
+    server.set_door(Door::Shut);
+    drop(peer);
+    assert!(matches!(next(&handle, &subscriber).await, SubscriberEvent::Interrupted(Cause::Ended)));
+    assert!(matches!(next(&handle, &subscriber).await, SubscriberEvent::Unreachable(_)));
+    // Both wishes stand, although one call tells of the failure.
+    assert!(matches!(subscriber.psubscribe(&[b"a*"]).await, Err(Error::Unreachable(_))));
+    subscriber.unsubscribe(&[b"news"]).await.unwrap();
+    server.set_door(Door::Open);
+    let mut peer = server.greet().await;
+    confirm(&mut peer, "PSUBSCRIBE a*", 1).await;
+    assert!(matches!(next(&handle, &subscriber).await, SubscriberEvent::Resumed));
+}
+
+async fn topic_refused_at_the_return(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    let subscriber = client.subscriber();
+    drop(listen(&server, &subscriber).await);
+    let mut peer = server.greet().await;
+    peer.answers("SUBSCRIBE news", "-NOPERM no access\r\n").await;
+    assert!(matches!(next(&handle, &subscriber).await, SubscriberEvent::Interrupted(Cause::Ended)));
+    expect_refusal(&handle, &subscriber, "news").await;
+    assert!(matches!(next(&handle, &subscriber).await, SubscriberEvent::Resumed));
+}
+
+/// The connection ends before the server confirmed, so the next one confirms.
+async fn call_over_a_break(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    let subscriber = client.subscriber();
+    let breaking = async {
+        let mut peer = server.greet().await;
+        peer.expects("SUBSCRIBE news").await;
+        drop(peer);
+        let mut peer = server.greet().await;
+        confirm(&mut peer, "SUBSCRIBE news", 1).await;
+        peer
+    };
+    let (subscribed, _peer) = join(subscriber.subscribe(&[b"news"]), breaking).await;
+    subscribed.unwrap();
+}
+
+async fn server_that_is_not_there(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    server.set_door(Door::Shut);
+    let subscriber = client.subscriber();
+    assert!(matches!(subscriber.subscribe(&[b"news"]).await, Err(Error::Unreachable(_))));
+    assert!(matches!(next(&handle, &subscriber).await, SubscriberEvent::Unreachable(_)));
+    // It tries again and again, and says so once.
+    wait_until(&handle, "a third dial", || server.dials() >= 3).await;
+    assert!(poll_once(subscriber.next()).await.is_none());
+    server.set_door(Door::Open);
+    let mut peer = server.greet().await;
+    confirm(&mut peer, "SUBSCRIBE news", 1).await;
+    assert!(matches!(next(&handle, &subscriber).await, SubscriberEvent::Resumed));
+}
+
+/// A subscriber hears nothing for long, so it asks whether the server is still there, and takes no answer for a no.
+async fn server_that_falls_silent(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, hurried(200));
+    let subscriber = client.subscriber();
+    let mut peer = listen(&server, &subscriber).await;
+    peer.answers("PING", "+PONG\r\n").await;
+    peer.expects("PING").await;
+    assert!(matches!(next(&handle, &subscriber).await, SubscriberEvent::Interrupted(Cause::TimedOut)));
+    let mut peer = server.greet().await;
+    peer.expects("SUBSCRIBE news").await;
+}
+
+async fn server_that_does_not_confirm(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, hurried(100));
+    let subscriber = client.subscriber();
+    let reading = async {
+        let mut peer = server.greet().await;
+        peer.expects("SUBSCRIBE news").await;
+        peer
+    };
+    let (subscribed, _peer) = join(subscriber.subscribe(&[b"news"]), reading).await;
+    assert!(matches!(subscribed, Err(Error::FateUnknown(Cause::TimedOut))));
+}
+
+async fn answer_that_is_no_protocol(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    let subscriber = client.subscriber();
+    let mut peer = listen(&server, &subscriber).await;
+    peer.says("HTTP/1.1 400 Bad Request\r\n").await;
+    assert!(matches!(next(&handle, &subscriber).await, SubscriberEvent::Interrupted(Cause::Protocol(_))));
+}
+
+async fn dropped_subscriber(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    let subscriber = client.subscriber();
+    let mut peer = listen(&server, &subscriber).await;
+    drop(subscriber);
+    peer.expect_leave().await;
+}
+
+async fn closed_client(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    let subscriber = client.subscriber();
+    let mut peer = listen(&server, &subscriber).await;
+    client.close().await;
+    assert!(matches!(client.run(commands::ping()).await, Err(Error::Closed)));
+    peer.says(&published("news", "still here")).await;
+    assert_eq!(next_message(&handle, &subscriber).await, message("news", None, "still here"));
+}

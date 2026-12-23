@@ -1,0 +1,137 @@
+#![dialect(Rust)]
+
+//! Transactions, with keys that are watched or without. Each runs on a connection of the pool, because what is watched
+//! belongs to the connection.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::time::Duration;
+
+use rattlebell__redis::{commands, Execution};
+
+use crate::batch::{Batch, Calls};
+use crate::client::Client;
+use crate::error::{AnswerError, Error, ServerFault};
+use crate::lending::Lent;
+use crate::placing::{check_together, decide_place, Place};
+use crate::request::{Call, Request};
+
+/// What came of a transaction that depends on watched keys.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Executed<T> {
+    /// The server ran the commands, with no command of anyone else between them. A command that failed has its error,
+    /// and the others took effect all the same.
+    Done(T),
+    /// A watched key changed before the transaction, so none of its commands ran. Read again and try again.
+    Conflict,
+}
+
+impl Client {
+    /// Runs the requests of `batch` as one transaction, between `MULTI` and `EXEC`: no command of anyone else runs
+    /// between them. It is not undone where one of them fails, whose answer then is its error.
+    ///
+    /// It never goes out a second time, also where every request is `repeatable`.
+    #[unconfined]
+    pub async fn transaction<B: Batch>(&self, batch: B) -> Result<B::Answers, Error> {
+        let calls = batch.calls();
+        check_together(&calls.calls)?;
+        let mut lent = self.core.lend().await?;
+        match execute_batch(lent.as_mut(), &batch, &calls, self.core.settings.deadlines.answer).await? {
+            Executed::Done(answers) => Ok(answers),
+            // Nothing is watched, so no server says this.
+            Executed::Conflict => Err(Error::Answer(AnswerError::Unexpected { expected: "the answers of a transaction" })),
+        }
+    }
+
+    /// Watches `keys`, at least one, on a connection of its own. What is read through the `Watching` holds until its
+    /// `execute`, which runs only if none of the keys changed since.
+    #[unconfined]
+    pub async fn watch(&self, keys: &[&[u8]]) -> Result<Watching, Error> {
+        let mut watching =
+            Watching { lent: self.core.lend().await?, answer_deadline: self.core.settings.deadlines.answer };
+        watching.lent.own().set_watching(true);
+        watching.say(Request::new(commands::watch(keys)), Duration::ZERO).await?;
+        Ok(watching)
+    }
+}
+
+/// A connection on which keys are watched, for one transaction that depends on them.
+///
+/// Dropped without its `execute` or `unwatch`, or in the middle of a call, it closes the connection, so nothing of it is
+/// left for the next caller. It stands for a connection, so it has no `Debug` and no comparison.
+pub struct Watching {
+    lent: Box<dyn Lent>,
+    /// How long the server has for each answer.
+    answer_deadline: Duration,
+}
+
+impl Watching {
+    /// Sends `request` on this connection, and waits for its answer. It is never sent again, since another connection
+    /// watches nothing. After a call that failed without an answer the connection is of no more use.
+    #[unconfined]
+    pub async fn run<T>(&mut self, request: Request<T>) -> Result<T, Error> {
+        let wait = match decide_place(&request.call)? {
+            Place::Shared => Duration::ZERO,
+            Place::Own { wait } => wait,
+        };
+        self.say(request, wait).await
+    }
+
+    /// Sends every request of `batch` at once on this connection, as `run` does one.
+    #[unconfined]
+    pub async fn pipeline<B: Batch>(&mut self, batch: B) -> Result<B::Answers, Error> {
+        let calls = batch.calls();
+        check_together(&calls.calls)?;
+        if calls.calls.is_empty() {
+            return Ok(batch.read_all(Vec::new()));
+        }
+        Ok(batch.read_all(self.lent.own().exchange(&calls.calls, self.answer_deadline).await?))
+    }
+
+    /// Runs the requests of `batch` as one transaction if none of the watched keys changed. Either way nothing is
+    /// watched after it, and the connection goes back to the pool.
+    #[unconfined]
+    pub async fn execute<B: Batch>(mut self, batch: B) -> Result<Executed<B::Answers>, Error> {
+        let calls = batch.calls();
+        check_together(&calls.calls)?;
+        execute_batch(self.lent.as_mut(), &batch, &calls, self.answer_deadline).await
+    }
+
+    /// Gives the keys up without a transaction, and the connection back to the pool. Dropping the `Watching` does so
+    /// too, but costs the connection.
+    #[unconfined]
+    pub async fn unwatch(mut self) -> Result<(), Error> {
+        self.say(Request::new(commands::unwatch()), Duration::ZERO).await?;
+        self.lent.own().set_watching(false);
+        Ok(())
+    }
+
+    /// Sends one request that has been judged, which the server may hold back for `wait`.
+    #[unconfined]
+    async fn say<T>(&mut self, request: Request<T>, wait: Duration) -> Result<T, Error> {
+        let batch = (request,);
+        let most = self.answer_deadline.saturating_add(wait);
+        let (answer,) = batch.read_all(self.lent.own().exchange(&batch.calls().calls, most).await?);
+        answer.map_err(Error::Answer)
+    }
+}
+
+#[unconfined]
+async fn execute_batch<B: Batch>(
+    lent: &mut dyn Lent,
+    batch: &B,
+    calls: &Calls,
+    most: Duration,
+) -> Result<Executed<B::Answers>, Error> {
+    let commands: Vec<_> = calls.calls.iter().map(Call::as_one_command).collect();
+    read_execution(batch, lent.own().execute(&commands, most).await?)
+}
+
+/// What `execution` says of the transaction of `batch`.
+fn read_execution<B: Batch>(batch: &B, execution: Execution) -> Result<Executed<B::Answers>, Error> {
+    match execution {
+        Execution::Done(replies) => Ok(Executed::Done(batch.read_all(replies))),
+        Execution::Conflict => Ok(Executed::Conflict),
+        Execution::Refused { command, error } => Err(Error::Refused { command, fault: ServerFault::from(error) }),
+        Execution::Separate { error, .. } => Err(Error::Separated(ServerFault::from(error))),
+    }
+}

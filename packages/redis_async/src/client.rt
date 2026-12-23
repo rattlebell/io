@@ -1,0 +1,150 @@
+#![dialect(Rust)]
+
+use std::sync::Arc;
+
+use beasync::time::timeout;
+use beasync::{join, Handle};
+use rattlebell__net_async::Connector;
+use rattlebell__redis::Reply;
+
+use crate::batch::{Batch, Calls};
+use crate::deadline::Deadline;
+use crate::dialing::Dialer;
+use crate::error::{Cause, Error};
+use crate::lending::{new_pool, Lending, Lent};
+use crate::placing::{check_together, decide_place, Place};
+use crate::request::Request;
+use crate::settings::Settings;
+use crate::shared::Shared;
+
+/// A client of one server, with one login and one database. A clone is cheap and names the same client.
+///
+/// The commands of all its clones share one connection. Those that block, transactions, and `watch` get connections of
+/// their own from a pool. It opens each connection when a call needs it.
+#[derive(Clone)]
+pub struct Client {
+    pub(crate) core: Arc<Core>,
+}
+
+/// What the clones of a client share.
+pub(crate) struct Core {
+    pub(crate) handle: Handle,
+    pub(crate) settings: Settings,
+    pub(crate) dialer: Arc<Dialer>,
+    shared: Shared,
+    pool: Box<dyn Lending>,
+}
+
+impl Client {
+    /// A client that reaches its server as `settings` say, through `connector`, which the macro
+    /// `rattlebell__net_async::beasync_connector` writes into the program. It opens no connection yet, so a server that
+    /// is not there is no error before the first call.
+    ///
+    /// Its tasks and deadlines run on the runtime of `handle`, which has to outlive the use of the client.
+    #[unconfined]
+    pub fn new<C: Connector>(handle: &Handle, connector: C, settings: Settings) -> Client {
+        let dialer = Arc::new(Dialer::new(handle, connector, settings.clone()));
+        let shared = Shared::new(handle, dialer.clone(), settings.deadlines.answer);
+        let pool = new_pool(handle, settings.pool, dialer.clone());
+        Client { core: Arc::new(Core { handle: handle.clone(), settings, dialer, shared, pool }) }
+    }
+
+    /// Sends `request` and waits for its answer, for `Deadlines::answer` at most. A blocking command gets the wait it
+    /// says itself on top, and that of the pool for a connection of its own.
+    ///
+    /// A call that is dropped before it is ready gets no answer, and its command may run or not. The other callers lose
+    /// nothing by it.
+    #[unconfined]
+    pub async fn run<T>(&self, request: Request<T>) -> Result<T, Error> {
+        let place = decide_place(&request.call)?;
+        let batch = (request,);
+        let (answer,) = batch.read_all(self.core.send(batch.calls(), place).await?);
+        answer.map_err(Error::Answer)
+    }
+
+    /// Sends every request of `batch` at once, in order, and waits for all the answers, as `run` does for one. It saves
+    /// the way to the server and back for each but the first. No command of another task runs between them, but those of
+    /// other clients can; `transaction` rules that out too.
+    ///
+    /// The answers come as one tuple, or one `Vec`, whose parts can fail each on its own.
+    #[unconfined]
+    pub async fn pipeline<B: Batch>(&self, batch: B) -> Result<B::Answers, Error> {
+        let calls = batch.calls();
+        check_together(&calls.calls)?;
+        Ok(batch.read_all(self.core.send(calls, Place::Shared).await?))
+    }
+
+    /// Ends the client for all its clones. From the first poll on, each new call gets `Error::Closed`. It returns once
+    /// the calls under way are answered and every connection is closed.
+    ///
+    /// It waits for each `Watching` that is still in use, so give back your own first. A `Subscriber` is not part of it
+    /// and goes on until it is dropped. Dropping the last clone ends the connections too, but nobody learns when they are
+    /// gone.
+    #[unconfined]
+    pub async fn close(&self) {
+        // Side by side, so that the pool refuses new calls too while the shared connection still waits for answers.
+        join(self.core.shared.close(), self.core.pool.close()).await;
+    }
+}
+
+impl Core {
+    /// Lends out a connection of the pool, within `PoolLimits::wait`.
+    #[unconfined]
+    pub(crate) async fn lend(&self) -> Result<Box<dyn Lent>, Error> {
+        self.pool.lend().await
+    }
+
+    /// Sends `calls` to `place`, and once more where that does no harm. Both together stay within one deadline.
+    #[unconfined]
+    async fn send(&self, calls: Calls, place: Place) -> Result<Vec<Reply>, Error> {
+        if calls.calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        let calls = Arc::new(calls);
+        let answer = self.settings.deadlines.answer;
+        let deadline = Deadline::new(match place {
+            Place::Shared => answer,
+            Place::Own { wait } => answer.saturating_add(wait).saturating_add(self.settings.pool.wait),
+        });
+        let mut earlier = None;
+        loop {
+            let result = match place {
+                Place::Shared => self.shared.ask(&calls, deadline.left()).await,
+                Place::Own { wait } => match timeout(&self.handle, deadline.left(), self.lend()).await {
+                    Ok(Ok(mut lent)) => {
+                        let most = answer.saturating_add(wait).min(deadline.left());
+                        lent.own().exchange(&calls.calls, most).await
+                    }
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(Error::PoolExhausted),
+                },
+            };
+            let may_repeat = calls.is_repeatable && !deadline.left().is_zero();
+            match result.map_err(|error| decide_next(error, earlier, may_repeat)) {
+                Ok(replies) => return Ok(replies),
+                Err(Next::Repeat(cause)) => earlier = Some(cause),
+                Err(Next::Fail(error)) => return Err(error),
+            }
+        }
+    }
+}
+
+/// What follows from a failed attempt.
+enum Next {
+    /// The commands go out once more, after this one left their fate unknown.
+    Repeat(Cause),
+    Fail(Error),
+}
+
+/// Decides whether commands go out again after `error`. `earlier` is how an attempt before this one left their fate
+/// unknown, and `may_repeat` says that they do no harm twice and that there is time left.
+fn decide_next(error: Error, earlier: Option<Cause>, may_repeat: bool) -> Next {
+    match (error, earlier) {
+        (Error::FateUnknown(cause), None) if may_repeat => Next::Repeat(cause),
+        // The second attempt sent nothing, so what the caller has to know is the fate of the first.
+        (Error::NotSent(_) | Error::Unreachable(_) | Error::PoolExhausted | Error::Closed, Some(cause)) => {
+            Next::Fail(Error::FateUnknown(cause))
+        }
+        (error, _) => Next::Fail(error),
+    }
+}

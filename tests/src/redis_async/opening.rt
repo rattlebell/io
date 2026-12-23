@@ -1,0 +1,178 @@
+//! How a connection is opened: what the client says first, what it makes of each way a server can fail it, and when it
+//! comes back.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use beasync::{join, yield_now, Handle};
+use rattlebell__net_async::ConnectError;
+use rattlebell__redis_async::{commands, Cause, Client, Deadlines, Error, OpenError, Settings};
+
+use super::server::{plain, trusting_config, Door, Exchange, Server, WELCOME};
+use crate::runtime::run_on_runtime;
+
+pub fn run() {
+    run_on_runtime(server_without_resp3);
+    run_on_runtime(refused_login);
+    run_on_runtime(refused_database);
+    run_on_runtime(silent_server);
+    run_on_runtime(silent_machine);
+    run_on_runtime(end_in_the_handshake);
+    run_on_runtime(peer_of_another_protocol);
+    run_on_runtime(pause_after_a_failure);
+    run_on_runtime(tls_comes_first);
+}
+
+/// `plain` with a short time to connect.
+fn impatient() -> Settings {
+    plain().with_deadlines(Deadlines { connect: Duration::from_millis(100), ..Deadlines::default() })
+}
+
+/// The client asks again in RESP2 on a new connection, and in RESP2 at once for the one after it.
+async fn server_without_resp3(handle: Handle) {
+    let refusals = [
+        "-NOPROTO unsupported protocol version\r\n",
+        "-ERR unknown command `HELLO`, with args beginning with: `3`, `AUTH`, `default`, `secret`, \r\n",
+    ];
+    for refusal in refusals {
+        let (server, client) = Server::with_client(&handle, plain().with_password("secret"));
+        let answers = async {
+            let mut first = server.accept().await;
+            first.answers("HELLO 3 AUTH default secret", refusal).await;
+            let mut second = server.accept().await;
+            second.plays(&[("AUTH secret", "+OK\r\n"), ("PING", "+PONG\r\n")]).await;
+            second
+        };
+        let (pong, _shared) = join(client.run(commands::ping()), answers).await;
+        assert_eq!(pong.unwrap(), "PONG");
+        let answers = async {
+            let mut own = server.accept().await;
+            own.answers("AUTH secret", "+OK\r\n").await;
+            own.plays(&[("MULTI", "+OK\r\n"), ("INCR a", "+QUEUED\r\n"), ("EXEC", "*1\r\n:1\r\n")]).await;
+        };
+        let (count, ()) = join(client.transaction((commands::incr(b"a"),)), answers).await;
+        assert_eq!(count.unwrap(), (Ok(1),));
+        assert_eq!(server.dials(), 3);
+    }
+}
+
+/// The server repeats the password, and no text of the error does.
+async fn refused_login(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain().with_user("ada", "hunter2"));
+    let answers = async {
+        let mut peer = server.accept().await;
+        peer.answers("HELLO 3 AUTH ada hunter2", "-WRONGPASS hunter2 is not the password of ada\r\n").await;
+    };
+    let (result, ()) = join(client.run(commands::ping()), answers).await;
+    let error = result.unwrap_err();
+    let texts = format!("{:?} {}", error, error);
+    assert!(texts.contains("WRONGPASS") && !texts.contains("hunter2"), "{}", texts);
+    let why = why_unreachable(error);
+    assert!(matches!(&*why, OpenError::Refused(fault) if fault.code() == "WRONGPASS"));
+    let texts = format!("{:?} {}", why, why);
+    assert!(!texts.contains("hunter2"), "{}", texts);
+}
+
+async fn refused_database(handle: Handle) {
+    let script = [("HELLO 3", WELCOME), ("SELECT 99", "-ERR DB index is out of range\r\n")];
+    let why = failure(&handle, plain().with_database(99), &script).await;
+    assert!(matches!(&*why,OpenError::Refused(fault) if fault.code() == "ERR"));
+}
+
+/// It takes the connection and never says a word.
+async fn silent_server(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, impatient());
+    let (result, _peer) = join(client.run(commands::ping()), server.accept()).await;
+    let why = why_unreachable(result.unwrap_err());
+    assert!(matches!(*why, OpenError::Broken(Cause::TimedOut)), "{:?}", why);
+}
+
+/// It does not even take the connection.
+async fn silent_machine(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, impatient());
+    server.set_door(Door::Silent);
+    let why = why_unreachable(client.run(commands::ping()).await.unwrap_err());
+    assert!(matches!(*why, OpenError::Connect(ConnectError::TimedOut)), "{:?}", why);
+}
+
+async fn end_in_the_handshake(handle: Handle) {
+    let why = failure(&handle, plain(), &[("HELLO 3", "")]).await;
+    assert!(matches!(*why, OpenError::Broken(Cause::Ended)), "{:?}", why);
+}
+
+/// Bytes that are not RESP, and a reply that `HELLO` cannot have.
+async fn peer_of_another_protocol(handle: Handle) {
+    for reply in ["HTTP/1.1 400 Bad Request\r\n\r\n", "+OK\r\n"] {
+        let why = failure(&handle, plain(), &[("HELLO 3", reply)]).await;
+        assert!(matches!(*why, OpenError::Broken(Cause::Protocol(_))), "{:?}", why);
+    }
+}
+
+/// For a moment after a failure each call gets its error without a dial, and later the client finds the server again.
+async fn pause_after_a_failure(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    server.set_door(Door::Shut);
+    let first = why_unreachable(client.run(commands::ping()).await.unwrap_err());
+    assert!(matches!(&*first, OpenError::Connect(ConnectError::Refused(addresses)) if addresses.len() == 1));
+    assert_eq!(server.dials(), 1);
+    // A machine that stands still can outlast a pause. The next one is longer then, so in one of them each call comes
+    // in time.
+    let mut last = first;
+    loop {
+        let dials = server.dials();
+        let of_run = why_unreachable(client.run(commands::ping()).await.unwrap_err());
+        let of_transaction = why_unreachable(client.transaction((commands::ping(),)).await.unwrap_err());
+        if Arc::ptr_eq(&of_run, &last) && Arc::ptr_eq(&of_transaction, &last) {
+            assert_eq!(server.dials(), dials);
+            break;
+        }
+        last = of_transaction;
+    }
+    server.set_door(Door::Open);
+    let dials = server.dials();
+    let answers = async { server.greet().await.answers("PING", "+PONG\r\n").await };
+    let (pong, ()) = join(ping_until_reached(&client), answers).await;
+    assert_eq!(pong, "PONG");
+    assert_eq!(server.dials(), dials + 1);
+}
+
+async fn ping_until_reached(client: &Client) -> String {
+    loop {
+        match client.run(commands::ping()).await {
+            Ok(pong) => return pong,
+            Err(Error::Unreachable(_)) => yield_now().await,
+            Err(error) => panic!("{:?}", error),
+        }
+    }
+}
+
+/// The first byte is that of a TLS handshake, so nothing of the login goes out before the server has proved itself.
+async fn tls_comes_first(handle: Handle) {
+    let settings = plain().with_user("ada", "secret").with_tls_config(trusting_config());
+    let (server, client) = Server::with_client(&handle, settings);
+    let answers = async {
+        let mut peer = server.accept().await;
+        assert_eq!(peer.reads_bytes().await[0], 22);
+        peer.says("-ERR unknown command\r\n").await;
+        peer
+    };
+    let (result, _peer) = join(client.run(commands::ping()), answers).await;
+    let why = why_unreachable(result.unwrap_err());
+    assert!(matches!(*why, OpenError::Tls(_)), "{:?}", why);
+}
+
+/// Why a client with `settings` gets no connection from a server that plays `script` and then ends it.
+async fn failure(handle: &Handle, settings: Settings, script: &[Exchange]) -> Arc<OpenError> {
+    let (server, client) = Server::with_client(handle, settings);
+    let answers = async { server.accept().await.plays(script).await };
+    let (result, ()) = join(client.run(commands::ping()), answers).await;
+    why_unreachable(result.unwrap_err())
+}
+
+#[track_caller]
+fn why_unreachable(error: Error) -> Arc<OpenError> {
+    match error {
+        Error::Unreachable(why) => why,
+        error => panic!("{:?}", error),
+    }
+}
