@@ -14,11 +14,7 @@ set -eu
 # Without the CDPATH of the caller, under which cd may find another folder and print it.
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 certificates="$root/tests/src/tls_async/certificates.rt"
-
-fail() {
-  echo "with-tls-peer.sh: $1" >&2
-  exit 1
-}
+. "$root/scripts/peer.sh"
 
 [ "$#" -gt 0 ] || fail "usage: scripts/with-tls-peer.sh <command> [<argument>...]"
 
@@ -39,19 +35,7 @@ if ! knows_tls_1_3; then
   exec "$@"
 fi
 
-server=
-folder=$(mktemp -d)
-finish() {
-  if [ -n "$server" ]; then
-    kill "$server" 2>/dev/null || true
-    wait "$server" 2>/dev/null || true
-  fi
-  rm -r "$folder"
-}
-trap finish EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+set_up
 
 # openssl skips the two lines of Rattle around each text.
 for name in SERVER EXPIRED KEY; do
@@ -61,21 +45,14 @@ done
 openssl s_server -accept 127.0.0.1:0 -tls1_3 -www -cert "$folder/SERVER.pem" -key "$folder/KEY.pem" \
   -servername expired.example -cert2 "$folder/EXPIRED.pem" -key2 "$folder/KEY.pem" \
   </dev/null >"$folder/output" 2>&1 &
-server=$!
+child=$!
 
 # It names its port once it listens. Ten seconds are far more than it takes.
-port=
-tries=0
-while [ -z "$port" ]; do
-  if [ "$tries" -eq 100 ] || ! kill -0 "$server" 2>/dev/null; then
-    cat "$folder/output" >&2
-    fail "the server of $(openssl version) did not start"
-  fi
-  tries=$((tries + 1))
-  sleep 0.1
-  port=$(sed -n 's/^ACCEPT 127\.0\.0\.1:\([0-9][0-9]*\)$/\1/p' "$folder/output")
-done
+await_port "$folder/output" 'ACCEPT 127\.0\.0\.1:' 10 || {
+  cat "$folder/output" >&2
+  fail "the server of $(openssl version) did not start"
+}
 
 status=0
-TLS_PEER_PORT="$port" "$@" || status=$?
+TLS_PEER_PORT="$found" "$@" || status=$?
 exit "$status"
