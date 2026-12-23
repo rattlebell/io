@@ -1,3 +1,23 @@
 //! What holds against a server inside this program, which says what a real one says only by chance, or never.
 
-pub fn run() {}
+mod cancelling;
+mod copies;
+mod dropping;
+mod hostile;
+mod login;
+mod messages;
+mod pooling;
+mod repeating;
+mod script;
+mod subscribing;
+
+pub fn run() {
+    dropping::run();
+    copies::run();
+    hostile::run();
+    repeating::run();
+    subscribing::run();
+    pooling::run();
+    cancelling::run();
+    login::run();
+}

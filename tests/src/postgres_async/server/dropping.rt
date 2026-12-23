@@ -1,0 +1,347 @@
+//! Calls that are dropped at every moment, such as by a timeout. The next one gets its own answer, and the server hears
+//! what the dropped one owes, once and before all else.
+
+use beasync::{join, Handle};
+use rattlebell__postgres_async::{Connection, Error, Statement, Transaction, TransactionOptions};
+
+use super::messages::{
+    complete, copy_asks, copy_data, copy_done, copy_sends, done, first_answer, ready, refused, row, script_answer,
+    started, suspended, IDLE, OPEN,
+};
+use super::script::{connected, cut_off, expect_own_answer, first_use, Peer, END, ROOMY};
+use crate::runtime::{poll_once, run_on_runtime};
+
+pub const SAVEPOINT: &str = "Query SAVEPOINT sp_1";
+pub const UNDO_SAVEPOINT: &str = "Query ROLLBACK TO SAVEPOINT sp_1; RELEASE SAVEPOINT sp_1";
+
+pub fn run() {
+    run_on_runtime(in_the_middle_of_the_answer);
+    run_on_runtime(in_the_middle_of_the_request);
+    run_on_runtime(one_behind_another);
+    run_on_runtime(lock_that_was_not_taken);
+    run_on_runtime(savepoint);
+    run_on_runtime(ends_of_a_transaction);
+    run_on_runtime(commit_that_did_not_go_out);
+    run_on_runtime(release_of_a_lock);
+    run_on_runtime(next_row);
+    run_on_runtime(refused_debt);
+}
+
+/// A call on a settled connection that begins something new.
+#[derive(Clone, Copy)]
+pub enum Call {
+    Query,
+    Execute,
+    Run,
+    Script,
+    Stream,
+    Begin,
+    Lock,
+    TryLock,
+    CopyIn,
+    CopyOut,
+}
+
+pub const CALLS: [Call; 10] = [
+    Call::Query,
+    Call::Execute,
+    Call::Run,
+    Call::Script,
+    Call::Stream,
+    Call::Begin,
+    Call::Lock,
+    Call::TryLock,
+    Call::CopyIn,
+    Call::CopyOut,
+];
+
+impl Call {
+    /// Makes the call, and drops what it gives at once.
+    pub async fn make(self, connection: &mut Connection) {
+        let statement = Statement { sql: "SELECT 'old'", parameters: &[] };
+        match self {
+            Call::Query => drop(connection.query(statement.sql, &[]).await.unwrap()),
+            Call::Execute => drop(connection.execute(statement.sql, &[]).await.unwrap()),
+            Call::Run => drop(connection.run(&[statement, statement]).await.unwrap()),
+            Call::Script => connection.run_script(statement.sql).await.unwrap(),
+            Call::Stream => drop(connection.stream(statement.sql, &[], 2).await.unwrap()),
+            Call::Begin => drop(connection.begin(TransactionOptions::default()).await.unwrap()),
+            Call::Lock => drop(connection.advisory_lock(7).await.unwrap()),
+            Call::TryLock => drop(connection.try_advisory_lock(7).await.unwrap()),
+            Call::CopyIn => drop(connection.copy_in("COPY item FROM STDIN").await.unwrap()),
+            Call::CopyOut => drop(connection.copy_out("COPY item TO STDOUT").await.unwrap()),
+        }
+    }
+
+    /// What the server hears of it.
+    pub fn asked(self) -> Vec<String> {
+        let mut asked = first_use("SELECT 'old'");
+        match self {
+            Call::Query | Call::Execute => return asked,
+            Call::Run => {
+                asked.pop();
+                asked.extend(first_use("SELECT 'old'"));
+                return asked;
+            }
+            Call::Stream => {
+                asked.truncate(3);
+                asked.extend([String::from("Execute 2"), String::from("Flush")]);
+                return asked;
+            }
+            _ => {}
+        }
+        let script = match self {
+            Call::Begin => "BEGIN",
+            Call::Lock => "SELECT pg_advisory_lock('7'::int8)",
+            Call::TryLock => "SELECT 1 WHERE pg_try_advisory_lock('7'::int8)",
+            Call::CopyIn => "COPY item FROM STDIN",
+            Call::CopyOut => "COPY item TO STDOUT",
+            _ => "SELECT 'old'",
+        };
+        vec![format!("Query {}", script)]
+    }
+
+    /// What the server answers before it needs anything more of the client.
+    pub fn answer(self) -> Vec<u8> {
+        match self {
+            Call::Query | Call::Execute => first_answer("old"),
+            Call::Run => [started(), row("old"), complete("SELECT 1"), first_answer("old")].concat(),
+            Call::Script | Call::Lock | Call::TryLock => script_answer("old"),
+            Call::Stream => [started(), row("old"), row("older"), suspended()].concat(),
+            Call::Begin => done("BEGIN", OPEN),
+            Call::CopyIn => copy_asks(),
+            Call::CopyOut => {
+                [copy_sends(), copy_data("old"), copy_data("older"), copy_done(), done("COPY 2", IDLE)].concat()
+            }
+        }
+    }
+
+    /// What the drop owes, and the answer to it.
+    pub fn owed(self) -> Option<(&'static str, Vec<u8>)> {
+        match self {
+            Call::Stream => Some(("Sync", ready(IDLE))),
+            Call::Begin => Some(("Query ROLLBACK", done("ROLLBACK", IDLE))),
+            Call::Lock | Call::TryLock => Some(("Query SELECT pg_advisory_unlock('7'::int8)", script_answer("t"))),
+            Call::CopyIn => Some(("CopyFail", refused("57014", IDLE))),
+            _ => None,
+        }
+    }
+}
+
+/// Lets the server say the rest of the answer to a call that was dropped, checks that it hears what is owed, and that
+/// the next call gets its own answer.
+async fn recover(connection: &mut Connection, peer: &mut Peer, rest: &[u8], owed: Option<(&str, Vec<u8>)>) {
+    let paying = async {
+        peer.says(rest).await;
+        if let Some((debt, receipt)) = owed {
+            peer.hears(&[debt]).await;
+            peer.says(&receipt).await;
+        }
+        peer.hears(&first_use("SELECT 'next'")).await;
+        peer.says(&first_answer("next")).await;
+    };
+    let (answer, ()) = join(connection.query("SELECT 'next'", &[]), paying).await;
+    assert_eq!(answer.unwrap()[0].get_at::<String>(0).unwrap(), "next");
+}
+
+/// Dropped once the request went out, and behind each byte of the answer, all on one connection.
+async fn in_the_middle_of_the_answer(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    for call in CALLS {
+        let answer = call.answer();
+        for cut in 0..=answer.len() {
+            cut_off(&mut peer, call.make(&mut connection), &call.asked(), &answer[..cut]).await;
+            recover(&mut connection, &mut peer, &answer[cut..], call.owed()).await;
+        }
+    }
+}
+
+/// Dropped with its first poll, when the socket has taken no more than a part of the request.
+async fn in_the_middle_of_the_request(handle: Handle) {
+    for capacity in [1, 2, 7, 40] {
+        let (mut connection, mut peer) = connected(&handle, capacity).await;
+        for call in CALLS {
+            assert!(poll_once(call.make(&mut connection)).await.is_none());
+            let answering = async {
+                peer.hears(&call.asked()).await;
+                peer.says(&call.answer()).await;
+                if let Some((debt, receipt)) = call.owed() {
+                    peer.hears(&[debt]).await;
+                    peer.says(&receipt).await;
+                }
+                peer.hears(&["Query "]).await;
+                peer.says(&ready(IDLE)).await;
+            };
+            let (pinged, ()) = join(connection.ping(), answering).await;
+            pinged.unwrap();
+        }
+    }
+}
+
+/// Each call is dropped while it still waits for what the one before left open, so its own request never goes out.
+async fn one_behind_another(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    for first in CALLS {
+        cut_off(&mut peer, first.make(&mut connection), &first.asked(), &[]).await;
+        for second in CALLS {
+            for _ in 0..2 {
+                assert!(poll_once(second.make(&mut connection)).await.is_none());
+            }
+        }
+        recover(&mut connection, &mut peer, &first.answer(), first.owed()).await;
+    }
+}
+
+async fn lock_that_was_not_taken(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    let answering = async {
+        peer.hears(&Call::TryLock.asked()).await;
+        peer.says(&done("SELECT 0", IDLE)).await;
+    };
+    let (lock, ()) = join(connection.try_advisory_lock(7), answering).await;
+    assert!(lock.unwrap().is_none());
+    // Nothing is owed for it.
+    expect_own_answer(&mut connection, &mut peer).await;
+}
+
+async fn begin<'a>(connection: &'a mut Connection, peer: &mut Peer) -> Transaction<'a> {
+    let answering = async {
+        peer.hears(&["Query BEGIN"]).await;
+        peer.says(&done("BEGIN", OPEN)).await;
+    };
+    join(connection.begin(TransactionOptions::default()), answering).await.0.unwrap()
+}
+
+async fn savepoint(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    let (began, undone) = (done("SAVEPOINT", OPEN), [complete("ROLLBACK"), done("RELEASE", OPEN)].concat());
+    for cut in 0..=began.len() {
+        let mut transaction = begin(&mut connection, &mut peer).await;
+        cut_off(&mut peer, transaction.savepoint(), &[SAVEPOINT], &began[..cut]).await;
+        // The transaction around it goes on.
+        recover(&mut transaction, &mut peer, &began[cut..], Some((UNDO_SAVEPOINT, undone.clone()))).await;
+        drop(transaction);
+        recover(&mut connection, &mut peer, &[], Call::Begin.owed()).await;
+    }
+    // Both at once: the inner one is given up first.
+    let mut transaction = begin(&mut connection, &mut peer).await;
+    cut_off(&mut peer, transaction.savepoint(), &[SAVEPOINT], &began).await;
+    drop(transaction);
+    peer.hears(&[UNDO_SAVEPOINT]).await;
+    recover(&mut connection, &mut peer, &undone, Call::Begin.owed()).await;
+}
+
+/// Once the end of a transaction went out, its drop owes nothing more.
+async fn ends_of_a_transaction(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    let (committed, undone) = (done("COMMIT", IDLE), done("ROLLBACK", IDLE));
+    for cut in 0..=committed.len() {
+        let transaction = begin(&mut connection, &mut peer).await;
+        cut_off(&mut peer, transaction.commit(), &["Query COMMIT"], &committed[..cut]).await;
+        recover(&mut connection, &mut peer, &committed[cut..], None).await;
+    }
+    for cut in 0..=undone.len() {
+        let transaction = begin(&mut connection, &mut peer).await;
+        cut_off(&mut peer, transaction.rollback(), &["Query ROLLBACK"], &undone[..cut]).await;
+        recover(&mut connection, &mut peer, &undone[cut..], None).await;
+    }
+    let released = done("RELEASE", OPEN);
+    for cut in 0..=released.len() {
+        let mut transaction = begin(&mut connection, &mut peer).await;
+        let answering = async {
+            peer.hears(&[SAVEPOINT]).await;
+            peer.says(&done("SAVEPOINT", OPEN)).await;
+        };
+        let (inner, ()) = join(transaction.savepoint(), answering).await;
+        let release = "Query RELEASE SAVEPOINT sp_1";
+        cut_off(&mut peer, inner.unwrap().commit(), &[release], &released[..cut]).await;
+        recover(&mut transaction, &mut peer, &released[cut..], None).await;
+        drop(transaction);
+        recover(&mut connection, &mut peer, &[], Call::Begin.owed()).await;
+    }
+}
+
+/// A commit that waits for the answer to a dropped query is no commit yet, so its drop rolls back.
+async fn commit_that_did_not_go_out(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    let mut transaction = begin(&mut connection, &mut peer).await;
+    cut_off(&mut peer, Call::Query.make(&mut transaction), &Call::Query.asked(), &[]).await;
+    assert!(poll_once(transaction.commit()).await.is_none());
+    recover(&mut connection, &mut peer, &first_answer("old"), Call::Begin.owed()).await;
+
+    // The same with a commit that nobody ever polled.
+    let transaction = begin(&mut connection, &mut peer).await;
+    drop(transaction.commit());
+    recover(&mut connection, &mut peer, &[], Call::Begin.owed()).await;
+}
+
+async fn release_of_a_lock(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    let released = script_answer("t");
+    for cut in 0..=released.len() {
+        let answering = async {
+            peer.hears(&Call::Lock.asked()).await;
+            peer.says(&Call::Lock.answer()).await;
+        };
+        let (lock, ()) = join(connection.advisory_lock(7), answering).await;
+        let release = "Query SELECT pg_advisory_unlock('7'::int8)";
+        cut_off(&mut peer, lock.unwrap().release(), &[release], &released[..cut]).await;
+        recover(&mut connection, &mut peer, &released[cut..], None).await;
+    }
+}
+
+/// `RowStream::next` is dropped behind each byte, and no row is lost. The portions go on where they stopped.
+async fn next_row(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    let answering = async {
+        peer.hears(&Call::Stream.asked()).await;
+        peer.says(&started()).await;
+    };
+    let (stream, ()) = join(connection.stream("SELECT 'old'", &[], 2), answering).await;
+    let mut stream = stream.unwrap();
+    let mut read: Vec<String> = Vec::new();
+    let portions = [
+        ([row("one"), row("two"), suspended()].concat(), &["Execute 2", "Flush"][..]),
+        ([row("three"), complete("SELECT 3")].concat(), &["Sync"]),
+    ];
+    for (portion, asked) in portions {
+        for byte in portion {
+            peer.says(&[byte]).await;
+            // One poll more than a byte needs, since a call may let other tasks go first.
+            for _ in 0..2 {
+                if let Some(next) = poll_once(stream.next()).await {
+                    read.push(next.unwrap().unwrap().get_at(0).unwrap());
+                }
+            }
+        }
+        peer.hears(asked).await;
+    }
+    peer.says(&ready(IDLE)).await;
+    assert!(stream.next().await.unwrap().is_none());
+    assert_eq!(read, ["one", "two", "three"]);
+    drop(stream);
+    expect_own_answer(&mut connection, &mut peer).await;
+}
+
+/// A debt that the server does not take leaves its transaction or its lock standing, so the connection ends, and its
+/// caller learns why.
+async fn refused_debt(handle: Handle) {
+    for call in [Call::Begin, Call::Lock] {
+        for cut in [0, call.answer().len()] {
+            let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+            cut_off(&mut peer, call.make(&mut connection), &call.asked(), &call.answer()[..cut]).await;
+            let refusing = async {
+                peer.says(&call.answer()[cut..]).await;
+                peer.hears(&[call.owed().unwrap().0]).await;
+                peer.says(&refused("42501", IDLE)).await;
+            };
+            match join(connection.query("SELECT 'next'", &[]), refusing).await.0 {
+                Err(Error::Server(error)) => assert_eq!(error.diagnostic.code.as_str(), "42501"),
+                other => panic!("{:?}", other),
+            }
+            assert!(matches!(connection.ping().await, Err(Error::Ended(_))));
+            drop(connection);
+            peer.hears(&[END]).await;
+        }
+    }
+}
