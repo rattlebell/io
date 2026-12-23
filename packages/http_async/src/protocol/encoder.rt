@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+
+//! The bytes of a response (RFC 9112, sections 4, 6, and 7).
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::time::SystemTime;
+
+use super::date::format_http_date;
+use crate::message::{Headers, MessageError, Method, Status, Version};
+
+/// The bytes that ask a peer which expects it for the body of its request.
+pub const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
+/// Writes one response: its head by `begin`, its data piece by piece, and its end.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Encoder {
+    body: Sending,
+    stays: bool,
+}
+
+/// How the body goes out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Sending {
+    /// HTTP allows none, or the peer asked for the head alone.
+    Nothing,
+    /// So many bytes are left.
+    Sized(u64),
+    Chunked,
+    /// To the end of the connection, since HTTP/1.0 knows no chunks.
+    UntilClose,
+}
+
+/// What the head of a response follows from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Opening<'a> {
+    /// The method of the request. The answer to `HEAD` has the headers of the one to `GET` and no body.
+    pub method: &'a Method,
+    /// The version of the request.
+    pub version: Version,
+    /// The status of the response.
+    pub status: Status,
+    /// The headers of the response. Of `Content-Length`, `Transfer-Encoding`, and `Connection` the encoder writes its
+    /// own, and none of these.
+    pub headers: &'a Headers,
+    /// The length of the body, or `None` while nobody knows it.
+    pub length: Option<u64>,
+    /// Whether the connection would stay for a next request.
+    pub stays: bool,
+    /// The time of the header `Date`, which the encoder adds where the response has none.
+    pub now: SystemTime,
+}
+
+/// A body that is not as long as its response said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LengthError {
+    /// More bytes came than the length has.
+    TooLong,
+    /// The body ended with bytes missing.
+    TooShort {
+        /// The count of the missing bytes.
+        missing: u64,
+    },
+}
+
+impl fmt::Display for LengthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LengthError::TooLong => write!(f, "the body is longer than its length says"),
+            LengthError::TooShort { missing } => write!(f, "the body ended {} bytes before its length", missing),
+        }
+    }
+}
+
+impl Encoder {
+    /// The encoder of a response and the bytes of its head.
+    pub fn begin(opening: &Opening<'_>) -> (Encoder, Vec<u8>) {
+        let status = opening.status;
+        // RFC 9110, sections 8.6 and 15.3.6: a 1xx and a 204 have no length, a 304 would need the one of the 200 it
+        // stands for, and a 205 has the length 0.
+        let framing = match (status, opening.length, opening.version) {
+            (Status::NO_CONTENT | Status::NOT_MODIFIED, _, _) => Sending::Nothing,
+            _ if status.is_informational() => Sending::Nothing,
+            (Status::RESET_CONTENT, _, _) => Sending::Sized(0),
+            (_, Some(length), _) => Sending::Sized(length),
+            (_, None, Version::Http11) => Sending::Chunked,
+            (_, None, Version::Http10) => Sending::UntilClose,
+        };
+        let stays = opening.stays && framing != Sending::UntilClose;
+
+        let mut head = write_head(status, opening.headers, opening.now);
+        match framing {
+            Sending::Sized(length) => write_line(&mut head, "content-length", length.to_string().as_bytes()),
+            Sending::Chunked => write_line(&mut head, "transfer-encoding", b"chunked"),
+            Sending::Nothing | Sending::UntilClose => {}
+        }
+        let mut options = Vec::new();
+        match (opening.version, stays) {
+            (Version::Http11, true) => {}
+            (Version::Http10, true) => options.push("keep-alive"),
+            (_, false) => options.push("close"),
+        }
+        // RFC 9110, section 7.8: `Upgrade`, which a 426 has to have, comes with this option.
+        if opening.headers.get("upgrade").is_some() {
+            options.push("upgrade");
+        }
+        if !options.is_empty() {
+            write_line(&mut head, "connection", options.join(", ").as_bytes());
+        }
+        head.extend_from_slice(b"\r\n");
+
+        let is_head_alone = *opening.method == Method::Head || status == Status::RESET_CONTENT;
+        (Encoder { body: if is_head_alone { Sending::Nothing } else { framing }, stays }, head)
+    }
+
+    /// Whether a body follows the head. Else `data` and `end` give no bytes.
+    pub fn has_body(&self) -> bool {
+        self.body != Sending::Nothing
+    }
+
+    /// Whether the connection stays for a next request, as the head has told the peer.
+    pub fn stays(&self) -> bool {
+        self.stays
+    }
+
+    /// The bytes that carry the next piece of the body.
+    pub fn data(&mut self, piece: Vec<u8>) -> Result<Vec<u8>, LengthError> {
+        match &mut self.body {
+            Sending::Nothing => Ok(Vec::new()),
+            Sending::UntilClose => Ok(piece),
+            Sending::Sized(left) => {
+                *left = left.checked_sub(piece.len() as u64).ok_or(LengthError::TooLong)?;
+                Ok(piece)
+            }
+            // A chunk of no bytes would end the body.
+            Sending::Chunked if piece.is_empty() => Ok(piece),
+            Sending::Chunked => {
+                let mut chunk = format!("{:x}\r\n", piece.len()).into_bytes();
+                chunk.extend_from_slice(&piece);
+                chunk.extend_from_slice(b"\r\n");
+                Ok(chunk)
+            }
+        }
+    }
+
+    /// The bytes that end the body. The trailers go out with a chunked one, and are dropped with any other.
+    pub fn end(self, trailers: &Headers) -> Result<Vec<u8>, LengthError> {
+        match self.body {
+            Sending::Nothing | Sending::UntilClose | Sending::Sized(0) => Ok(Vec::new()),
+            Sending::Sized(missing) => Err(LengthError::TooShort { missing }),
+            Sending::Chunked => {
+                let mut end = b"0\r\n".to_vec();
+                write_headers(&mut end, trailers);
+                end.extend_from_slice(b"\r\n");
+                Ok(end)
+            }
+        }
+    }
+}
+
+/// The switch of a connection to another protocol: the headers of its 101, of which `upgrade` names the protocol.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Switch {
+    headers: Headers,
+}
+
+impl Switch {
+    /// The switch to `protocol` with `headers`, whose `upgrade` it sets. `Err` where no header can hold the protocol.
+    pub fn new(protocol: &str, mut headers: Headers) -> Result<Switch, MessageError> {
+        headers.set("upgrade", protocol)?;
+        Ok(Switch { headers })
+    }
+
+    /// The protocol as the header names it, without the blanks around it.
+    pub fn protocol(&self) -> &str {
+        self.headers.text("upgrade").unwrap_or("")
+    }
+}
+
+/// The bytes of a `101 Switching Protocols`. The next byte belongs to the protocol of the switch.
+pub fn encode_switch(switch: &Switch, now: SystemTime) -> Vec<u8> {
+    let mut head = write_head(Status::SWITCHING_PROTOCOLS, &switch.headers, now);
+    write_line(&mut head, "connection", b"upgrade");
+    head.extend_from_slice(b"\r\n");
+    head
+}
+
+/// The status line, `Date`, and the headers of the response.
+fn write_head(status: Status, headers: &Headers, now: SystemTime) -> Vec<u8> {
+    let mut head = format!("HTTP/1.1 {} {}\r\n", status.code(), status.reason()).into_bytes();
+    if let (None, Some(date)) = (headers.get("date"), format_http_date(now)) {
+        write_line(&mut head, "date", date.as_bytes());
+    }
+    write_headers(&mut head, headers);
+    head
+}
+
+/// Writes the headers but for those the encoder writes its own of, so that a handler can not change the framing.
+fn write_headers(bytes: &mut Vec<u8>, headers: &Headers) {
+    for (name, value) in headers.iter() {
+        if !matches!(name, "content-length" | "transfer-encoding" | "connection") {
+            write_line(bytes, name, value);
+        }
+    }
+}
+
+fn write_line(bytes: &mut Vec<u8>, name: &str, value: &[u8]) {
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.extend_from_slice(b": ");
+    bytes.extend_from_slice(value);
+    bytes.extend_from_slice(b"\r\n");
+}

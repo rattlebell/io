@@ -1,0 +1,359 @@
+#![dialect(Rust)]
+
+//! One request and its answer. Two futures run in the one task of the connection: the responder awaits the handler and
+//! writes its answer, and the pump reads the body of the request as the handler asks for it, and sees a client leave.
+
+use std::future::{pending, Future};
+use std::pin::pin;
+use std::sync::Weak;
+use std::time::{Instant, SystemTime};
+
+use beasync::sync::{channel, Mutex, Semaphore};
+use beasync::{race, Either};
+
+use super::answer::{Answer, Handler, Take};
+use super::intake::Intake;
+use super::link::{Cut, Link, Silence};
+use crate::body::{Body, BodyFault, BodyWriter, Demand, Incoming, Piece, Producing, Source};
+use crate::message::{Headers, Method, Response, Status, Version};
+use crate::pace::{decide_half_closed_wait, Pace};
+use crate::protocol::{
+    decide_next, encode_switch, is_offered, BodyLength, Encoder, Fault, Head, Next, Opening, RequestBody, CONTINUE,
+};
+use crate::socket::Socket;
+
+/// What becomes of the connection.
+pub(super) enum After<S> {
+    Again,
+    Close,
+    Upgraded(Take<S>),
+}
+
+/// What the head of the answer has to know of its request.
+struct Asked {
+    method: Method,
+    version: Version,
+}
+
+/// An answer that went out whole.
+enum Sent<S> {
+    /// Whether the connection stays by its head.
+    Reply { stays: bool },
+    Switch(Take<S>),
+}
+
+/// What the responder and the pump share.
+struct Exchange<'a, S> {
+    link: &'a Link<S>,
+    stopping: &'a Semaphore,
+    asked: Asked,
+    keeps_alive: bool,
+    upgrades: Vec<String>,
+    /// The length of the body of the request, or `None` while nobody knows it.
+    length: Option<u64>,
+    body: std::sync::Mutex<RequestBody>,
+    /// It counts as long as something holds the `Incoming` of the request, and so may read its body.
+    holder: Weak<()>,
+    /// Whether the answer has begun. The pump holds it while it writes the `100 Continue`, which must not end up inside
+    /// the answer.
+    has_begun: Mutex<bool>,
+    /// Closed, it tells the pump that the function of a streamed answer runs, which a client that leaves ends.
+    streaming: Semaphore,
+}
+
+/// Has the handler answer the request, and settles what is left of the body.
+#[unconfined]
+pub(super) async fn run_exchange<S: Socket, H: Handler<S>>(
+    link: &Link<S>,
+    intake: &mut Intake<'_, S>,
+    stopping: &Semaphore,
+    head: Head,
+    handler: &H,
+) -> Result<After<S>, Cut> {
+    let Head { request, body, keeps_alive, expects_continue, upgrades } = head;
+    let length = match body {
+        BodyLength::Sized(length) => Some(length),
+        BodyLength::Chunked => None,
+    };
+    let body = if expects_continue { RequestBody::Uninvited } else { RequestBody::Unread { left: length } };
+    let (incoming, demands, holder) = Incoming::open();
+    let exchange = Exchange {
+        link,
+        stopping,
+        asked: Asked { method: request.method.clone(), version: request.version },
+        keeps_alive,
+        upgrades,
+        length,
+        body: std::sync::Mutex::new(body),
+        holder,
+        has_begun: Mutex::new(false),
+        streaming: Semaphore::new(0),
+    };
+    let mut pace = Pace::new(link.deadlines.body, link.deadlines.slowest);
+    let responding = exchange.respond(handler.answer(request.with_body(incoming)));
+    let sent = match race(responding, exchange.pump(intake, &mut pace, demands)).await {
+        Either::First(sent) => sent?,
+        Either::Second(cut) => return Err(cut),
+    };
+    let stays = match sent {
+        Sent::Reply { stays } => stays,
+        Sent::Switch(take) => return Ok(After::Upgraded(take)),
+    };
+    let body = *exchange.body.lock().unwrap();
+    match decide_next(stays, body, stopping.is_closed()) {
+        Next::Again => Ok(After::Again),
+        Next::Drain(most) if intake.drain(most, &mut pace).await.is_ok() => Ok(After::Again),
+        Next::Drain(_) | Next::Close => Ok(After::Close),
+    }
+}
+
+/// Answers a request the decoder refuses.
+#[unconfined]
+pub(super) async fn refuse<S: Socket>(link: &Link<S>, fault: Fault) -> Result<After<S>, Cut> {
+    let asked = Asked { method: Method::Get, version: Version::Http11 };
+    reply(link, &asked, false, Response::new(fault.status(), Body::empty())).await?;
+    Ok(After::Close)
+}
+
+/// Writes the response to a connection that would stay for a next request or not, and gives whether it does by the head
+/// that went out.
+#[unconfined]
+async fn reply<S: Socket>(
+    link: &Link<S>,
+    asked: &Asked,
+    stays: bool,
+    response: Response<Body>,
+) -> Result<bool, Cut> {
+    let Response { status, headers, body } = response;
+    let length = match &body.source {
+        Source::Bytes(bytes) => Some(bytes.len() as u64),
+        Source::Stream { length, .. } => *length,
+    };
+    let opening = Opening {
+        method: &asked.method,
+        version: asked.version,
+        status,
+        headers: &headers,
+        length,
+        stays,
+        now: SystemTime::now(),
+    };
+    let (mut encoder, mut head) = Encoder::begin(&opening);
+    let stays = encoder.stays();
+    let mut pace = open_write_pace(link);
+    match body.source {
+        Source::Bytes(bytes) => {
+            head.extend_from_slice(&encoder.data(bytes).map_err(|_| Cut)?);
+            head.extend_from_slice(&encoder.end(&Headers::new()).map_err(|_| Cut)?);
+            link.write_all(&head, &mut pace).await?;
+        }
+        Source::Stream { produce, .. } => {
+            link.write_all(&head, &mut pace).await?;
+            if encoder.has_body() {
+                let (writer, chunks) = BodyWriter::open();
+                send_stream(link, encoder, chunks, produce(writer), &mut pace).await?;
+            }
+        }
+    }
+    Ok(stays)
+}
+
+/// Sends what `producing` writes, until it has ended and its writer is gone. Both run side by side, so a peer that
+/// takes no bytes holds up the writes of `producing` and nothing else in it, such as a deadline of its own.
+#[unconfined]
+async fn send_stream<S: Socket>(
+    link: &Link<S>,
+    mut encoder: Encoder,
+    chunks: channel::Receiver<Vec<u8>>,
+    mut producing: Producing,
+    pace: &mut Pace,
+) -> Result<(), Cut> {
+    let ended = {
+        let mut sending = pin!(send_chunks(link, &mut encoder, chunks, pace));
+        match race(&mut producing, &mut sending).await {
+            Either::First(ended) => {
+                sending.await?;
+                ended
+            }
+            Either::Second(sent) => {
+                sent?;
+                producing.await
+            }
+        }
+    };
+    let trailers = ended.map_err(|_| Cut)?;
+    let end = encoder.end(&trailers).map_err(|_| Cut)?;
+    link.write_all(&end, pace).await
+}
+
+#[unconfined]
+async fn send_chunks<S: Socket>(
+    link: &Link<S>,
+    encoder: &mut Encoder,
+    chunks: channel::Receiver<Vec<u8>>,
+    pace: &mut Pace,
+) -> Result<(), Cut> {
+    while let Some(chunk) = chunks.recv().await {
+        let bytes = encoder.data(chunk).map_err(|_| Cut)?;
+        link.write_all(&bytes, pace).await?;
+    }
+    Ok(())
+}
+
+fn open_write_pace<S>(link: &Link<S>) -> Pace {
+    Pace::new(link.deadlines.write, link.deadlines.slowest)
+}
+
+impl<S: Socket> Exchange<'_, S> {
+    #[unconfined]
+    async fn respond<F>(&self, handling: F) -> Result<Sent<S>, Cut>
+    where
+        F: Future,
+        F::Output: Into<Answer<S>>,
+    {
+        let answer = self.replace_forbidden(handling.await.into());
+        if self.is_held() {
+            self.invite().await?;
+        }
+        *self.has_begun.lock().await = true;
+        match answer {
+            Answer::Reply(response) => {
+                if let Source::Stream { .. } = &response.body.source {
+                    self.streaming.close();
+                }
+                let stays = reply(self.link, &self.asked, self.may_stay(), response).await?;
+                Ok(Sent::Reply { stays })
+            }
+            Answer::Upgrade(upgrade) => {
+                let head = encode_switch(&upgrade.switch, SystemTime::now());
+                self.link.write_all(&head, &mut open_write_pace(self.link)).await?;
+                Ok(Sent::Switch(upgrade.take))
+            }
+        }
+    }
+
+    /// Puts a 500 in the place of an answer HTTP does not allow: a 1xx, which is no response, and an upgrade to a
+    /// protocol the client did not offer.
+    fn replace_forbidden(&self, answer: Answer<S>) -> Answer<S> {
+        let is_allowed = match &answer {
+            Answer::Reply(response) => !response.status.is_informational(),
+            Answer::Upgrade(upgrade) => is_offered(upgrade.switch.protocol(), &self.upgrades),
+        };
+        if is_allowed {
+            answer
+        } else {
+            Answer::Reply(Response::new(Status::INTERNAL_SERVER_ERROR, Body::empty()))
+        }
+    }
+
+    /// Whether anything may still read the body of the request.
+    fn is_held(&self) -> bool {
+        self.holder.strong_count() > 0
+    }
+
+    /// Whether the connection may stay for a next request, for the head of the answer to tell.
+    #[unconfined]
+    fn may_stay(&self) -> bool {
+        let body = match *self.body.lock().unwrap() {
+            // Nobody knows how much the function of the answer still reads.
+            RequestBody::Unread { .. } if self.is_held() => RequestBody::Unread { left: None },
+            body => body,
+        };
+        decide_next(self.keeps_alive, body, self.stopping.is_closed()) != Next::Close
+    }
+
+    /// Answers each demand for a piece of the body, and watches the client in between. It ends only when the connection
+    /// has to, so that the responder alone ends the exchange.
+    #[unconfined]
+    async fn pump(&self, intake: &mut Intake<'_, S>, pace: &mut Pace, demands: channel::Receiver<Demand>) -> Cut {
+        let mut ended_at = None;
+        loop {
+            let demand = match race(demands.recv(), self.watch(intake, pace, &mut ended_at)).await {
+                Either::First(Some(demand)) => demand,
+                // Nobody can ask any more.
+                Either::First(None) => return self.watch(intake, pace, &mut ended_at).await,
+                Either::Second(cut) => return cut,
+            };
+            let piece = self.read_piece(intake, pace).await;
+            // A handler that dropped the body in the meantime takes no piece of it.
+            let _ = demand.send(piece);
+        }
+    }
+
+    /// Ends once the client leaves a streamed answer: at once where the connection breaks, and after a clean end of its
+    /// side, since such a client may still read, once it takes no byte for `Deadlines::idle`. `ended_at` keeps that end
+    /// from call to call.
+    ///
+    /// It reads at most one piece ahead, so it sees nothing while bytes of the client lie unread.
+    #[unconfined]
+    async fn watch(&self, intake: &mut Intake<'_, S>, pace: &mut Pace, ended_at: &mut Option<Instant>) -> Cut {
+        let _ = self.streaming.acquire().await;
+        while ended_at.is_none() && !intake.has_unread() {
+            match intake.read_ahead(pace).await {
+                Ok(()) => {}
+                Err(Silence::Ended) => *ended_at = Some(Instant::now()),
+                Err(Silence::Broken | Silence::TooSlow) => return Cut,
+            }
+        }
+        match ended_at {
+            Some(ended_at) => loop {
+                let since_taken = self.link.taken_at().elapsed();
+                let left = decide_half_closed_wait(self.link.deadlines.idle, ended_at.elapsed(), since_taken);
+                if left.is_zero() {
+                    return Cut;
+                }
+                self.link.sleep(left).await;
+            },
+            None => pending().await,
+        }
+    }
+
+    #[unconfined]
+    async fn read_piece(&self, intake: &mut Intake<'_, S>, pace: &mut Pace) -> Result<Piece, BodyFault> {
+        loop {
+            let (state, piece) = match intake.next_piece() {
+                Ok(Some(Piece::Data(bytes))) => (self.count_off(bytes.len() as u64), Ok(Piece::Data(bytes))),
+                Ok(Some(Piece::End(trailers))) => (RequestBody::Ended, Ok(Piece::End(trailers))),
+                Ok(None) => match self.read_invited(intake, pace).await {
+                    Ok(()) => continue,
+                    Err(fault) => (RequestBody::Broken, Err(fault)),
+                },
+                Err(fault) => (RequestBody::Broken, Err(fault)),
+            };
+            *self.body.lock().unwrap() = state;
+            return piece;
+        }
+    }
+
+    /// Reads more bytes of the body, which a client may hold back until it is asked for them. A client that is gone by
+    /// then is a fault of the body, and no end of the handler, which has not answered yet.
+    #[unconfined]
+    async fn read_invited(&self, intake: &mut Intake<'_, S>, pace: &mut Pace) -> Result<(), BodyFault> {
+        match self.invite().await {
+            Ok(()) => intake.read_more(pace).await,
+            Err(Cut) => Err(BodyFault::Gone),
+        }
+    }
+
+    /// The state of the body after so many more bytes of it.
+    fn count_off(&self, count: u64) -> RequestBody {
+        let left = match *self.body.lock().unwrap() {
+            RequestBody::Unread { left } => left,
+            _ => self.length,
+        };
+        RequestBody::Unread { left: left.map(|left| left.saturating_sub(count)) }
+    }
+
+    /// Asks the client for the body it holds back, unless that is done or the answer has begun.
+    #[unconfined]
+    async fn invite(&self) -> Result<(), Cut> {
+        let has_begun = self.has_begun.lock().await;
+        // The state counts only under the lock: the responder and the pump may both come to ask.
+        if *has_begun || *self.body.lock().unwrap() != RequestBody::Uninvited {
+            return Ok(());
+        }
+        self.link.write_all(CONTINUE, &mut open_write_pace(self.link)).await?;
+        *self.body.lock().unwrap() = RequestBody::Unread { left: self.length };
+        Ok(())
+    }
+}

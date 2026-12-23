@@ -1,0 +1,50 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use super::buffer::Buffer;
+use super::fault::Fault;
+use super::limits::Limits;
+use crate::message::Headers;
+
+/// The bytes of a carriage return and a line feed.
+const LINE_BREAK: usize = 2;
+
+/// The lines of the headers of a head or of the trailers of a body, up to the empty line that ends them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct Section {
+    headers: Headers,
+    /// The bytes of the lines read so far, with their line breaks.
+    size: usize,
+}
+
+impl Section {
+    pub(super) fn new() -> Section {
+        Section { headers: Headers::new(), size: 0 }
+    }
+
+    /// Reads the lines that are there, and gives the headers once the empty line came.
+    pub(super) fn read(&mut self, buffer: &mut Buffer, limits: &Limits) -> Result<Option<Headers>, Fault> {
+        loop {
+            let left = limits.headers.saturating_sub(self.size + LINE_BREAK);
+            let Some(line) = buffer.take_line(left, Fault::HeadersTooLarge)? else {
+                return Ok(None);
+            };
+            if line.is_empty() {
+                return Ok(Some(std::mem::replace(&mut self.headers, Headers::new())));
+            }
+            if self.headers.len() >= limits.header_count {
+                return Err(Fault::HeadersTooLarge);
+            }
+            self.size += line.len() + LINE_BREAK;
+            append_line(&mut self.headers, line)?;
+        }
+    }
+}
+
+/// A folded line starts with a blank, and a blank before the colon ends the name, so `Headers` refuses both as a name.
+fn append_line(headers: &mut Headers, line: &[u8]) -> Result<(), Fault> {
+    let colon = line.iter().position(|byte| *byte == b':').ok_or(Fault::HeaderLine)?;
+    let name = std::str::from_utf8(&line[..colon]).map_err(|_| Fault::HeaderLine)?;
+    headers.append(name, &line[colon + 1..]).map_err(|_| Fault::HeaderLine)
+}

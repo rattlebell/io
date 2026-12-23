@@ -1,0 +1,94 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::message::Status;
+
+/// Why the server refuses a request. `status` gives the response it sends for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Fault {
+    /// The request line is no method, target, and version with one space between each.
+    RequestLine,
+    /// The request line is longer than `Limits::request_line`.
+    RequestLineTooLong,
+    /// The version is not 1.x.
+    Version,
+    /// The target is neither a path, nor an absolute URI of `http` or `https`, nor the `*` of `OPTIONS`.
+    Target,
+    /// The method `CONNECT`, which asks for a tunnel.
+    Tunnel,
+    /// A request of HTTP/1.1 without `Host`, one with several, or a `Host` that is no host and port.
+    Host,
+    /// A line ends with a line feed alone.
+    BareLineFeed,
+    /// The line of a header is no name, colon, and value: a space before the colon, a folded line, a control byte.
+    HeaderLine,
+    /// The headers or the trailers are larger or more than `Limits` allows.
+    HeadersTooLarge,
+    /// Several lengths, also equal ones, or a length that is no number.
+    ContentLength,
+    /// A length beside a transfer coding, the mark of request smuggling.
+    LengthBesideCoding,
+    /// A transfer coding that leaves the end of the body unknown, or any in HTTP/1.0.
+    TransferCoding,
+    /// A transfer coding beside `chunked`.
+    UnknownTransferCoding,
+    /// An expectation other than `100-continue`.
+    Expectation,
+    /// The body is longer than `Limits::body`.
+    BodyTooLarge,
+    /// The body breaks the form of the chunked coding.
+    Chunk,
+    /// The head came too slowly.
+    SlowHead,
+}
+
+impl Fault {
+    /// The status of the response for the fault.
+    pub fn status(&self) -> Status {
+        match self {
+            Fault::RequestLine
+            | Fault::Target
+            | Fault::Host
+            | Fault::BareLineFeed
+            | Fault::HeaderLine
+            | Fault::ContentLength
+            | Fault::LengthBesideCoding
+            | Fault::TransferCoding
+            | Fault::Chunk => Status::BAD_REQUEST,
+            Fault::SlowHead => Status::REQUEST_TIMEOUT,
+            Fault::BodyTooLarge => Status::CONTENT_TOO_LARGE,
+            Fault::RequestLineTooLong => Status::URI_TOO_LONG,
+            Fault::Expectation => Status::EXPECTATION_FAILED,
+            Fault::HeadersTooLarge => Status::HEADERS_TOO_LARGE,
+            Fault::Tunnel | Fault::UnknownTransferCoding => Status::NOT_IMPLEMENTED,
+            Fault::Version => Status::VERSION_NOT_SUPPORTED,
+        }
+    }
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Fault::RequestLine => "the request line is no method, target, and version",
+            Fault::RequestLineTooLong => "the request line is too long",
+            Fault::Version => "the version is not HTTP/1.x",
+            Fault::Target => "the target is of no form the server takes",
+            Fault::Tunnel => "the server opens no tunnel",
+            Fault::Host => "the request names no host, several, or none that is valid",
+            Fault::BareLineFeed => "a line ends with a line feed alone",
+            Fault::HeaderLine => "the line of a header is no name, colon, and value",
+            Fault::HeadersTooLarge => "the headers are too large or too many",
+            Fault::ContentLength => "the length of the body is no single number",
+            Fault::LengthBesideCoding => "the request has a length beside a transfer coding",
+            Fault::TransferCoding => "the transfer coding does not tell where the body ends",
+            Fault::UnknownTransferCoding => "the server knows no transfer coding but chunked",
+            Fault::Expectation => "the server knows no expectation but 100-continue",
+            Fault::BodyTooLarge => "the body is too large",
+            Fault::Chunk => "the body breaks the chunked coding",
+            Fault::SlowHead => "the head of the request came too slowly",
+        };
+        write!(f, "{}", text)
+    }
+}

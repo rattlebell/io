@@ -1,0 +1,374 @@
+use rattlebell__http_async::{Headers, MessageError, Method, OtherMethod, Request, Response, Status, Version};
+
+use super::values::{authority, headers_of, path_target};
+use crate::lawful;
+
+// The characters of a token beside letters and digits, from RFC 9110, section 5.6.2.
+const TOKEN_MARKS: &str = "!#$%&'*+-.^_`|~";
+
+pub fn run() {
+    names_of_headers();
+    refused_names();
+    order_and_repetition();
+    setting();
+    removing();
+    values();
+    refused_values();
+    hidden_values();
+    methods();
+    refused_methods();
+    status_range();
+    known_statuses();
+    requests();
+    responses();
+    errors();
+    lawful_traits();
+}
+
+fn listed(headers: &Headers) -> Vec<(String, Vec<u8>)> {
+    headers.iter().map(|(name, value)| (name.to_string(), value.to_vec())).collect()
+}
+
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || TOKEN_MARKS.as_bytes().contains(&byte)
+}
+
+fn is_refused_in_value(byte: u8) -> bool {
+    byte != b'\t' && (byte <= 31 || byte == 127)
+}
+
+fn names_of_headers() {
+    let headers = headers_of(&[("Content-TYPE", "Text/Plain")]);
+    assert_eq!(listed(&headers), vec![("content-type".to_string(), b"Text/Plain".to_vec())]);
+    for name in ["content-type", "Content-Type", "CONTENT-TYPE"] {
+        assert_eq!(headers.get(name), Some("Text/Plain".as_bytes()));
+        assert_eq!(headers.text(name), Some("Text/Plain"));
+        assert_eq!(headers.all(name), vec!["Text/Plain".as_bytes()]);
+    }
+    // A name matches as a whole.
+    for name in ["content", "content-type2", "content_type", ""] {
+        assert_eq!(headers.get(name), None);
+        assert_eq!(headers.text(name), None);
+        assert!(headers.all(name).is_empty());
+    }
+
+    for byte in 0..=127u8 {
+        if is_token_byte(byte) {
+            let name = (byte as char).to_string();
+            let headers = headers_of(&[(&name, "x")]);
+            assert_eq!(listed(&headers), vec![(name.to_ascii_lowercase(), b"x".to_vec())]);
+        }
+    }
+}
+
+fn refused_names() {
+    let mut headers = Headers::new();
+    for (name, offset) in [("", 0), (" ", 0), (" a", 0), ("a ", 1), ("host:", 4), (":path", 0), ("a\r\nb", 1)] {
+        assert_eq!(headers.append(name, "x"), Err(MessageError::InvalidName { offset }));
+        assert_eq!(headers.set(name, "x"), Err(MessageError::InvalidName { offset }));
+    }
+    for byte in 0..=127u8 {
+        if !is_token_byte(byte) {
+            let name = format!("ab{}c", byte as char);
+            assert_eq!(headers.append(&name, "x"), Err(MessageError::InvalidName { offset: 2 }));
+        }
+    }
+    // The offset counts bytes, and a letter beyond ASCII is none of a token.
+    assert_eq!(headers.append("é", "x"), Err(MessageError::InvalidName { offset: 0 }));
+    assert_eq!(headers.append("x-é", "x"), Err(MessageError::InvalidName { offset: 2 }));
+    assert!(headers.is_empty());
+
+    let refused = Response::new(Status::OK, ()).with_header("a b", "x");
+    assert_eq!(refused, Err(MessageError::InvalidName { offset: 1 }));
+}
+
+fn order_and_repetition() {
+    let mut headers = Headers::new();
+    assert!(headers.is_empty());
+    assert_eq!(headers.len(), 0);
+    assert_eq!(listed(&headers), vec![]);
+
+    for (name, value) in [("B", "1"), ("a", "2"), ("b", "3"), ("b", "3")] {
+        assert_eq!(headers.append(name, value), Ok(()));
+    }
+    assert!(!headers.is_empty());
+    assert_eq!(headers.len(), 4);
+    assert_eq!(headers.get("b"), Some("1".as_bytes()));
+    assert_eq!(headers.text("b"), Some("1"));
+    assert_eq!(headers.all("B"), vec!["1".as_bytes(), "3".as_bytes(), "3".as_bytes()]);
+    assert_eq!(listed(&headers), listed(&headers_of(&[("b", "1"), ("a", "2"), ("b", "3"), ("b", "3")])));
+
+    // The order is part of the value.
+    assert!(headers_of(&[("a", "1"), ("b", "2")]) != headers_of(&[("b", "2"), ("a", "1")]));
+    assert_eq!(headers_of(&[("A", "1")]), headers_of(&[("a", " 1 ")]));
+}
+
+fn setting() {
+    let mut headers = headers_of(&[("a", "1"), ("b", "2"), ("A", "3"), ("c", "4"), ("a", "5")]);
+    assert_eq!(headers.set("A", "6"), Ok(()));
+    assert_eq!(headers.all("a"), vec!["6".as_bytes()]);
+    assert_eq!(headers.len(), 3);
+    let others: Vec<(String, Vec<u8>)> = listed(&headers).into_iter().filter(|(name, _)| name != "a").collect();
+    assert_eq!(others, vec![("b".to_string(), b"2".to_vec()), ("c".to_string(), b"4".to_vec())]);
+
+    // A name that was not there is added.
+    assert_eq!(headers.set("D", "7"), Ok(()));
+    assert_eq!(headers.text("d"), Some("7"));
+    assert_eq!(headers.len(), 4);
+}
+
+fn removing() {
+    let mut headers = headers_of(&[("a", "1"), ("b", "2"), ("A", "3"), ("c", "4")]);
+    headers.remove("A");
+    assert_eq!(headers, headers_of(&[("b", "2"), ("c", "4")]));
+    headers.remove("a");
+    headers.remove("no name");
+    assert_eq!(headers.len(), 2);
+    headers.remove("b");
+    headers.remove("c");
+    assert_eq!(headers, Headers::new());
+}
+
+fn values() {
+    // Given, and kept: blanks are the space and the tab, and those inside a value stay.
+    for (given, kept) in [("x", "x"), (" \t x\t ", "x"), (" a \t b ", "a \t b"), ("", ""), (" \t ", "")] {
+        let mut headers = Headers::new();
+        assert_eq!(headers.append("a", given), Ok(()));
+        assert_eq!(headers.text("a"), Some(kept));
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers.set("a", given), Ok(()));
+        assert_eq!(headers.get("a"), Some(kept.as_bytes()));
+    }
+
+    // Every byte that is no control byte, the obs-text of RFC 9110, section 5.5, among them.
+    for byte in 0..=255u8 {
+        if !is_refused_in_value(byte) {
+            let value = [b'a', byte, b'b'];
+            let mut headers = Headers::new();
+            assert_eq!(headers.append("a", value), Ok(()));
+            assert_eq!(headers.get("a"), Some(&value[..]));
+            assert_eq!(headers.text("a").is_some(), byte < 128);
+        }
+    }
+
+    let mut headers = headers_of(&[("a", "é")]);
+    assert_eq!(headers.text("a"), Some("é"));
+    // The first one decides, also where a later one is UTF-8.
+    assert_eq!(headers.set("a", [0xff]), Ok(()));
+    assert_eq!(headers.append("a", "text"), Ok(()));
+    assert_eq!(headers.text("a"), None);
+    assert_eq!(headers.get("a"), Some(&[0xff][..]));
+}
+
+fn refused_values() {
+    let kept = headers_of(&[("a", "1"), ("a", "2")]);
+    let mut headers = kept.clone();
+    for byte in 0..=127u8 {
+        if is_refused_in_value(byte) {
+            for (value, offset) in [(vec![byte], 0), (vec![b'x', b'y', byte], 2), (vec![b'x', byte, b'y', byte], 1)] {
+                let refused = MessageError::InvalidValue { offset };
+                assert_eq!(headers.append("a", &value), Err(refused));
+                assert_eq!(headers.set("a", &value), Err(refused));
+                assert_eq!(Response::new(Status::OK, ()).with_header("a", &value), Err(refused));
+            }
+        }
+    }
+    assert_eq!(headers.append("a", "x\r\nset-cookie: b=c"), Err(MessageError::InvalidValue { offset: 1 }));
+    // The offset is that in the value as given, with the blanks that would be cut.
+    assert_eq!(headers.append("a", " \tx\n"), Err(MessageError::InvalidValue { offset: 3 }));
+    // What is refused changes nothing.
+    assert_eq!(headers, kept);
+}
+
+fn hidden_values() {
+    for name in ["authorization", "Proxy-Authorization", "COOKIE", "Set-Cookie"] {
+        let shown = format!("{:?}", headers_of(&[(name, "hunter2"), ("accept", "text/html")]));
+        assert!(shown.contains(&name.to_ascii_lowercase()));
+        assert!(shown.contains("***"));
+        assert!(!shown.contains("hunter2"));
+        assert!(shown.contains("accept") && shown.contains("text/html"));
+    }
+    assert!(!format!("{:?}", headers_of(&[("accept", "text/html")])).contains("***"));
+
+    let response = Response::new(Status::OK, ()).with_header("set-cookie", "hunter2").unwrap();
+    assert!(!format!("{:?}", response).contains("hunter2"));
+}
+
+fn methods() {
+    for (name, method) in [
+        ("GET", Method::Get),
+        ("HEAD", Method::Head),
+        ("POST", Method::Post),
+        ("PUT", Method::Put),
+        ("DELETE", Method::Delete),
+        ("CONNECT", Method::Connect),
+        ("OPTIONS", Method::Options),
+        ("TRACE", Method::Trace),
+        ("PATCH", Method::Patch),
+    ] {
+        assert_eq!(method.as_str(), name);
+        assert_eq!(method.to_string(), name);
+        assert_eq!(Method::parse(name), Ok(method));
+
+        // In another case it is another method, which keeps its case.
+        let lower = name.to_ascii_lowercase();
+        let other = Method::parse(&lower).unwrap();
+        assert!(matches!(other, Method::Other(_)));
+        assert_eq!(other.as_str(), lower);
+    }
+    for name in ["PROPFIND", "Get", "GETS", "G", TOKEN_MARKS, "0123456789"] {
+        let method = Method::parse(name).unwrap();
+        assert!(matches!(method, Method::Other(_)));
+        assert_eq!(method.as_str(), name);
+        assert_eq!(method.to_string(), name);
+    }
+}
+
+fn refused_methods() {
+    for (name, offset) in [("", 0), (" GET", 0), ("GET ", 3), ("GET /", 3), ("GET\r\n", 3), ("é", 0), ("GÉT", 1)] {
+        assert_eq!(Method::parse(name), Err(MessageError::InvalidMethod { offset }));
+    }
+    for byte in 0..=127u8 {
+        let name = format!("AB{}", byte as char);
+        let refused = MessageError::InvalidMethod { offset: 2 };
+        assert_eq!(Method::parse(&name).err(), if is_token_byte(byte) { None } else { Some(refused) });
+    }
+}
+
+fn status_range() {
+    for code in [0, 99, 600, u16::MAX] {
+        assert_eq!(Status::new(code), Err(MessageError::InvalidStatus { code }));
+    }
+    for code in 100..=599 {
+        let status = Status::new(code).unwrap();
+        assert_eq!(status.code(), code);
+        assert_eq!(status.is_informational(), code < 200);
+    }
+}
+
+fn known_statuses() {
+    // Every status of RFC 9110, section 15, and of RFC 6585 that has a phrase. 306 and 418 are "(Unused)".
+    let known = [
+        (100, "Continue", None),
+        (101, "Switching Protocols", Some(Status::SWITCHING_PROTOCOLS)),
+        (200, "OK", Some(Status::OK)),
+        (201, "Created", Some(Status::CREATED)),
+        (202, "Accepted", Some(Status::ACCEPTED)),
+        (203, "Non-Authoritative Information", None),
+        (204, "No Content", Some(Status::NO_CONTENT)),
+        (205, "Reset Content", Some(Status::RESET_CONTENT)),
+        (206, "Partial Content", Some(Status::PARTIAL_CONTENT)),
+        (300, "Multiple Choices", None),
+        (301, "Moved Permanently", Some(Status::MOVED_PERMANENTLY)),
+        (302, "Found", Some(Status::FOUND)),
+        (303, "See Other", Some(Status::SEE_OTHER)),
+        (304, "Not Modified", Some(Status::NOT_MODIFIED)),
+        (305, "Use Proxy", None),
+        (307, "Temporary Redirect", Some(Status::TEMPORARY_REDIRECT)),
+        (308, "Permanent Redirect", Some(Status::PERMANENT_REDIRECT)),
+        (400, "Bad Request", Some(Status::BAD_REQUEST)),
+        (401, "Unauthorized", Some(Status::UNAUTHORIZED)),
+        (402, "Payment Required", None),
+        (403, "Forbidden", Some(Status::FORBIDDEN)),
+        (404, "Not Found", Some(Status::NOT_FOUND)),
+        (405, "Method Not Allowed", Some(Status::METHOD_NOT_ALLOWED)),
+        (406, "Not Acceptable", None),
+        (407, "Proxy Authentication Required", None),
+        (408, "Request Timeout", Some(Status::REQUEST_TIMEOUT)),
+        (409, "Conflict", Some(Status::CONFLICT)),
+        (410, "Gone", None),
+        (411, "Length Required", None),
+        (412, "Precondition Failed", None),
+        (413, "Content Too Large", Some(Status::CONTENT_TOO_LARGE)),
+        (414, "URI Too Long", Some(Status::URI_TOO_LONG)),
+        (415, "Unsupported Media Type", Some(Status::UNSUPPORTED_MEDIA_TYPE)),
+        (416, "Range Not Satisfiable", None),
+        (417, "Expectation Failed", Some(Status::EXPECTATION_FAILED)),
+        (421, "Misdirected Request", None),
+        (422, "Unprocessable Content", Some(Status::UNPROCESSABLE_CONTENT)),
+        (426, "Upgrade Required", None),
+        (428, "Precondition Required", None),
+        (429, "Too Many Requests", Some(Status::TOO_MANY_REQUESTS)),
+        (431, "Request Header Fields Too Large", Some(Status::HEADERS_TOO_LARGE)),
+        (500, "Internal Server Error", Some(Status::INTERNAL_SERVER_ERROR)),
+        (501, "Not Implemented", Some(Status::NOT_IMPLEMENTED)),
+        (502, "Bad Gateway", Some(Status::BAD_GATEWAY)),
+        (503, "Service Unavailable", Some(Status::SERVICE_UNAVAILABLE)),
+        (504, "Gateway Timeout", None),
+        (505, "HTTP Version Not Supported", Some(Status::VERSION_NOT_SUPPORTED)),
+        (511, "Network Authentication Required", None),
+    ];
+    for code in 100..=599 {
+        let status = Status::new(code).unwrap();
+        let (phrase, constant) = known
+            .iter()
+            .find(|(named, _, _)| *named == code)
+            .map_or(("", None), |(_, phrase, constant)| (*phrase, *constant));
+        assert!(status.reason() == phrase, "{} has the reason {:?}", code, status.reason());
+        assert!(constant.is_none_or(|constant| constant == status), "{:?} is not {}", constant, code);
+    }
+    assert_eq!(Status::NOT_FOUND.to_string(), "404 Not Found");
+    assert_eq!(Status::new(299).unwrap().to_string(), "299");
+}
+
+fn request_with<B>(body: B) -> Request<B> {
+    Request {
+        method: Method::Put,
+        target: path_target("/a%20b/../c", Some("d=e?f")),
+        authority: authority("example.com", Some(8080)),
+        version: Version::Http10,
+        headers: headers_of(&[("b", "1"), ("a", "2")]),
+        body,
+    }
+}
+
+fn requests() {
+    // The body changes its type, and the rest stays.
+    assert_eq!(request_with(7).with_body("text"), request_with("text"));
+}
+
+fn responses() {
+    let response = Response::new(Status::CREATED, "body");
+    assert_eq!(response.status, Status::CREATED);
+    assert_eq!(response.headers, Headers::new());
+    assert_eq!(response.body, "body");
+
+    // A further header of one name stands beside the first, as with `append`.
+    let response = response.with_header("Vary", " accept ").unwrap().with_header("vary", "origin").unwrap();
+    assert_eq!(response.headers, headers_of(&[("vary", "accept"), ("vary", "origin")]));
+    assert_eq!(response.status, Status::CREATED);
+    assert_eq!(response.body, "body");
+}
+
+fn errors() {
+    assert_eq!(MessageError::InvalidMethod { offset: 3 }.to_string(), "no method: refused at the byte 3");
+    assert_eq!(MessageError::InvalidName { offset: 4 }.to_string(), "no name of a header: refused at the byte 4");
+    let value = MessageError::InvalidValue { offset: 5 };
+    assert_eq!(value.to_string(), "no value of a header: a control byte at the byte 5");
+    assert_eq!(MessageError::InvalidStatus { code: 600 }.to_string(), "600 is no status from 100 to 599");
+}
+
+fn other_method(name: &str) -> OtherMethod {
+    match Method::parse(name).unwrap() {
+        Method::Other(other) => other,
+        method => panic!("{} has a variant of its own", method),
+    }
+}
+
+fn lawful_traits() {
+    let headers = |value: &str| headers_of(&[("a", value)]);
+    assert!(lawful::holds_laws(&headers("1"), &headers("1"), &headers("2")));
+    assert!(lawful::holds_laws(&Method::Get, &Method::Get, &Method::Head));
+    assert!(lawful::holds_laws(&other_method("LINK"), &other_method("LINK"), &other_method("LOCK")));
+    assert!(lawful::holds_laws(&Status::OK, &Status::OK, &Status::CREATED));
+    let target = |path: &str| path_target(path, None);
+    assert!(lawful::holds_laws(&target("/a"), &target("/a"), &target("/b")));
+    assert!(lawful::holds_laws(&Version::Http10, &Version::Http10, &Version::Http11));
+    let host = |port: u16| authority("a", Some(port)).unwrap();
+    assert!(lawful::holds_laws(&host(1), &host(1), &host(2)));
+    assert!(lawful::holds_laws(&request_with(1), &request_with(1), &request_with(2)));
+    let response = |body: i32| Response::new(Status::OK, body);
+    assert!(lawful::holds_laws(&response(1), &response(1), &response(2)));
+    let error = |offset: usize| MessageError::InvalidName { offset };
+    assert!(lawful::holds_laws(&error(1), &error(1), &error(2)));
+}

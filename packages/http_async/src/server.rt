@@ -1,0 +1,170 @@
+#![dialect(Rust)]
+
+use std::future::Future;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use beasync::sync::Semaphore;
+use beasync::time::{sleep, timeout};
+use beasync::{race, yield_now, Either, Handle, JoinHandle};
+
+use crate::accepting::{judge_accept_error, Retry};
+use crate::body::Incoming;
+use crate::connection::{run_connection, Answer, Handler};
+use crate::message::Request;
+use crate::settings::Settings;
+use crate::socket::{Listener, Socket};
+
+/// How long the server waits after an accept that failed for a want of files, memory, or a network.
+const ACCEPT_PAUSE_MILLIS: u64 = 100;
+
+/// The connections up to which nobody looks for ended ones.
+const PRUNE_MIN: usize = 32;
+
+/// Serves the connections of `listener` until `stop` is ready, each request by a call of `handler`.
+///
+/// It then takes no new connection, and has each connection finish the request that runs or arrives, for at most
+/// `Deadlines::stop`. It cancels the rest, and returns once every handler has ended or is dropped. It does the same and
+/// gives the error where the listener breaks. Dropping it before it is ready cancels every connection.
+///
+/// Give `std::future::pending::<()>()` for a server that never stops. A panic in a handler ends the whole process.
+#[unconfined]
+pub async fn serve<L, H, F, P>(
+    handle: &Handle,
+    settings: Settings,
+    listener: L,
+    handler: H,
+    stop: P,
+) -> io::Result<()>
+where
+    L: Listener,
+    H: Fn(Request<Incoming>) -> F + Send + Sync + 'static,
+    F: Future + Send + 'static,
+    F::Output: Into<Answer<L::Socket>>,
+    P: Future,
+{
+    // Closed, it tells every connection that the server stops.
+    let stopping = Arc::new(Semaphore::new(0));
+    let mut connections = Connections { tasks: Vec::new(), prune_at: PRUNE_MIN };
+    let accepting = accept_all(handle, settings, &listener, Arc::new(handler), &stopping, &mut connections);
+    let outcome = match race(stop, accepting).await {
+        Either::First(_) => Ok(()),
+        Either::Second(error) => Err(error),
+    };
+    // In this order a client whose connection is refused knows that every later answer says `Connection: close`.
+    stopping.close();
+    drop(listener);
+    if timeout(handle, settings.deadlines.stop, connections.join()).await.is_err() {
+        connections.cancel();
+        connections.join().await;
+    }
+    outcome
+}
+
+/// Accepts until the listener breaks, and gives its error.
+#[unconfined]
+async fn accept_all<L: Listener, H: Handler<L::Socket>>(
+    handle: &Handle,
+    settings: Settings,
+    listener: &L,
+    handler: Arc<H>,
+    stopping: &Arc<Semaphore>,
+    connections: &mut Connections,
+) -> io::Error {
+    let seats = Arc::new(Semaphore::new(settings.connections));
+    loop {
+        let seat = Seat::take(&seats).await;
+        match listener.accept().await {
+            Ok(socket) => {
+                let task = run_seated(seat, handle.clone(), settings, stopping.clone(), socket, handler.clone());
+                connections.add(handle.spawn(task));
+            }
+            Err(error) => match judge_accept_error(&error) {
+                Retry::AtOnce => {}
+                Retry::AfterPause => sleep(handle, Duration::from_millis(ACCEPT_PAUSE_MILLIS)).await,
+                Retry::Never => return error,
+            },
+        }
+        // A queue that is never empty would hold the worker, since beasync has no budget of its own.
+        yield_now().await;
+    }
+}
+
+/// The seat comes first, so it is free only once the socket is closed.
+#[unconfined]
+async fn run_seated<S: Socket, H: Handler<S>>(
+    _seat: Seat,
+    handle: Handle,
+    settings: Settings,
+    stopping: Arc<Semaphore>,
+    socket: S,
+    handler: Arc<H>,
+) {
+    run_connection(&handle, settings, &stopping, socket, &*handler).await
+}
+
+/// The place of one connection under `Settings::connections`, free again once it is dropped.
+struct Seat {
+    seats: Arc<Semaphore>,
+}
+
+impl Seat {
+    #[unconfined]
+    async fn take(seats: &Arc<Semaphore>) -> Seat {
+        // Nobody closes the seats, so the wait ends with a permit.
+        if let Ok(permit) = seats.acquire().await {
+            permit.forget();
+        }
+        Seat { seats: seats.clone() }
+    }
+}
+
+impl Drop for Seat {
+    #[unconfined]
+    fn drop(&mut self) {
+        self.seats.add_permits(1);
+    }
+}
+
+/// The tasks of the connections, which end with it.
+struct Connections {
+    tasks: Vec<JoinHandle<()>>,
+    /// The count of tasks at which the ended ones are dropped next. It doubles with those that run, so that the search
+    /// costs each connection a fixed share.
+    prune_at: usize,
+}
+
+impl Connections {
+    #[unconfined]
+    fn add(&mut self, task: JoinHandle<()>) {
+        if self.tasks.len() >= self.prune_at {
+            self.tasks.retain(|task| !task.is_finished());
+            self.prune_at = PRUNE_MIN.max(self.tasks.len() * 2);
+        }
+        self.tasks.push(task);
+    }
+
+    /// Waits until every task has ended and is dropped.
+    #[unconfined]
+    async fn join(&mut self) {
+        while let Some(task) = self.tasks.last_mut() {
+            let _ = task.await;
+            self.tasks.pop();
+        }
+    }
+
+    #[unconfined]
+    fn cancel(&self) {
+        for task in &self.tasks {
+            task.cancel();
+        }
+    }
+}
+
+impl Drop for Connections {
+    #[unconfined]
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}

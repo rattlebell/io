@@ -1,0 +1,107 @@
+//! What follows an exchange, which upgrades may go out, and that the two directions of the protocol fit together.
+
+use std::time::UNIX_EPOCH;
+
+use rattlebell__http_async::protocol::{
+    decide_next, is_offered, Decoder, Encoder, Event, Limits, Next, Opening, RequestBody,
+};
+use rattlebell__http_async::{Headers, Method, Status, Version};
+
+use crate::http_async::values::headers_of;
+use crate::lawful;
+
+/// What the server drops of an unread body, as the README names it.
+const DROPPED: u64 = 256 * 1024;
+
+pub fn run() {
+    courses();
+    offers();
+    round_trip();
+    lawful_traits();
+}
+
+fn courses() {
+    let unread = |left: Option<u64>| RequestBody::Unread { left };
+    // A body the peer was never asked for may come or not, so no next request is sure.
+    for (body, kept) in [
+        (RequestBody::Ended, Next::Again),
+        (unread(Some(1)), Next::Drain(DROPPED)),
+        (unread(Some(DROPPED - 1)), Next::Drain(DROPPED)),
+        (unread(Some(DROPPED)), Next::Drain(DROPPED)),
+        (unread(Some(DROPPED + 1)), Next::Close),
+        (unread(Some(u64::MAX)), Next::Close),
+        // Of a chunked body nobody knows the length before its end.
+        (unread(None), Next::Drain(DROPPED)),
+        (RequestBody::Uninvited, Next::Close),
+        (RequestBody::Broken, Next::Close),
+    ] {
+        assert_eq!(decide_next(true, body, false), kept, "{:?}", body);
+        assert_eq!(decide_next(true, body, true), Next::Close);
+        assert_eq!(decide_next(false, body, false), Next::Close);
+        assert_eq!(decide_next(false, body, true), Next::Close);
+    }
+}
+
+fn offers() {
+    let offered = [String::from("h2c"), String::from("WebSocket"), String::from("IRC/6.9")];
+    // RFC 9110, section 7.8: the names of protocols match in any case.
+    for protocol in ["h2c", "H2C", "WebSocket", "websocket", "WEBSOCKET", "IRC/6.9", "irc/6.9"] {
+        assert!(is_offered(protocol, &offered), "{:?}", protocol);
+        assert!(!is_offered(protocol, &[]), "{:?}", protocol);
+    }
+    for protocol in ["", "h2", "h2c ", "web", "websockets", "IRC", "IRC/7", "h2c, WebSocket"] {
+        assert!(!is_offered(protocol, &offered), "{:?}", protocol);
+    }
+    assert!(!is_offered("", &[]));
+}
+
+fn round_trip() {
+    let trailers = headers_of(&[("x-sum", "1"), ("x-note", "a, b"), ("x-sum", "2")]);
+    let (mut encoder, _) = Encoder::begin(&Opening {
+        method: &Method::Get,
+        version: Version::Http11,
+        status: Status::OK,
+        headers: &Headers::new(),
+        length: None,
+        stays: true,
+        now: UNIX_EPOCH,
+    });
+    let mut sent = b"POST / HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+    let mut data = Vec::new();
+    // Sizes of one to four digits, an empty piece in the middle, and every byte there is, line breaks among them.
+    for size in [1, 15, 16, 0, 255, 256, 5000] {
+        let piece: Vec<u8> = (0..size).map(|index| (index % 256) as u8).collect();
+        data.extend_from_slice(&piece);
+        sent.extend(encoder.data(piece).unwrap());
+    }
+    sent.extend(encoder.end(&trailers).unwrap());
+
+    // The pieces the bytes come in change nothing.
+    for size in [1, 7, sent.len()] {
+        let mut decoder = Decoder::new(Limits::default());
+        let mut pieces = sent.chunks(size);
+        let mut read = Vec::new();
+        let mut heads = 0;
+        let read_trailers = loop {
+            match decoder.next().unwrap() {
+                Event::NeedMore => decoder.feed(pieces.next().unwrap()),
+                Event::Head(_) => heads += 1,
+                Event::Data(bytes) => read.extend(bytes),
+                Event::End(trailers) => break trailers,
+            }
+        };
+        assert_eq!(heads, 1);
+        assert_eq!(read, data);
+        assert_eq!(read_trailers, trailers);
+        assert!(pieces.next().is_none());
+        assert!(decoder.is_untouched());
+    }
+}
+
+fn lawful_traits() {
+    assert!(lawful::holds_laws(&Next::Again, &Next::Again, &Next::Close));
+    assert!(lawful::holds_laws(&Next::Drain(1), &Next::Drain(1), &Next::Drain(2)));
+    assert!(lawful::holds_laws(&RequestBody::Ended, &RequestBody::Ended, &RequestBody::Broken));
+    let unread = |left: u64| RequestBody::Unread { left: Some(left) };
+    assert!(lawful::holds_laws(&unread(1), &unread(1), &unread(2)));
+}

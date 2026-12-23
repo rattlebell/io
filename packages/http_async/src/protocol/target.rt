@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+
+//! The target of a request (RFC 9112, section 3.2) and the host it is for (RFC 9110, section 7.2).
+
+use super::fault::Fault;
+use crate::message::{Authority, Headers, Method, Target, Version};
+
+/// What a target names, and its authority where it is an absolute URI.
+pub(super) fn parse_target(method: &Method, text: &str) -> Result<(Target, Option<Authority>), Fault> {
+    if *method == Method::Connect {
+        return Err(Fault::Tunnel);
+    }
+    if text == "*" && *method == Method::Options {
+        return Ok((Target::Server, None));
+    }
+    // A client sends more bytes of a path unescaped than RFC 3986 allows, such as `[` and `|`, and no reader takes them
+    // for anything else.
+    if text.starts_with('/') && text.bytes().all(|byte| byte.is_ascii_graphic() && byte != b'#') {
+        let (path, query) = match text.split_once('?') {
+            Some((path, query)) => (path, Some(query.to_string())),
+            None => (text, None),
+        };
+        return Ok((Target::Path { path: path.to_string(), query }, None));
+    }
+    parse_absolute_target(method, text)
+}
+
+fn parse_absolute_target(method: &Method, text: &str) -> Result<(Target, Option<Authority>), Fault> {
+    let url = rattlebell__url::parse(text).map_err(|_| Fault::Target)?;
+    let is_http = url.scheme().is_some_and(|scheme| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    });
+    if !is_http || url.fragment().is_some() {
+        return Err(Fault::Target);
+    }
+    let authority = to_authority(&url).ok_or(Fault::Target)?;
+    let query = url.query().map(|query| query.to_string());
+    let target = match (url.path(), method, &query) {
+        ("", Method::Options, None) => Target::Server,
+        ("", _, _) => Target::Path { path: "/".to_string(), query },
+        (path, _, _) => Target::Path { path: path.to_string(), query },
+    };
+    Ok((target, Some(authority)))
+}
+
+/// The authority of a request: the one of its target, else the one of its `Host`, which has to be valid either way.
+pub(super) fn find_authority(
+    version: Version,
+    headers: &Headers,
+    of_target: Option<Authority>,
+) -> Result<Option<Authority>, Fault> {
+    let of_host = match headers.all("host").as_slice() {
+        [] if version == Version::Http10 => None,
+        [value] => parse_host(value)?,
+        _ => return Err(Fault::Host),
+    };
+    Ok(of_target.or(of_host))
+}
+
+/// `None` for an empty value, which a client sends for a target without an authority.
+fn parse_host(value: &[u8]) -> Result<Option<Authority>, Fault> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(value).map_err(|_| Fault::Host)?;
+    let url = rattlebell__url::parse(&format!("//{}", text)).map_err(|_| Fault::Host)?;
+    if !url.path().is_empty() || url.query().is_some() || url.fragment().is_some() {
+        return Err(Fault::Host);
+    }
+    to_authority(&url).map(Some).ok_or(Fault::Host)
+}
+
+/// `None` for a user info, which RFC 9110, section 4.2.4, has a recipient refuse, and for an empty host.
+fn to_authority(url: &rattlebell__url::Url) -> Option<Authority> {
+    let host = url.host_str().filter(|host| !host.is_empty())?;
+    if url.user_info().is_some() {
+        return None;
+    }
+    Some(Authority { host: host.to_ascii_lowercase(), port: url.port() })
+}

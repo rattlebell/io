@@ -1,0 +1,171 @@
+use std::time::Duration;
+
+use rattlebell__http_async::pace::{decide_half_closed_wait, HeadWait, Pace};
+
+use crate::lawful;
+
+pub fn run() {
+    waiting();
+    earning();
+    fractions();
+    rate_of_zero();
+    extremes();
+    first_head();
+    next_head();
+    extremes_of_a_head();
+    half_closed();
+    lawful_traits();
+}
+
+/// What is left of `grace` after the waits, each with the bytes it brought.
+fn left_after(grace: Duration, slowest: u32, waits: &[(Duration, usize)]) -> Duration {
+    let mut pace = Pace::new(grace, slowest);
+    for (waited, bytes) in waits {
+        pace.count(*waited, *bytes);
+    }
+    pace.left()
+}
+
+/// The grace of most cases, in seconds.
+fn ten() -> Duration {
+    seconds(10)
+}
+
+fn seconds(count: u64) -> Duration {
+    Duration::from_secs(count)
+}
+
+fn waiting() {
+    assert_eq!(left_after(ten(), 100, &[]), ten());
+    assert_eq!(left_after(ten(), 100, &[(seconds(4), 0)]), seconds(6));
+    assert_eq!(left_after(ten(), 100, &[(seconds(4), 0), (seconds(5), 0)]), seconds(1));
+    assert_eq!(left_after(ten(), 100, &[(ten(), 0)]), Duration::ZERO);
+    assert_eq!(left_after(ten(), 100, &[(seconds(11), 0), (seconds(1), 0)]), Duration::ZERO);
+}
+
+fn earning() {
+    // 100 bytes per second, so 100 bytes earn one second.
+    assert_eq!(left_after(ten(), 100, &[(seconds(4), 100)]), seconds(7));
+    assert_eq!(left_after(ten(), 100, &[(seconds(9), 0), (Duration::ZERO, 300)]), seconds(4));
+    // At the rate itself a peer loses nothing, however long it takes.
+    assert_eq!(left_after(ten(), 100, &[(seconds(5), 500); 50]), ten());
+    // At half the rate it loses half the time.
+    assert_eq!(left_after(ten(), 100, &[(seconds(2), 100); 9]), seconds(1));
+    // A fast peer saves up no more than the grace.
+    assert_eq!(left_after(ten(), 100, &[(Duration::ZERO, 1_000_000)]), ten());
+    assert_eq!(left_after(ten(), 100, &[(seconds(1), 1_000_000), (seconds(4), 0)]), seconds(6));
+    // The grace used up is no debt: what comes later earns from zero.
+    assert_eq!(left_after(ten(), 100, &[(seconds(60), 0), (Duration::ZERO, 200)]), seconds(2));
+    assert_eq!(left_after(ten(), 100, &[(seconds(60), 200)]), seconds(2));
+}
+
+fn fractions() {
+    assert_eq!(left_after(ten(), 1024, &[(seconds(5), 512)]), Duration::from_millis(5500));
+    assert_eq!(left_after(ten(), 1000, &[(seconds(5), 1)]), Duration::from_millis(5001));
+    // Bytes one by one earn what they earn in one piece, but for the rounding of each to a nanosecond.
+    let byte = (Duration::ZERO, 1);
+    let one_by_one = left_after(ten(), 3, &[(seconds(5), 0), byte, byte, byte]);
+    assert!(one_by_one >= seconds(6) - Duration::from_nanos(3));
+    assert!(one_by_one <= seconds(6) + Duration::from_nanos(3));
+}
+
+fn rate_of_zero() {
+    assert_eq!(left_after(ten(), 0, &[(seconds(4), 0)]), seconds(6));
+    assert_eq!(left_after(ten(), 0, &[(seconds(4), 0), (seconds(1), 1)]), ten());
+    assert_eq!(left_after(ten(), 0, &[(seconds(60), 1)]), ten());
+    assert_eq!(left_after(ten(), 0, &[(seconds(60), 0)]), Duration::ZERO);
+}
+
+fn extremes() {
+    const MAX: Duration = Duration::MAX;
+
+    assert_eq!(left_after(MAX, 1024, &[]), MAX);
+    assert_eq!(left_after(MAX, 1024, &[(seconds(3600), 0)]), MAX - seconds(3600));
+    assert_eq!(left_after(MAX, 1, &[(seconds(1), usize::MAX)]), MAX);
+    assert_eq!(left_after(MAX, 0, &[(MAX, 1)]), MAX);
+    assert_eq!(left_after(MAX, 1024, &[(MAX, 0)]), Duration::ZERO);
+    assert_eq!(left_after(ten(), 1, &[(MAX, usize::MAX)]), ten());
+    // From zero, so that the whole of what the bytes earn shows: a second each, and at the fastest rate
+    // (2^64 - 1) / (2^32 - 1) = 2^32 + 1 seconds.
+    assert_eq!(left_after(MAX, 1, &[(MAX, 0), (Duration::ZERO, usize::MAX)]), seconds(u64::MAX));
+    assert_eq!(left_after(MAX, u32::MAX, &[(MAX, 0), (Duration::ZERO, usize::MAX)]), seconds((1 << 32) + 1));
+
+    assert_eq!(left_after(Duration::ZERO, 1, &[(seconds(1), 5)]), Duration::ZERO);
+    assert_eq!(left_after(Duration::ZERO, 0, &[(seconds(1), 5)]), Duration::ZERO);
+}
+
+/// What is left of `wait` after the waits, each with whether a part of the head was there behind it.
+fn left_of_head(mut wait: HeadWait, waits: &[(Duration, bool)]) -> Duration {
+    for (waited, has_begun) in waits {
+        wait.count(*waited, *has_begun);
+    }
+    wait.left()
+}
+
+fn first_head() {
+    let left = |waits: &[(Duration, bool)]| left_of_head(HeadWait::for_head(ten()), waits);
+    assert_eq!(left(&[]), ten());
+    assert_eq!(left(&[(seconds(4), false)]), seconds(6));
+    // The first byte starts nothing anew, since the count runs from the start of the connection.
+    assert_eq!(left(&[(seconds(4), false), (seconds(1), true)]), seconds(5));
+    assert_eq!(left(&[(seconds(4), true), (seconds(5), true)]), seconds(1));
+    assert_eq!(left(&[(ten(), true)]), Duration::ZERO);
+    assert_eq!(left(&[(seconds(11), false), (seconds(1), true)]), Duration::ZERO);
+}
+
+fn next_head() {
+    let left = |waits: &[(Duration, bool)]| left_of_head(HeadWait::for_next_head(seconds(60), ten()), waits);
+    assert_eq!(left(&[]), seconds(60));
+    assert_eq!(left(&[(seconds(20), false)]), seconds(40));
+    assert_eq!(left(&[(seconds(20), false), (seconds(39), false)]), seconds(1));
+    assert_eq!(left(&[(seconds(61), false), (seconds(1), false)]), Duration::ZERO);
+
+    // The wait that brings the first byte is one of `idle`, however long it took.
+    for waited in [Duration::ZERO, seconds(3), seconds(59), seconds(61)] {
+        assert_eq!(left(&[(waited, true)]), ten());
+    }
+    assert_eq!(left(&[(seconds(50), false), (seconds(5), true)]), ten());
+    // No later byte starts `head` anew.
+    assert_eq!(left(&[(seconds(5), true), (seconds(4), true)]), seconds(6));
+    assert_eq!(left(&[(seconds(5), true), (seconds(4), true), (seconds(5), true)]), seconds(1));
+    assert_eq!(left(&[(seconds(5), true), (seconds(11), true), (seconds(1), true)]), Duration::ZERO);
+}
+
+fn extremes_of_a_head() {
+    const MAX: Duration = Duration::MAX;
+
+    for wait in [HeadWait::for_head(MAX), HeadWait::for_next_head(MAX, ten())] {
+        assert_eq!(left_of_head(wait, &[]), MAX);
+        assert_eq!(left_of_head(wait, &[(seconds(3600), false)]), MAX - seconds(3600));
+        assert_eq!(left_of_head(wait, &[(MAX, false), (MAX, false)]), Duration::ZERO);
+    }
+    assert_eq!(left_of_head(HeadWait::for_next_head(MAX, ten()), &[(MAX, true)]), ten());
+    assert_eq!(left_of_head(HeadWait::for_next_head(ten(), MAX), &[(MAX, true)]), MAX);
+    assert_eq!(left_of_head(HeadWait::for_next_head(ten(), MAX), &[(MAX, true), (MAX, true)]), Duration::ZERO);
+
+    assert_eq!(left_of_head(HeadWait::for_head(Duration::ZERO), &[(seconds(1), true)]), Duration::ZERO);
+    assert_eq!(left_of_head(HeadWait::for_next_head(Duration::ZERO, ten()), &[]), Duration::ZERO);
+}
+
+fn half_closed() {
+    let left = |since_end: u64, since_taken: u64| {
+        decide_half_closed_wait(ten(), seconds(since_end), seconds(since_taken))
+    };
+    assert_eq!(left(0, 0), ten());
+    // The later of the two counts: a byte taken since the end, or the end after the last byte taken.
+    assert_eq!(left(60, 3), seconds(7));
+    assert_eq!(left(3, 60), seconds(7));
+    assert_eq!(left(60, 0), ten());
+    assert_eq!(left(10, 10), Duration::ZERO);
+    assert_eq!(left(60, 11), Duration::ZERO);
+    assert_eq!(decide_half_closed_wait(Duration::MAX, seconds(1), Duration::MAX), Duration::MAX - seconds(1));
+    assert_eq!(decide_half_closed_wait(Duration::ZERO, Duration::ZERO, Duration::ZERO), Duration::ZERO);
+}
+
+fn lawful_traits() {
+    assert!(lawful::holds_laws(&Pace::new(ten(), 1), &Pace::new(ten(), 1), &Pace::new(ten(), 2)));
+    let first = |head: u64| HeadWait::for_head(seconds(head));
+    assert!(lawful::holds_laws(&first(1), &first(1), &first(2)));
+    let next = |idle: u64| HeadWait::for_next_head(seconds(idle), ten());
+    assert!(lawful::holds_laws(&next(1), &next(1), &next(2)));
+}

@@ -1,0 +1,156 @@
+#![dialect(Rust)]
+
+use std::time::{Duration, Instant};
+
+use beasync::sync::Semaphore;
+use beasync::{race, Either};
+
+use super::link::{Link, Silence};
+use crate::body::{BodyFault, Piece};
+use crate::pace::{HeadWait, Pace};
+use crate::protocol::{Decoder, Event, Fault, Head, Limits};
+use crate::settings::Deadlines;
+use crate::socket::Socket;
+
+/// The most bytes of one read.
+const READ_MAX: usize = 8 * 1024;
+
+/// How long a connection that ends still reads. A socket closed with bytes unread resets the connection, and the peer
+/// may then lose the response before it read it (RFC 9112, section 9.6).
+const LINGER_SECONDS: u64 = 2;
+
+/// What a connection takes in: its socket read into its decoder.
+pub(super) struct Intake<'a, S> {
+    link: &'a Link<S>,
+    decoder: Decoder,
+    buffer: Vec<u8>,
+}
+
+impl<'a, S: Socket> Intake<'a, S> {
+    pub(super) fn new(link: &'a Link<S>, limits: Limits) -> Intake<'a, S> {
+        Intake { link, decoder: Decoder::new(limits), buffer: vec![0; READ_MAX] }
+    }
+
+    /// The head of the next request, or the fault that refuses it. `None` ends the connection without an answer: the
+    /// peer is gone or sent nothing in time, or the server stops before a byte of the head came.
+    #[unconfined]
+    pub(super) async fn await_head(&mut self, stopping: &Semaphore, is_first: bool) -> Option<Result<Head, Fault>> {
+        let Deadlines { head, idle, .. } = self.link.deadlines;
+        let mut wait = if is_first { HeadWait::for_head(head) } else { HeadWait::for_next_head(idle, head) };
+        let mut waited = Duration::ZERO;
+        loop {
+            match self.decoder.next() {
+                Ok(Event::Head(head)) => return Some(Ok(head)),
+                Ok(Event::NeedMore) => {}
+                // An exchange reads its request to the end, or ends the connection.
+                Ok(Event::Data(_) | Event::End(_)) => return None,
+                Err(fault) => return Some(Err(fault)),
+            }
+            let is_untouched = self.decoder.is_untouched();
+            wait.count(waited, !is_untouched);
+            // The turn comes before the race, in which its pause would make bytes that are there look missing.
+            self.link.take_turn().await;
+            let begun = Instant::now();
+            let read = if is_untouched {
+                self.read_until_stop(stopping, wait.left()).await
+            } else {
+                self.link.read_at_once(&mut self.buffer, wait.left()).await
+            };
+            waited = begun.elapsed();
+            match read {
+                Ok(count) => self.decoder.feed(&self.buffer[..count]),
+                Err(Silence::TooSlow) if !is_untouched => return Some(Err(Fault::SlowHead)),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Reads within `most`, and once the server stops only what has come by then.
+    #[unconfined]
+    async fn read_until_stop(&mut self, stopping: &Semaphore, most: Duration) -> Result<usize, Silence> {
+        match race(self.link.read_at_once(&mut self.buffer, most), stopping.acquire()).await {
+            Either::First(read) => read,
+            // A read that waits learns of its bytes from the reactor, which may be behind the stop. A new one asks the
+            // kernel itself.
+            Either::Second(_) => self.link.read_at_once(&mut self.buffer, Duration::ZERO).await,
+        }
+    }
+
+    /// The next piece of the body from the bytes that came, or `None` where they end in the middle.
+    pub(super) fn next_piece(&mut self) -> Result<Option<Piece>, BodyFault> {
+        match self.decoder.next() {
+            Ok(Event::Data(bytes)) => Ok(Some(Piece::Data(bytes))),
+            Ok(Event::End(trailers)) => Ok(Some(Piece::End(trailers))),
+            Ok(Event::NeedMore) => Ok(None),
+            // Nobody reads on behind the end of a body. Were it so, the connection ends rather than lose a request.
+            Ok(Event::Head(_)) => Err(BodyFault::Gone),
+            Err(fault) => Err(BodyFault::Refused(fault)),
+        }
+    }
+
+    /// Reads more bytes of the body.
+    #[unconfined]
+    pub(super) async fn read_more(&mut self, pace: &mut Pace) -> Result<(), BodyFault> {
+        let begun = Instant::now();
+        match self.link.read(&mut self.buffer, pace.left()).await {
+            Ok(count) => {
+                pace.count(begun.elapsed(), count);
+                self.decoder.feed(&self.buffer[..count]);
+                Ok(())
+            }
+            Err(Silence::TooSlow) => Err(BodyFault::TooSlow),
+            Err(Silence::Ended | Silence::Broken) => Err(BodyFault::Gone),
+        }
+    }
+
+    /// Whether bytes are there that no event has given yet.
+    pub(super) fn has_unread(&self) -> bool {
+        self.decoder.has_unread()
+    }
+
+    /// Reads bytes nobody has asked for yet, however long they take. They earn their part of `pace`, as they do when
+    /// the handler asks for them.
+    #[unconfined]
+    pub(super) async fn read_ahead(&mut self, pace: &mut Pace) -> Result<(), Silence> {
+        let count = self.link.read(&mut self.buffer, Duration::MAX).await?;
+        pace.count(Duration::ZERO, count);
+        self.decoder.feed(&self.buffer[..count]);
+        Ok(())
+    }
+
+    /// Reads and drops the rest of the body. `Err` where it is longer than `most` bytes, or breaks.
+    #[unconfined]
+    pub(super) async fn drain(&mut self, most: u64, pace: &mut Pace) -> Result<(), BodyFault> {
+        let mut left = most;
+        loop {
+            match self.next_piece()? {
+                Some(Piece::End(_)) => return Ok(()),
+                Some(Piece::Data(bytes)) => {
+                    left = left.checked_sub(bytes.len() as u64).ok_or(BodyFault::Refused(Fault::BodyTooLarge))?;
+                }
+                None => self.read_more(pace).await?,
+            }
+        }
+    }
+
+    /// Ends the connection so that the peer still gets what was sent.
+    #[unconfined]
+    pub(super) async fn close(mut self) {
+        let linger = Duration::from_secs(LINGER_SECONDS);
+        if self.link.shut_down(linger).await.is_err() {
+            return;
+        }
+        let since = Instant::now();
+        // A read of bytes that are there succeeds with no time left too, so the time ends the loop by itself.
+        loop {
+            let left = linger.saturating_sub(since.elapsed());
+            if left.is_zero() || self.link.read(&mut self.buffer, left).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    pub(super) fn into_unread(self) -> Vec<u8> {
+        self.decoder.into_unread()
+    }
+}

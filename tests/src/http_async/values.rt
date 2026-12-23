@@ -1,0 +1,19 @@
+//! The values of a message, as the tests write them.
+
+use rattlebell__http_async::{Authority, Headers, Target};
+
+pub fn headers_of<V: AsRef<[u8]>>(fields: &[(&str, V)]) -> Headers {
+    let mut headers = Headers::new();
+    for (name, value) in fields {
+        headers.append(name, value).unwrap();
+    }
+    headers
+}
+
+pub fn authority(host: &str, port: Option<u16>) -> Option<Authority> {
+    Some(Authority { host: host.to_string(), port })
+}
+
+pub fn path_target(path: &str, query: Option<&str>) -> Target {
+    Target::Path { path: path.to_string(), query: query.map(|query| query.to_string()) }
+}

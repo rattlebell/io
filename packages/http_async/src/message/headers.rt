@@ -1,0 +1,120 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use super::error::MessageError;
+
+/// The headers of a message, or its trailers, in their order, a name as often as it came.
+///
+/// Every name and value is checked as it enters, so no header can split a message. A name is kept in lower case and
+/// found in any case. `Debug` shows `***` for the value of a header that carries a credential.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Headers {
+    fields: Vec<Field>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Field {
+    name: String,
+    value: Vec<u8>,
+}
+
+impl fmt::Debug for Field {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if matches!(self.name.as_str(), "authorization" | "proxy-authorization" | "cookie" | "set-cookie") {
+            return write!(f, "{}: ***", self.name);
+        }
+        write!(f, "{}: {}", self.name, String::from_utf8_lossy(&self.value))
+    }
+}
+
+impl Headers {
+    /// No headers.
+    pub fn new() -> Headers {
+        Headers { fields: Vec::new() }
+    }
+
+    /// Adds a header behind those that are there, one of the same name among them. Blanks around the value are cut.
+    pub fn append(&mut self, name: &str, value: impl AsRef<[u8]>) -> Result<(), MessageError> {
+        let field = parse_field(name, value.as_ref())?;
+        self.fields.push(field);
+        Ok(())
+    }
+
+    /// Removes every header of the name, and adds this one behind the others. Blanks around the value are cut.
+    pub fn set(&mut self, name: &str, value: impl AsRef<[u8]>) -> Result<(), MessageError> {
+        let field = parse_field(name, value.as_ref())?;
+        self.remove(name);
+        self.fields.push(field);
+        Ok(())
+    }
+
+    /// Removes every header of the name.
+    pub fn remove(&mut self, name: &str) {
+        self.fields.retain(|field| !field.name.eq_ignore_ascii_case(name));
+    }
+
+    /// The value of the first header of the name, as its bytes, which need not be UTF-8.
+    pub fn get(&self, name: &str) -> Option<&[u8]> {
+        self.fields.iter().find(|field| field.name.eq_ignore_ascii_case(name)).map(|field| field.value.as_slice())
+    }
+
+    /// The value of the first header of the name as text, or `None` too where it is no UTF-8.
+    pub fn text(&self, name: &str) -> Option<&str> {
+        self.get(name).and_then(|value| std::str::from_utf8(value).ok())
+    }
+
+    /// The value of each header of the name, in their order.
+    pub fn all(&self, name: &str) -> Vec<&[u8]> {
+        let of_name = self.fields.iter().filter(|field| field.name.eq_ignore_ascii_case(name));
+        of_name.map(|field| field.value.as_slice()).collect()
+    }
+
+    /// Each header, its name in lower case and its value.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.fields.iter().map(|field| (field.name.as_str(), field.value.as_slice()))
+    }
+
+    /// The count of headers, each of one name counted.
+    pub fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    /// Whether there is no header.
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+}
+
+/// Whether `byte` may stand in a token of RFC 9110, section 5.6.2, such as the name of a header or a method.
+pub(super) fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+/// The index of the first byte that no token holds, or `None` for a token. An empty text is refused at 0.
+pub(super) fn find_token_fault(text: &str) -> Option<usize> {
+    if text.is_empty() {
+        return Some(0);
+    }
+    text.bytes().position(|byte| !is_token_byte(byte))
+}
+
+fn parse_field(name: &str, value: &[u8]) -> Result<Field, MessageError> {
+    if let Some(offset) = find_token_fault(name) {
+        return Err(MessageError::InvalidName { offset });
+    }
+    if let Some(offset) = value.iter().position(|byte| is_control_byte(*byte)) {
+        return Err(MessageError::InvalidValue { offset });
+    }
+    Ok(Field { name: name.to_ascii_lowercase(), value: value.trim_ascii().to_vec() })
+}
+
+/// Whether a value of RFC 9110, section 5.5, refuses `byte`: it takes a tab, but no other control byte.
+fn is_control_byte(byte: u8) -> bool {
+    (byte < b' ' && byte != b'\t') || byte == 0x7f
+}
