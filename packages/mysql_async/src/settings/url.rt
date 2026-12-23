@@ -1,0 +1,30 @@
+#![dialect(Rust)]
+
+//! The settings a URL holds.
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::settings::Settings;
+
+/// Why a text is no URL of a server. It never repeats a part of the text, which holds the password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SettingsError {
+    /// The text is no URL.
+    Malformed,
+}
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SettingsError::Malformed => write!(f, "the text is no URL"),
+        }
+    }
+}
+
+impl Settings {
+    /// Reads the settings from `url`.
+    pub fn from_url(_url: &str) -> Result<Settings, SettingsError> {
+        Err(SettingsError::Malformed)
+    }
+}

@@ -1,0 +1,64 @@
+#![dialect(Rust)]
+
+//! The login over one socket, which becomes a TLS connection where the settings and the server say so.
+
+use std::time::Duration;
+
+use beasync::Handle;
+use rattlebell__mysql::{ConnectionError, Event, ProtocolError, SendError};
+use rattlebell__net_async::Socket;
+use rattlebell__tls_async::{connect, ClientConfig, MaybeTls, ServerName};
+
+use crate::error::{ConnectError, Fault};
+use crate::link::Link;
+use crate::protocol::{Login, Protocol};
+
+/// What a server says about a connection when it accepts the login.
+pub struct Accepted {
+    pub server_version: String,
+    pub connection_id: u32,
+}
+
+/// Logs in over `socket`, each wait within `most`. `tls` is what a server proves itself by, or `None` where the login
+/// asks for no TLS.
+///
+/// A call that is dropped before it is ready closes the socket.
+#[unconfined]
+pub async fn log_in<S: Socket>(
+    handle: &Handle,
+    socket: S,
+    login: Login,
+    tls: Option<&(ClientConfig, ServerName)>,
+    most: Duration,
+) -> Result<(Link<MaybeTls<S>>, Accepted), ConnectError> {
+    let mut link = Link::new(handle, socket, Protocol::new(login));
+    let first = link.next_event(most).await?;
+    if let (Event::StartTls, Some((config, name))) = (&first, tls) {
+        link.send_all(most).await?;
+        let (socket, mut protocol) = link.into_parts();
+        let stream = connect(handle, config, name.clone(), socket, most).await.map_err(ConnectError::Tls)?;
+        let mut link = Link::new(handle, MaybeTls::Tls(stream), protocol);
+        link.start(|machine| machine.tls_established()).map_err(|error| match error {
+            // Such as for bytes the server sent behind its greeting, before TLS.
+            SendError::Failed(error) => Fault::Connection(error).into(),
+            _ => unexpected(),
+        })?;
+        let accepted = read_accepted(link.next_event(most).await?)?;
+        return Ok((link, accepted));
+    }
+    let accepted = read_accepted(first)?;
+    let (socket, protocol) = link.into_parts();
+    Ok((Link::new(handle, MaybeTls::Plain(socket), protocol), accepted))
+}
+
+fn read_accepted(event: Event) -> Result<Accepted, ConnectError> {
+    match event {
+        Event::Ready { server_version, connection_id } => Ok(Accepted { server_version, connection_id }),
+        _ => Err(unexpected()),
+    }
+}
+
+/// The machine gives no other event in a login.
+fn unexpected() -> ConnectError {
+    Fault::Connection(ConnectionError::Protocol(ProtocolError::UnexpectedPacket)).into()
+}

@@ -1,0 +1,155 @@
+//! Calls that are dropped before they are ready, as a timeout does it. The next statement gets its own answer after
+//! each of them.
+
+use std::future::Future;
+use std::time::Duration;
+
+use beasync::{race, yield_now, Either, Handle};
+use rattlebell__mysql_async::{Connection, Error, SslMode, Value};
+
+use super::server::{Answer, Server};
+use crate::memory::MemorySocket;
+use crate::runtime::{poll_once, run_on_runtime, wait_until, within_patience};
+
+pub fn run() {
+    calls_dropped_anywhere();
+    login_dropped_anywhere();
+    dropped_prepare();
+    dropped_reset();
+    answer_that_never_ends();
+}
+
+/// Each kind of call, dropped after no poll, after one, and so on up to its end.
+fn calls_dropped_anywhere() {
+    run_on_runtime(|handle| async move {
+        for mode in [SslMode::Verified, SslMode::Disabled] {
+            let server = Server::new();
+            // So small that a statement and its answer take many polls.
+            server.holds(7);
+            server.answers("SELECT 1", rows_of(1));
+            server.answers("SELECT 2", rows_of(2));
+            server.answers("DO 1", Answer::Fails(1064, "42000", "no"));
+            let mut settings = Server::settings();
+            settings.ssl_mode = mode;
+            // Each statement is prepared again, so the drop meets the prepare too.
+            settings.statement_cache = 1;
+            let mut connection = server.connect_with(&handle, settings).await;
+            for call in 0..5 {
+                for turns in 0.. {
+                    let ended = run_for(turns, run_call(&mut connection, call)).await;
+                    check_next(&handle, &mut connection).await;
+                    if ended.is_some() {
+                        break;
+                    }
+                }
+            }
+            // One statement is kept, and each of the others was closed.
+            connection.ping().await.unwrap();
+            let log = server.take_log();
+            let count = |word: &str| log.iter().filter(|line| line.starts_with(word)).count();
+            assert_eq!(count("prepare SELECT"), count("forget SELECT") + 1);
+        }
+    });
+}
+
+async fn run_call(connection: &mut Connection<MemorySocket>, call: usize) {
+    match call {
+        0 => assert_eq!(connection.fetch_all("SELECT 1", &[]).await.unwrap().len(), 5),
+        1 => assert_eq!(connection.run_text("SELECT 1").await.unwrap()[0].rows.len(), 5),
+        2 => assert!(connection.execute("DO 1", &[]).await.is_err()),
+        3 => connection.ping().await.unwrap(),
+        _ => {
+            let mut results = connection.stream("SELECT 1", &[]).await.unwrap();
+            for _ in 0..3 {
+                assert_eq!(results.next_row().await.unwrap().unwrap().values(), [Value::Int(1)]);
+            }
+        }
+    }
+}
+
+async fn check_next(handle: &Handle, connection: &mut Connection<MemorySocket>) {
+    let rows = within_patience(handle, "the next answer", connection.fetch_all("SELECT 2", &[])).await.unwrap();
+    assert_eq!(rows.len(), 5);
+    assert!(rows.iter().all(|row| row.values() == [Value::Int(2)]));
+}
+
+/// A login that is dropped leaves no connection at the server.
+fn login_dropped_anywhere() {
+    run_on_runtime(|handle| async move {
+        for mode in [SslMode::Verified, SslMode::Disabled] {
+            let server = Server::new();
+            server.holds(100);
+            let mut settings = Server::settings();
+            settings.ssl_mode = mode;
+            let client = server.client(&handle, settings);
+            for turns in 0.. {
+                let connection = run_for(turns, client.connect()).await;
+                let is_there = connection.is_some();
+                drop(connection);
+                wait_until(&handle, "the end of the connection", || server.standing() == 0).await;
+                if is_there {
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// The statement the server prepared for nobody is closed.
+fn dropped_prepare() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        let mut connection = server.connect(&handle).await;
+        server.answers("prepare DO 1", Answer::Held(Box::new(Answer::Done(0, 0, 0))));
+        assert!(poll_once(connection.execute("DO 1", &[])).await.is_none());
+        server.wait_for(&handle, "prepare DO 1").await;
+        server.release();
+        connection.ping().await.unwrap();
+        connection.ping().await.unwrap();
+        assert_eq!(server.take_log(), ["prepare DO 1", "forget DO 1", "ping", "ping"]);
+    });
+}
+
+/// The server has forgotten the statements at a reset nobody waited for, so none of them is used again.
+fn dropped_reset() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        let mut connection = server.connect(&handle).await;
+        connection.execute("DO 1", &[]).await.unwrap();
+        server.take_log();
+        assert!(poll_once(connection.reset()).await.is_none());
+        connection.execute("DO 1", &[]).await.unwrap();
+        assert_eq!(server.take_log(), ["reset", "prepare DO 1", "execute DO 1"]);
+    });
+}
+
+/// The rest of an answer nobody waits for has the answer timeout, and then the connection ends.
+fn answer_that_never_ends() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        server.answers("SELECT SLEEP(9)", Answer::Silence);
+        let mut connection = server.connect(&handle).await;
+        connection.set_answer_timeout(Duration::from_millis(50));
+        assert!(poll_once(connection.run_text("SELECT SLEEP(9)")).await.is_none());
+        assert!(matches!(connection.ping().await, Err(Error::TimedOut)));
+        assert!(matches!(connection.ping().await, Err(Error::Closed)));
+        assert_eq!(server.take_log(), ["query SELECT SLEEP(9)"]);
+    });
+}
+
+fn rows_of(number: i64) -> Answer {
+    Answer::Rows(vec!["number"], vec![vec![Value::Int(number)]; 5])
+}
+
+/// Polls `call` until the other tasks had `turns` turns, and drops it then. It gives the output where there was one.
+async fn run_for<F: Future>(turns: usize, call: F) -> Option<F::Output> {
+    let waiting = async {
+        for _ in 0..turns {
+            yield_now().await;
+        }
+    };
+    match race(call, waiting).await {
+        Either::First(output) => Some(output),
+        Either::Second(()) => None,
+    }
+}

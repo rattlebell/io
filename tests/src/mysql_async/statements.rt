@@ -1,0 +1,224 @@
+//! The statements of a session: prepared ones with their values, texts, scripts, and what ends a connection and what
+//! does not.
+
+use std::time::Duration;
+
+use rattlebell__mysql_async::session_state::KNOWN_STATE;
+use rattlebell__mysql_async::{Error, ScriptError, SslMode, Value, WarningLevel};
+
+use super::server::{Answer, Server};
+use crate::lawful::{hashes_alike, holds_laws};
+use crate::runtime::{run_on_runtime, wait_until};
+
+pub fn run() {
+    values_apart_from_the_statement();
+    cache_of_statements();
+    errors_of_the_server();
+    statements_that_are_not_sent();
+    texts();
+    warnings();
+    answer_timeout();
+    reset();
+    changed_database();
+    close();
+}
+
+fn values_apart_from_the_statement() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        let mut connection = server.connect(&handle).await;
+        let insert = "INSERT INTO books VALUES (?, ?)";
+        server.answers(insert, Answer::Done(1, 42, 0));
+        let values = [Value::from("'); DROP TABLE books; --"), Value::Int(5)];
+        let completion = connection.execute(insert, &values).await.unwrap();
+        assert_eq!((completion.affected_rows, completion.last_insert_id), (1, 42));
+        assert_eq!(server.take_log(), [format!("prepare {}", insert), format!("execute {}", insert)]);
+        assert!(server.values().ends_with(b"\x18'); DROP TABLE books; --\x05\0\0\0\0\0\0\0"));
+
+        connection.execute(insert, &[Value::Null, Value::Null]).await.unwrap();
+        assert_eq!(server.values()[0], 0b11);
+        assert_eq!(server.take_log(), [format!("execute {}", insert)]);
+    });
+}
+
+/// The statement that was not used for the longest time goes, and the server hears of it.
+fn cache_of_statements() {
+    run_on_runtime(|handle| async move {
+        for (limit, kept) in [(2, 2), (0, 1)] {
+            let server = Server::new();
+            let mut settings = Server::settings();
+            settings.statement_cache = limit;
+            let mut connection = server.connect_with(&handle, settings).await;
+            for sql in ["DO 1", "DO 2", "DO 1", "DO 3", "DO 1"] {
+                connection.execute(sql, &[]).await.unwrap();
+            }
+            connection.ping().await.unwrap();
+            let log = server.take_log();
+            let count = |word: &str| log.iter().filter(|line| line.starts_with(word)).count();
+            assert_eq!(count("execute"), 5);
+            assert_eq!(count("prepare") - count("forget"), kept);
+            if limit == 2 {
+                assert_eq!(count("prepare"), 3);
+                assert!(log.contains(&String::from("forget DO 2")));
+            }
+        }
+    });
+}
+
+fn errors_of_the_server() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        let mut connection = server.connect(&handle).await;
+        let duplicate = Answer::Fails(1062, "23000", "Duplicate entry 'secret' for key 'name'");
+        server.answers("INSERT 1", duplicate);
+        server.answers("INSERT 2", Answer::Fails(1213, "40001", "Deadlock found"));
+        server.answers("prepare SELEC", Answer::Fails(1064, "42000", "near 'SELEC'"));
+        let mut errors = Vec::new();
+        for sql in ["INSERT 1", "INSERT 1", "INSERT 2", "SELEC"] {
+            match connection.execute(sql, &[]).await {
+                Err(Error::Server(error)) => errors.push(error),
+                other => panic!("{:?}", other),
+            }
+            connection.ping().await.unwrap();
+        }
+        let fields: Vec<_> = errors.iter().map(|error| (error.code, error.sql_state.as_str())).collect();
+        assert_eq!(fields, [(1062, "23000"), (1062, "23000"), (1213, "40001"), (1064, "42000")]);
+        assert!(errors[0].message().contains("secret"));
+        assert!(holds_laws(&errors[0], &errors[1], &errors[2]));
+        assert!(hashes_alike(&errors[0], &errors[1]));
+        let text = format!("{} {:?} {:?}", errors[0], errors[0], Error::Server(errors[0].clone()));
+        assert!(!text.contains("secret"), "{}", text);
+        // The statement that failed to prepare is not kept.
+        assert!(connection.execute("SELEC", &[]).await.is_err());
+        assert_eq!(server.take_log().iter().filter(|line| *line == "prepare SELEC").count(), 2);
+    });
+}
+
+fn statements_that_are_not_sent() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        let mut settings = Server::settings();
+        settings.max_packet_bytes = 1000;
+        let mut connection = server.connect_with(&handle, settings).await;
+        let result = connection.execute("DO ?", &[]).await;
+        assert!(matches!(result, Err(Error::ParameterCount { expected: 1, given: 0 })));
+        let long = "x".repeat(2000);
+        let result = connection.execute("DO ?", &[Value::from(long.as_str())]).await;
+        assert!(matches!(result, Err(Error::CommandTooLarge { limit: 1000 })), "{:?}", result);
+        let result = connection.run_text(&long).await;
+        assert!(matches!(result, Err(Error::CommandTooLarge { limit: 1000 })), "{:?}", result);
+        assert_eq!(server.take_log(), ["prepare DO ?"]);
+        connection.execute("DO ?", &[Value::Null]).await.unwrap();
+    });
+}
+
+fn texts() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        let mut connection = server.connect(&handle).await;
+        server.answers("LOCK TABLES a READ", Answer::Done(0, 0, 0));
+        let results = connection.run_text("LOCK TABLES a READ").await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].columns.is_empty() && results[0].rows.is_empty());
+        assert_eq!(server.take_log(), ["query LOCK TABLES a READ"]);
+
+        connection.run_script("CREATE TABLE a").await.unwrap();
+        server.answers("CREATE TABLE b", Answer::Fails(1050, "42S01", "Table 'b' already exists"));
+        match connection.run_script("CREATE TABLE b").await {
+            Err(ScriptError::Statement { number: 1, error: Error::Server(error) }) => assert_eq!(error.code, 1050),
+            other => panic!("{:?}", other),
+        }
+        assert_eq!(server.take_log(), ["query CREATE TABLE a", "query CREATE TABLE b"]);
+    });
+}
+
+fn warnings() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        let mut connection = server.connect(&handle).await;
+        server.answers("INSERT", Answer::Done(1, 0, 3));
+        assert_eq!(connection.execute("INSERT", &[]).await.unwrap().warnings, 3);
+        let text = Value::from("Data 'secret' truncated");
+        let row = |level: &str, code| vec![Value::from(level), Value::UInt(code), text.clone()];
+        let rows = vec![row("Note", 1), row("Warning", 1265), row("Error", 1366), row("Warning", 1265)];
+        server.answers("SHOW WARNINGS", Answer::Rows(vec!["Level", "Code", "Message"], rows));
+        let warnings = connection.warnings().await.unwrap();
+        let fields: Vec<_> = warnings.iter().map(|warning| (warning.level, warning.code)).collect();
+        assert_eq!(fields[..3], [(WarningLevel::Note, 1), (WarningLevel::Warning, 1265), (WarningLevel::Error, 1366)]);
+        assert_eq!(warnings[1].message(), "Data 'secret' truncated");
+        assert!(!format!("{:?}", warnings).contains("secret"));
+        assert!(holds_laws(&warnings[1], &warnings[3], &warnings[2]));
+        assert!(holds_laws(&WarningLevel::Note, &WarningLevel::Note, &WarningLevel::Error));
+
+        // A row that is no warning ends the connection.
+        server.answers("SHOW WARNINGS", Answer::Rows(vec!["Level"], vec![vec![Value::from("Note")]]));
+        assert!(matches!(connection.warnings().await, Err(Error::Protocol(_))));
+        assert!(matches!(connection.ping().await, Err(Error::Closed)));
+    });
+}
+
+fn answer_timeout() {
+    run_on_runtime(|handle| async move {
+        for mode in [SslMode::Verified, SslMode::Disabled] {
+            let server = Server::new();
+            server.answers("SELECT SLEEP(9)", Answer::Silence);
+            let mut settings = Server::settings();
+            settings.ssl_mode = mode;
+            let mut connection = server.connect_with(&handle, settings).await;
+            connection.set_answer_timeout(Duration::from_millis(50));
+            assert!(matches!(connection.execute("SELECT SLEEP(9)", &[]).await, Err(Error::TimedOut)));
+            // The answer may still come, so nothing else may use the connection.
+            assert!(matches!(connection.execute("DO 1", &[]).await, Err(Error::Closed)));
+            assert!(!server.take_log().contains(&String::from("prepare DO 1")));
+        }
+    });
+}
+
+/// A reset leaves nothing of what was done, and sets the known state again.
+fn reset() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        let mut settings = Server::settings();
+        settings.answer_timeout = Duration::from_millis(50);
+        let mut connection = server.connect_with(&handle, settings).await;
+        connection.set_answer_timeout(Duration::MAX);
+        connection.execute("DO 1", &[]).await.unwrap();
+        server.take_log();
+        connection.reset().await.unwrap();
+        let known_state = format!("query {}", KNOWN_STATE);
+        assert_eq!(server.take_log(), ["reset", known_state.as_str(), "query SELECT DATABASE()"]);
+        // The server has forgotten the statement, so it is prepared again.
+        connection.execute("DO 1", &[]).await.unwrap();
+        assert_eq!(server.take_log(), ["prepare DO 1", "execute DO 1"]);
+        // The answer timeout is that of the settings again.
+        server.answers("DO 2", Answer::Silence);
+        assert!(matches!(connection.run_text("DO 2").await, Err(Error::TimedOut)));
+    });
+}
+
+fn changed_database() {
+    run_on_runtime(|handle| async move {
+        let server = Server::new();
+        let mut connection = server.connect(&handle).await;
+        connection.run_text("USE other").await.unwrap();
+        assert!(matches!(connection.reset().await, Err(Error::DatabaseChanged)));
+        assert!(matches!(connection.ping().await, Err(Error::Closed)));
+    });
+}
+
+fn close() {
+    run_on_runtime(|handle| async move {
+        for server in [Server::new(), Server::plain()] {
+            let mut settings = Server::settings();
+            settings.ssl_mode = SslMode::Preferred;
+            let connection = server.connect_with(&handle, settings.clone()).await;
+            connection.close().await;
+            wait_until(&handle, "the end of the connection", || server.standing() == 0).await;
+            assert_eq!(server.take_log(), ["quit", "end"]);
+            // One that only drops says nothing, and ends all the same.
+            drop(server.connect_with(&handle, settings).await);
+            wait_until(&handle, "the end of the connection", || server.standing() == 0).await;
+            assert_eq!(server.take_log(), ["end"]);
+        }
+    });
+}

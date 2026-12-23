@@ -1,0 +1,141 @@
+#![dialect(Rust)]
+
+//! What a client is told: where its server is, who logs in, how the connection is protected, and what it holds the
+//! server to.
+
+mod url;
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use rattlebell__tls_async::TrustAnchor;
+
+pub use url::SettingsError;
+
+/// The port MySQL and MariaDB listen on by default.
+const DEFAULT_PORT: u16 = 3306;
+
+/// One server with one login, and the bounds of a connection to it. `Settings::from_url` reads them from a URL, and
+/// `Settings::new` gives the defaults, whose fields a program then sets.
+///
+/// It holds the password, so it has no `Debug`, no comparison, and no `Hash`.
+#[derive(Clone)]
+pub struct Settings {
+    /// The name or the address of the server. Its certificate has to be for this name.
+    pub host: String,
+    /// The port of the server.
+    pub port: u16,
+    /// The user to log in as.
+    pub user: String,
+    /// The password of the user.
+    pub password: Password,
+    /// The database the statements run in, or `None` for none.
+    pub database: Option<String>,
+    /// Whether the connection is protected by TLS.
+    pub ssl_mode: SslMode,
+    /// Which certificates the server may prove itself with.
+    pub trust: Trust,
+    /// How the password goes to a server that asks for it over a connection without TLS.
+    pub server_key: ServerKey,
+    /// How long `Client::connect` may take in all: the lookup, the connection, TLS, the login, and the first
+    /// statements. `Duration::MAX` waits for ever.
+    pub connect_timeout: Duration,
+    /// How long the server may take for each packet of an answer, and to take each command. A connection that waited
+    /// longer is ended. `Duration::MAX` waits for ever. `Session::set_answer_timeout` changes it for one session.
+    pub answer_timeout: Duration,
+    /// How many prepared statements a connection keeps. The one that was not used for the longest time is closed for
+    /// the next one. With 0 it keeps one.
+    pub statement_cache: usize,
+    /// The most bytes of one packet in either direction, such as a row or a statement with its values.
+    pub max_packet_bytes: usize,
+    /// The most memory the rows of one call may take where they are collected, as by `Session::fetch_all`.
+    /// `Session::stream` holds one row at a time and has no such bound.
+    pub max_result_bytes: usize,
+}
+
+impl Settings {
+    /// The server `host` on the port 3306 with a login as `user`, which has no password and no database. TLS is
+    /// demanded, and the roots of the system judge the server. 10 seconds to connect, 60 for an answer, 100 prepared
+    /// statements, packets of 64 MiB, and collected results of 256 MiB.
+    pub fn new(host: &str, user: &str) -> Settings {
+        Settings {
+            host: String::from(host),
+            port: DEFAULT_PORT,
+            user: String::from(user),
+            password: Password::default(),
+            database: None,
+            ssl_mode: SslMode::Verified,
+            trust: Trust::System,
+            server_key: ServerKey::Unused,
+            connect_timeout: Duration::from_secs(10),
+            answer_timeout: Duration::from_secs(60),
+            statement_cache: 100,
+            max_packet_bytes: 64 * 1024 * 1024,
+            max_result_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+/// The password of an account. The empty one is that of an account without a password.
+///
+/// It holds a secret, so it has no `Debug`, no comparison, and no `Hash`.
+#[derive(Clone, Default)]
+pub struct Password(String);
+
+impl Password {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Password {
+    fn from(text: &str) -> Password {
+        Password(String::from(text))
+    }
+}
+
+impl From<String> for Password {
+    fn from(text: String) -> Password {
+        Password(text)
+    }
+}
+
+/// Whether a connection is protected by TLS. TLS always checks the chain of the certificate and its name; there is no
+/// mode without the check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SslMode {
+    /// No TLS. Whoever is on the way reads and changes what the connection carries, but for the password.
+    Disabled,
+    /// TLS where the server offers it, else none. Whoever is on the way can hide the offer, so this protects from
+    /// nobody who changes bytes. A server that offers TLS and does not prove itself is refused.
+    Preferred,
+    /// TLS alone. A server without it is refused.
+    Verified,
+}
+
+/// The roots a server proves itself by.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Trust {
+    /// Those this machine trusts, as `rattlebell__tls_async::read_system_roots` finds them.
+    System,
+    /// Those of a PEM file, such as the CA of your own servers.
+    File(PathBuf),
+    /// These.
+    Anchors(Vec<TrustAnchor>),
+}
+
+/// The RSA key a password is encrypted under for a server that asks for it without TLS, as `caching_sha2_password` does
+/// at the first login of an account since the start of the server. Over TLS it is not used.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ServerKey {
+    /// None: such a login is refused by `ConnectError::PasswordNeedsTls`.
+    Unused,
+    /// The one the server gives when asked. Whoever is on the way can give one of their own and read the password, so
+    /// use it only where nobody can be.
+    Asked,
+    /// The one of a PEM file, a copy of `public_key.pem` in the data directory of the server.
+    File(PathBuf),
+    /// The one of this PEM text.
+    Pem(String),
+}

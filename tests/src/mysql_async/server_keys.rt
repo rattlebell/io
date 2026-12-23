@@ -1,0 +1,3 @@
+//! The login by the public key of the server, over a connection without TLS.
+
+pub fn run() {}

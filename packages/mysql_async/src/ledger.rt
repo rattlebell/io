@@ -1,0 +1,148 @@
+#![dialect(Rust)]
+
+//! The books of a session, as decisions over values: which transaction is open, what a dropped guard left behind, and
+//! when that is paid.
+//!
+//! A guard cannot wait in its drop, so it writes a debt into the `Ledger`, and the session pays each debt before the
+//! next statement of a caller. A debt that was sent stands as the payment on its way until its answer was judged, since
+//! the future that sent it may be dropped too.
+
+use rattlebell__mysql::TransactionState;
+
+/// The error of a `ROLLBACK TO SAVEPOINT` whose savepoint is gone, as after a deadlock.
+const UNKNOWN_SAVEPOINT: u16 = 1305;
+
+/// What a session owes the server.
+pub struct Ledger {
+    transaction: Transaction,
+    /// The names of the locks to release.
+    locks: Vec<String>,
+    /// The debt whose command was sent and whose answer is due.
+    paying: Option<Debt>,
+}
+
+/// The transaction as the guards of the session tell it. A depth counts the savepoints: 0 is the transaction itself,
+/// and 1 the first savepoint in it.
+#[derive(Clone, Copy)]
+enum Transaction {
+    None,
+    /// The guard at `depth` is the innermost one.
+    Open { depth: u32 },
+    /// The guard at `depth` was dropped, and what came after it has to be taken back.
+    Owed { depth: u32 },
+}
+
+enum Debt {
+    Rollback { depth: u32 },
+    Release { lock: String },
+}
+
+/// Whether a statement may run, by what the server said about the transaction last.
+pub enum Verdict {
+    Runs,
+    /// The last statement failed, and an error does not tell whether the transaction survived it. A ping does.
+    AsksFirst,
+    /// The transaction of the guards has ended at the server, so the statement would run outside of it.
+    Lost,
+}
+
+impl Ledger {
+    /// The books of a session that owes nothing.
+    pub fn new() -> Ledger {
+        Ledger { transaction: Transaction::None, locks: Vec::new(), paying: None }
+    }
+
+    /// Notes that the command that opens a transaction was sent.
+    pub fn open_transaction(&mut self) {
+        self.transaction = Transaction::Open { depth: 0 };
+    }
+
+    /// Notes that the command that sets the savepoint at `depth` was sent.
+    pub fn open_savepoint(&mut self, depth: u32) {
+        self.transaction = Transaction::Open { depth };
+    }
+
+    /// Notes that the server kept what the guard at `depth` holds, so nothing is owed for it any more.
+    pub fn close(&mut self, depth: u32) {
+        self.transaction = below(depth);
+    }
+
+    /// Notes that all since the guard at `depth` has to be taken back. The outermost one counts.
+    pub fn owe_rollback(&mut self, depth: u32) {
+        self.transaction = match self.transaction {
+            Transaction::None => Transaction::None,
+            Transaction::Open { .. } => Transaction::Owed { depth },
+            Transaction::Owed { depth: owed } => Transaction::Owed { depth: owed.min(depth) },
+        };
+    }
+
+    /// Notes that `lock` has to be released.
+    pub fn owe_release(&mut self, lock: &str) {
+        self.locks.push(String::from(lock));
+    }
+
+    /// The command that pays the next debt, which is on its way from now on: the rollback first, so that nobody gets a
+    /// lock while the work under it is undone, then the locks, the last one first.
+    pub fn pay(&mut self) -> Option<String> {
+        let debt = match self.transaction {
+            Transaction::Owed { depth } => {
+                self.transaction = below(depth);
+                Debt::Rollback { depth }
+            }
+            Transaction::None | Transaction::Open { .. } => Debt::Release { lock: self.locks.pop()? },
+        };
+        let command = match &debt {
+            Debt::Rollback { depth: 0 } => String::from("ROLLBACK"),
+            Debt::Rollback { depth } => format!("ROLLBACK TO SAVEPOINT {}", savepoint_name(*depth)),
+            Debt::Release { lock } => format!("DO RELEASE_LOCK({})", text_literal(lock)),
+        };
+        self.paying = Some(debt);
+        Some(command)
+    }
+
+    /// Takes the end of an answer: `Ok` where the server did it, else the code of its error. It gives whether the
+    /// session can go on, which it cannot where a payment failed. The answer to anything else is no matter here.
+    pub fn judge_answer(&mut self, answer: Result<(), u16>) -> bool {
+        match (self.paying.take(), answer) {
+            (None, _) | (Some(_), Ok(())) => true,
+            // The savepoint went with its transaction, and what came after it with the savepoint.
+            (Some(Debt::Rollback { depth }), Err(code)) => depth > 0 && code == UNKNOWN_SAVEPOINT,
+            (Some(Debt::Release { .. }), Err(_)) => false,
+        }
+    }
+
+    /// Judges a statement by `told`, the state of the transaction as the server told it last.
+    pub fn judge_statement(&self, told: TransactionState) -> Verdict {
+        match (self.transaction, told) {
+            (Transaction::None, _) => Verdict::Runs,
+            (_, TransactionState::ReadWrite | TransactionState::ReadOnly) => Verdict::Runs,
+            (_, TransactionState::Unknown) => Verdict::AsksFirst,
+            (_, TransactionState::None) => Verdict::Lost,
+        }
+    }
+
+    /// Whether nothing is owed and no payment is on its way.
+    pub fn is_clear(&self) -> bool {
+        let owes_rollback = matches!(self.transaction, Transaction::Owed { .. });
+        !owes_rollback && self.locks.is_empty() && self.paying.is_none()
+    }
+}
+
+/// What is open once the guard at `depth` is gone.
+fn below(depth: u32) -> Transaction {
+    match depth.checked_sub(1) {
+        Some(depth) => Transaction::Open { depth },
+        None => Transaction::None,
+    }
+}
+
+/// The name of the savepoint at `depth`.
+pub fn savepoint_name(depth: u32) -> String {
+    format!("sp{}", depth)
+}
+
+/// `text` as a literal of a statement. It is written in hexadecimal digits, so nothing in it can end the literal.
+pub fn text_literal(text: &str) -> String {
+    let digits: String = text.bytes().map(|byte| format!("{:02x}", byte)).collect();
+    format!("_utf8mb4 x'{}'", digits)
+}
