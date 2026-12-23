@@ -1,0 +1,31 @@
+use std::net::SocketAddr;
+
+use rattlebell__net_async::order::alternate_families;
+
+pub fn run() {
+    // The family of the first address leads, each keeps its order, and the longer one ends the list.
+    assert_eq!(ordered(&["v4:1", "v4:2", "v4:3", "v6:1", "v6:2"]), ["v4:1", "v6:1", "v4:2", "v6:2", "v4:3"]);
+    assert_eq!(ordered(&["v6:1", "v6:2", "v4:1", "v4:2", "v4:3"]), ["v6:1", "v4:1", "v6:2", "v4:2", "v4:3"]);
+    assert_eq!(ordered(&["v4:1", "v6:1", "v6:2", "v6:3"]), ["v4:1", "v6:1", "v6:2", "v6:3"]);
+    // Families already in turns, one family alone, one address, and none.
+    assert_eq!(ordered(&["v6:1", "v4:1", "v6:2", "v4:2"]), ["v6:1", "v4:1", "v6:2", "v4:2"]);
+    assert_eq!(ordered(&["v4:2", "v4:1", "v4:3"]), ["v4:2", "v4:1", "v4:3"]);
+    assert_eq!(ordered(&["v6:1"]), ["v6:1"]);
+    assert_eq!(ordered(&[]), [""; 0]);
+}
+
+/// The order of addresses named by their family and a number.
+fn ordered(names: &[&str]) -> Vec<String> {
+    let addresses = names.iter().map(|name| address(name)).collect();
+    alternate_families(addresses).iter().map(name_of).collect()
+}
+
+fn address(name: &str) -> SocketAddr {
+    let (family, number) = name.split_once(':').unwrap();
+    let host = if family == "v6" { "[::1]" } else { "127.0.0.1" };
+    format!("{}:{}", host, number).parse().unwrap()
+}
+
+fn name_of(address: &SocketAddr) -> String {
+    format!("{}:{}", if address.is_ipv6() { "v6" } else { "v4" }, address.port())
+}

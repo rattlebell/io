@@ -1,0 +1,103 @@
+#![dialect(Rust)]
+
+//! How a client reaches a host: the lookup of its name, then attempts at its addresses that overlap, by RFC 8305.
+
+use std::future::{poll_fn, Future};
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::Poll;
+use std::time::Duration;
+
+use beasync::net::resolve;
+use beasync::time::timeout;
+use beasync::Handle;
+
+use crate::error::ConnectError;
+use crate::order::alternate_families;
+use crate::socket::Connector;
+
+/// How long an attempt runs alone before the next address joins it, the delay RFC 8305 recommends.
+const HEAD_START_MILLIS: u64 = 250;
+
+/// Connects to `port` of `host`, a name or an address, within `most`, which holds the lookup and every attempt.
+///
+/// Every address of the host is tried, as `connect_any` does. A name is looked up as `std` does it, in `/etc/hosts` and
+/// then by DNS, on a thread where that may block. A lookup that outlasts `most` ends on its thread by itself.
+#[unconfined]
+pub async fn connect<C: Connector>(
+    handle: &Handle,
+    connector: &C,
+    host: &str,
+    port: u16,
+    most: Duration,
+) -> Result<C::Socket, ConnectError> {
+    match timeout(handle, most, reach(handle, connector, host, port)).await {
+        Ok(result) => result,
+        Err(_) => Err(ConnectError::TimedOut),
+    }
+}
+
+#[unconfined]
+async fn reach<C: Connector>(
+    handle: &Handle,
+    connector: &C,
+    host: &str,
+    port: u16,
+) -> Result<C::Socket, ConnectError> {
+    let addresses = resolve(handle, host, port).await.map_err(ConnectError::Lookup)?;
+    connect_any(handle, connector, addresses).await.map_err(ConnectError::Refused)
+}
+
+/// Connects to the first of `addresses` that answers, or gives the error of each. It has no deadline of its own.
+///
+/// The attempts start one after another, the families in turns: the next one once an attempt failed, or after 250
+/// milliseconds beside those that still run. So an address that never answers does not use up the time of the others.
+/// The attempts that lost are dropped.
+#[unconfined]
+pub async fn connect_any<C: Connector>(
+    handle: &Handle,
+    connector: &C,
+    addresses: Vec<SocketAddr>,
+) -> Result<C::Socket, Vec<(SocketAddr, io::Error)>> {
+    let head_start = Duration::from_millis(HEAD_START_MILLIS);
+    let mut untried = alternate_families(addresses).into_iter().peekable();
+    let mut running = Vec::new();
+    let mut failures = Vec::new();
+    loop {
+        if let Some(address) = untried.next() {
+            running.push(Attempt { address, connecting: Box::pin(connector.connect(handle, address)) });
+        }
+        if running.is_empty() {
+            return Err(failures);
+        }
+        let ended = match untried.peek() {
+            Some(_) => timeout(handle, head_start, first_ended(&mut running)).await.ok(),
+            None => Some(first_ended(&mut running).await),
+        };
+        match ended {
+            Some((_, Ok(socket))) => return Ok(socket),
+            Some((address, Err(error))) => failures.push((address, error)),
+            None => {}
+        }
+    }
+}
+
+struct Attempt<F> {
+    address: SocketAddr,
+    connecting: Pin<Box<F>>,
+}
+
+/// Waits for the first attempt that ends, and takes it out.
+#[unconfined]
+async fn first_ended<F: Future>(running: &mut Vec<Attempt<F>>) -> (SocketAddr, F::Output) {
+    poll_fn(|context| {
+        for index in 0..running.len() {
+            if let Poll::Ready(output) = running[index].connecting.as_mut().poll(context) {
+                return Poll::Ready((running.remove(index).address, output));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}

@@ -14,9 +14,10 @@ use rattlebell__http_async::{
 };
 
 use super::harness::{
-    ask_once, bind, far_deadlines, get, path_of, post_chunked, run_on_runtime, with_deadlines, with_state,
-    within_patience, Client, DropWitness, GreedySocket, Listening, Running, SingleListener, Stream, Work, GET,
+    ask_once, far_deadlines, get, path_of, post_chunked, with_deadlines, with_state, Client, DropWitness, GreedySocket,
+    Listening, Running, SingleListener, Stream, Work, GET,
 };
+use crate::runtime::{bind, run_on_runtime, within_patience};
 
 const LAST_GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
 const UPGRADE: &[u8] = b"GET /upgrade HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n";

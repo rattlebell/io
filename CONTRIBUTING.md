@@ -15,6 +15,10 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
    **Differs:** a function that does IO, or calls one that does, is marked `#[unconfined]`, and no other is. The plain
    root keeps the rest of the crate confined, so the compiler itself holds a module without the mark to no IO. Every
    function of `beasync` counts as IO, a clone of a `Handle` too.
+
+   **Differs:** a trait here has methods that wait. Rattle makes a provided method final that is `async` or gives an
+   `impl` type, so one that an implementer may have to override gives a boxed future, as `Socket::flush` of `net_async`
+   does.
 2. **What needs no IO stands in modules of its own.** **Differs:** `fundamentals` has nothing else. The rules of a
    protocol, a limit, or a deadline take values and give values, and touch no socket, no clock, and no kernel, so a
    test reaches them without one. The part that does IO reads, asks them, and writes. They are public where a test needs
@@ -49,7 +53,9 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
    helper of each trait it derives instead.
 
    **Differs:** a test may open sockets, on the loopback interface alone, on a port the system picks. It waits for what
-   it expects and not for a time, and where a deadline is the thing tested, it sets a short one.
+   it expects and not for a time, and where a deadline is the thing tested, it sets a short one. `tests/src/runtime.rt`
+   holds the runtime, the port, and the patience of such a test, and `tests/src/memory.rt` two sockets in memory for one
+   that needs no kernel.
 8. **`proofs/Lib.antt` and nothing else of proofs.** **Differs:** safe code that calls the kernel or awaits a future
    leaves goals, so each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default
    tactic of Rattle try them. No function states a contract yet, as "State" in the README says, so no manifest has a
@@ -78,8 +84,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes:
   of `TcpListener::accept`. The log says "the MIR of" the crate "fails its type check". A program that names the same
   future is accepted. The cause is no fault of `beasync`: it takes a public `async fn` that awaits a private generic
   `async fn` with a closure behind an `FnMut` bound, and a second library that awaits the first. So a package that needs
-  sockets is generic over a trait of its own and brings a macro that implements the trait in the program of the caller.
-  For the same reason, no public `async fn` of a package here hands a closure of its own to a private generic
+  sockets is generic over the traits of `net_async`, whose macros implement them in the program of the caller. For the
+  same reason, no public `async fn` of a package here hands a closure of its own to a private generic
   `async fn`.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is

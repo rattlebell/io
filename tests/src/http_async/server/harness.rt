@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use beasync::net::{TcpListener, TcpStream};
+use beasync::net::TcpStream;
 use beasync::sync::{channel, oneshot, Semaphore};
-use beasync::time::timeout;
 use beasync::{Handle, JoinHandle};
 use rattlebell__http_async::{serve, Answer, Deadlines, Incoming, Listener, Request, Settings, Socket, Target};
+
+use crate::runtime::{bind, within_patience, PATIENCE_SECONDS};
 
 rattlebell__http_async::beasync_sockets!(Listening, Stream);
 
@@ -30,24 +31,6 @@ pub fn post(path: &str, body: &[u8]) -> Vec<u8> {
 /// A request with `coded` behind its head as it is, whether or not that is a whole chunked body.
 pub fn post_chunked(path: &str, coded: &str) -> Vec<u8> {
     format!("POST {} HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n{}", path, coded).into_bytes()
-}
-
-/// How long a test waits for anything before it counts as hung.
-const PATIENCE_SECONDS: u64 = 20;
-
-/// Runs `test` on a runtime of its own.
-pub fn run_on_runtime<T, F>(test: T)
-where
-    T: FnOnce(Handle) -> F,
-    F: Future<Output = ()>,
-{
-    let runtime = beasync::Runtime::new().unwrap();
-    beasync::block_on(test(runtime.handle().clone()));
-}
-
-/// How long nothing has to happen before it counts as held back.
-pub fn a_while() -> Duration {
-    Duration::from_millis(100)
 }
 
 /// A handler that gets a clone of `state` with each request.
@@ -70,24 +53,10 @@ pub fn with_deadlines(deadlines: Deadlines) -> Settings {
     Settings { deadlines, ..Settings::default() }
 }
 
-/// A listener on a free port of the loopback interface.
-pub fn bind(handle: &Handle) -> (TcpListener, SocketAddr) {
-    let listener = TcpListener::bind(handle, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
-    let address = listener.local_addr().unwrap();
-    (listener, address)
-}
-
 pub fn path_of<B>(request: &Request<B>) -> &str {
     match &request.target {
         Target::Path { path, .. } => path,
         Target::Server => "*",
-    }
-}
-
-pub async fn within_patience<F: Future>(handle: &Handle, awaited: &str, future: F) -> F::Output {
-    match timeout(handle, Duration::from_secs(PATIENCE_SECONDS), future).await {
-        Ok(output) => output,
-        Err(_) => panic!("{} did not come", awaited),
     }
 }
 
