@@ -1,0 +1,63 @@
+//! The server of `rattlebell__http_async` on a port of the loopback interface, and the raw end of a connection to it.
+
+use std::future::Future;
+use std::io;
+use std::net::{Shutdown, SocketAddr};
+
+use beasync::net::TcpStream;
+use beasync::sync::oneshot;
+use beasync::{Handle, JoinHandle};
+use rattlebell__http_async::{serve, Answer, Incoming, Request, Settings};
+
+use crate::peer::Peer;
+use crate::runtime::{bind, within_patience};
+
+rattlebell__http_async::beasync_sockets!(Listening, Stream);
+
+/// A server that runs until `stop`, or until its runtime ends.
+pub struct Running {
+    pub address: SocketAddr,
+    handle: Handle,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<io::Result<()>>,
+}
+
+impl Running {
+    pub fn start<H, F>(handle: &Handle, settings: Settings, handler: H) -> Running
+    where
+        H: Fn(Request<Incoming>) -> F + Send + Sync + 'static,
+        F: Future + Send + 'static,
+        F::Output: Into<Answer<Stream>>,
+    {
+        let (listener, address) = bind(handle);
+        let (stop, stopped) = oneshot::channel();
+        let of_server = handle.clone();
+        let task = handle.spawn(async move {
+            serve(&of_server, settings, Listening(listener), handler, stopped).await
+        });
+        Running { address, handle: handle.clone(), stop, task }
+    }
+
+    /// Asks the server to stop, and gives the future that ends with it.
+    pub fn stop(self) -> impl Future<Output = io::Result<()>> {
+        let Running { handle, stop, task, .. } = self;
+        let _ = stop.send(());
+        async move { within_patience(&handle, "the end of the server", task).await.unwrap() }
+    }
+
+    pub async fn connect(&self) -> Peer<Stream> {
+        Peer::connect(&self.handle, self.address).await
+    }
+}
+
+impl Peer<Stream> {
+    pub async fn connect(handle: &Handle, address: SocketAddr) -> Peer<Stream> {
+        let stream = within_patience(handle, "a connection", TcpStream::connect(handle, address)).await.unwrap();
+        Peer::over(handle, Stream(stream))
+    }
+
+    /// Ends the side of the test. The other one reads to its end, and can still answer.
+    pub fn end_sending(&self) {
+        self.stream.0.shutdown(Shutdown::Write).unwrap();
+    }
+}

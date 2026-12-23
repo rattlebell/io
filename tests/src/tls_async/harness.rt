@@ -7,10 +7,10 @@ use rattlebell__net_async::Socket;
 use rattlebell__tls_async::pem::parse_roots;
 use rattlebell__tls_async::{connect, ClientConfig, HandshakeError, ServerName, TlsStream};
 
-use super::certificates::ROOT;
-use super::server::{Refusal, Script, Server};
+use crate::certificates::ROOT;
 use crate::memory::{pair, MemorySocket};
 use crate::runtime::{patience, poll_once, within_patience};
+use crate::tls_server::{Refusal, Script, Server};
 
 /// Room for a whole flight, so that no side waits for the other to read.
 pub const ROOMY: usize = 1 << 16;

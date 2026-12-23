@@ -5,7 +5,7 @@ use rattlebell__http_client_async::{
     Settings, UrlPart, Value,
 };
 
-use crate::http_client_async::exchange::answered;
+use super::fake::answered;
 use crate::runtime::run_on_runtime;
 
 const URL: &str = "http://shop.example/basket";
@@ -164,7 +164,16 @@ fn the_first_fault_wins() {
         // The URL before any call, and its own offset also with a query behind it.
         let error = fault_of(client.get("http://shop.example/a b").with_bearer("a b").with_query("a", "1")).await;
         assert!(matches!(error, Error::Url { part: UrlPart::Path, offset: 21 }), "{:?}", error);
+        for url in ["ftp://shop.example/", "/basket"] {
+            let error = fault_of(client.get(url)).await;
+            assert!(matches!(error, Error::Request(RequestError::UnsupportedScheme)), "{}: {:?}", url, error);
+        }
 
+        // A later part that holds does not mend it.
+        let broken = client.get(URL).with_header("a", "b\r\nc: d").with_header("bad name", "e").with_header("f", "g");
+        let error = fault_of(broken).await;
+        let expected = RequestError::InvalidHeaderValue { name: String::from("a") };
+        assert!(matches!(&error, Error::Request(fault) if *fault == expected), "{:?}", error);
         let error = fault_of(client.get(URL).with_bearer("a b").with_header("bad name", "a")).await;
         assert!(matches!(error, Error::Authorization(AuthorizationError::InvalidToken)), "{:?}", error);
         let error = fault_of(client.get(URL).with_basic("a:b", "c").with_bearer("d")).await;

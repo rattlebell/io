@@ -1,25 +1,23 @@
-//! A server on a port of the loopback interface, and a client that writes raw bytes, so that a test can break the
-//! protocol where it likes. The client reads responses with a parser of its own, apart from the package.
+//! What the tests of the server share: requests, handlers, listeners and sockets that follow a script, and a client
+//! that reads responses with a parser of its own, apart from the package.
 
 use std::future::{pending, Future};
 use std::io;
-use std::net::{Shutdown, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use beasync::net::TcpStream;
 use beasync::sync::{channel, oneshot, Semaphore};
 use beasync::time::sleep;
 use beasync::{Handle, JoinHandle};
 use rattlebell__http_async::{
     serve, Answer, Body, Deadlines, Headers, Incoming, Listener, Request, Response, Settings, Socket, Status, Target,
 };
-use rattlebell__net_async::write_all;
 
-use crate::runtime::{bind, patience, read_more, within_patience};
-
-rattlebell__http_async::beasync_sockets!(Listening, Stream);
+use crate::http_server::Stream;
+use crate::peer::Peer;
+use crate::runtime::{patience, within_patience};
 
 pub const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
 /// The same, behind which the server ends the connection.
@@ -246,42 +244,6 @@ impl Socket for GreedySocket {
     }
 }
 
-/// A server that runs until `stop`, or until its runtime ends.
-pub struct Running {
-    pub address: SocketAddr,
-    handle: Handle,
-    stop: oneshot::Sender<()>,
-    task: JoinHandle<io::Result<()>>,
-}
-
-impl Running {
-    pub fn start<H, F>(handle: &Handle, settings: Settings, handler: H) -> Running
-    where
-        H: Fn(Request<Incoming>) -> F + Send + Sync + 'static,
-        F: Future + Send + 'static,
-        F::Output: Into<Answer<Stream>>,
-    {
-        let (listener, address) = bind(handle);
-        let (stop, stopped) = oneshot::channel();
-        let of_server = handle.clone();
-        let task = handle.spawn(async move {
-            serve(&of_server, settings, Listening(listener), handler, stopped).await
-        });
-        Running { address, handle: handle.clone(), stop, task }
-    }
-
-    /// Asks the server to stop, and gives the future that ends with it.
-    pub fn stop(self) -> impl Future<Output = io::Result<()>> {
-        let Running { handle, stop, task, .. } = self;
-        let _ = stop.send(());
-        async move { within_patience(&handle, "the end of the server", task).await.unwrap() }
-    }
-
-    pub async fn connect(&self) -> Client {
-        Client::connect(&self.handle, self.address).await
-    }
-}
-
 /// Sends `request` on a connection of its own, and gives all bytes up to the end of the connection.
 pub async fn ask_once(handle: &Handle, address: SocketAddr, request: &[u8]) -> Vec<u8> {
     let mut client = Client::connect(handle, address).await;
@@ -310,71 +272,26 @@ impl Reply {
     }
 }
 
-pub struct Client<S = Stream> {
-    handle: Handle,
-    pub stream: S,
-    unread: Vec<u8>,
-}
+/// The end of the client, which a test of the server holds.
+pub type Client<S = Stream> = Peer<S>;
 
-impl Client<Stream> {
-    pub async fn connect(handle: &Handle, address: SocketAddr) -> Client {
-        let stream = within_patience(handle, "a connection", TcpStream::connect(handle, address)).await.unwrap();
-        Client::over(handle, Stream(stream))
-    }
-
-    /// Ends the side of the client. The server reads to its end, and can still answer.
-    pub fn end_sending(&self) {
-        self.stream.0.shutdown(Shutdown::Write).unwrap();
-    }
-}
-
-impl<S: Socket> Client<S> {
-    pub fn over(handle: &Handle, stream: S) -> Client<S> {
-        Client { handle: handle.clone(), stream, unread: Vec::new() }
-    }
-
-    pub async fn send(&self, bytes: &[u8]) {
-        within_patience(&self.handle, "room to send", write_all(&self.stream, bytes)).await.unwrap();
-    }
-
+impl<S: Socket> Peer<S> {
     /// Sends `request` and expects a 200 with `body`, behind which the connection stands at the start of a request.
-    pub async fn expect_ok(&mut self, request: &[u8], body: &[u8]) {
+    pub(super) async fn expect_ok(&mut self, request: &[u8], body: &[u8]) {
         self.send(request).await;
         let reply = self.read_reply(false).await;
         assert_eq!((reply.code, reply.body.as_slice()), (200, body));
     }
 
-    /// Reads one byte and leaves the others in the socket, whose closing then resets the connection.
-    pub async fn read_one_byte(&self) {
-        let mut buffer = [0; 1];
-        assert_eq!(within_patience(&self.handle, "a byte", self.stream.read(&mut buffer)).await.unwrap(), 1);
-    }
-
-    /// The bytes up to the end of the connection. A reset counts as the end.
-    pub async fn read_to_end(&mut self) -> Vec<u8> {
-        while self.read_more().await {}
-        std::mem::take(&mut self.unread)
-    }
-
-    /// The bytes up to and with the first `end`.
-    pub async fn read_until(&mut self, end: &[u8]) -> Vec<u8> {
-        loop {
-            if let Some(start) = self.unread.windows(end.len()).position(|window| window == end) {
-                return self.take(start + end.len());
-            }
-            self.expect_more().await;
-        }
-    }
-
     /// Expects a 200 whose body is `x` for `length` times, and then the end of the connection. It takes the first
     /// `steadily` bytes of the answer no faster than `per_millisecond`, and the rest at once. After a pause it catches
     /// up.
-    pub async fn expect_steadily(&mut self, length: usize, steadily: usize, per_millisecond: usize) {
+    pub(super) async fn expect_steadily(&mut self, length: usize, steadily: usize, per_millisecond: usize) {
         let start = Instant::now();
-        while self.unread.len() < steadily {
+        loop {
             let due = start.elapsed().as_millis() as usize * per_millisecond;
-            while self.unread.len() < due.min(steadily) {
-                self.expect_more().await;
+            if self.read_ahead(due.min(steadily)).await >= steadily {
+                break;
             }
             sleep(&self.handle, Duration::from_millis(5)).await;
         }
@@ -385,7 +302,7 @@ impl<S: Socket> Client<S> {
     }
 
     /// The next response with its body. `to_head` tells that the request was a `HEAD`, whose response has none.
-    pub async fn read_reply(&mut self, to_head: bool) -> Reply {
+    pub(super) async fn read_reply(&mut self, to_head: bool) -> Reply {
         let head = String::from_utf8(self.read_until(b"\r\n\r\n").await).unwrap();
         let mut lines = head.split("\r\n");
         let status_line = lines.next().unwrap();
@@ -399,11 +316,7 @@ impl<S: Socket> Client<S> {
         if reply.header("transfer-encoding") == Some("chunked") {
             self.read_chunks(&mut reply).await;
         } else if let Some(length) = reply.header("content-length") {
-            let length: usize = length.parse().unwrap();
-            while self.unread.len() < length {
-                self.expect_more().await;
-            }
-            reply.body = self.take(length);
+            reply.body = self.read_exactly(length.parse().unwrap()).await;
         } else {
             reply.body = self.read_to_end().await;
         }
@@ -417,11 +330,8 @@ impl<S: Socket> Client<S> {
             if size == 0 {
                 break;
             }
-            while self.unread.len() < size + 2 {
-                self.expect_more().await;
-            }
-            reply.body.extend_from_slice(&self.take(size));
-            assert_eq!(self.take(2), b"\r\n");
+            reply.body.extend_from_slice(&self.read_exactly(size).await);
+            assert_eq!(self.read_exactly(2).await, b"\r\n");
         }
         let mut lines = Vec::new();
         loop {
@@ -432,19 +342,6 @@ impl<S: Socket> Client<S> {
             lines.push(line.trim_end().to_string());
         }
         reply.trailers = parse_headers(lines.iter().map(|line| line.as_str()));
-    }
-
-    fn take(&mut self, count: usize) -> Vec<u8> {
-        self.unread.drain(..count).collect()
-    }
-
-    async fn expect_more(&mut self) {
-        assert!(self.read_more().await, "the connection ended after {:?}", String::from_utf8_lossy(&self.unread));
-    }
-
-    /// Whether more bytes came before the end of the connection. A reset counts as the end.
-    async fn read_more(&mut self) -> bool {
-        read_more(&self.handle, &self.stream, &mut self.unread).await.unwrap_or(0) > 0
     }
 }
 

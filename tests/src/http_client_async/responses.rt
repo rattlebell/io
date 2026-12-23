@@ -3,7 +3,7 @@
 use beasync::Handle;
 use rattlebell__http_client_async::{BodyError, Reply, Response, Settings, Value};
 
-use crate::http_client_async::exchange::answered;
+use super::fake::answered;
 use crate::runtime::run_on_runtime;
 
 pub fn run() {

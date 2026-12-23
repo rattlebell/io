@@ -1,7 +1,7 @@
 mod deadlines;
 mod exchanges;
 mod flushing;
-pub mod harness;
+mod harness;
 mod refusals;
 mod stopping;
 

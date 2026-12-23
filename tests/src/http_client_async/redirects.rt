@@ -5,7 +5,7 @@ use rattlebell__http_client_async::{
     Body, Client, Error, Fake, Method, Reach, RedirectError, RedirectPolicy, Reply, RequestBuilder, Sent, Settings,
 };
 
-use crate::http_client_async::exchange::answered;
+use super::fake::{answered, client_of};
 use crate::runtime::run_on_runtime;
 
 const START: &str = "https://shop.example/a/start?id=7";
@@ -26,9 +26,7 @@ pub fn run() {
 /// A client over a fake that answers the first request with `reply`, and each later one with a 200.
 fn redirected(handle: &Handle, settings: Settings, reply: Reply) -> (Client, Fake) {
     let start = rattlebell__url::parse(START).unwrap();
-    let fake = Fake::new(move |sent: Sent| if sent.url == start { reply.clone() } else { Reply::new(200) });
-    let client = Client::fake(handle, settings, &fake).unwrap();
-    (client, fake)
+    client_of(handle, settings, move |sent| if sent.url == start { reply.clone() } else { Reply::new(200) })
 }
 
 fn to(status: u16, location: &str) -> Reply {
@@ -88,12 +86,11 @@ fn locations() {
 
 fn the_url_of_the_response() {
     run_on_runtime(|handle| async move {
-        let fake = Fake::new(|sent: Sent| match sent.url.path() {
+        let (client, _) = client_of(&handle, Settings::default(), |sent| match sent.url.path() {
             "/one" => to(302, "/two").with_body("a body nobody reads"),
             "/two" => to(307, "/three"),
             _ => Reply::new(200).with_body("here"),
         });
-        let client = Client::fake(&handle, Settings::default(), &fake).unwrap();
         let mut response = client.get("http://shop.example/one#part").send().await.unwrap();
         assert_eq!(response.url().to_string(), "http://shop.example/three#part");
         assert_eq!(response.bytes(10).await.unwrap(), b"here");
@@ -152,12 +149,12 @@ fn credentials_stay_with_their_origin() {
         }
 
         // What another origin dropped does not come back on the way home.
-        let fake = Fake::new(|sent: Sent| match (sent.url.host_str(), sent.url.path()) {
+        let answer = |sent: Sent| match (sent.url.host_str(), sent.url.path()) {
             (Some("shop.example"), "/a/start") => to(302, "https://other.example/"),
             (Some("other.example"), _) => to(302, "https://shop.example/home"),
             _ => Reply::new(200),
-        });
-        let client = Client::fake(&handle, Settings::default(), &fake).unwrap();
+        };
+        let (client, fake) = client_of(&handle, Settings::default(), answer);
         with_credentials(&client).send().await.unwrap();
         assert_eq!(fake.sent().len(), 3);
         assert!(fake.sent()[2].headers.get("authorization").is_none());

@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use rattlebell__http_client_async::{
-    Aborted, BodyError, Deadlines, Error, Limits, Phase, Reach, Reply, ResponseError, RetryPolicy, SettingsError, Trust,
-    UrlPart,
+    Aborted, BodyError, Deadlines, Error, Headers, Limits, Method, Phase, Reach, Reply, ResponseError, RetryPolicy,
+    Sent, SettingsError, Trust, UrlPart,
 };
 
 use crate::lawful;
@@ -46,6 +46,13 @@ fn lawful_traits() {
     assert!(lawful::holds_laws(&BodyError::Lost, &BodyError::Lost, &BodyError::NotText));
     assert!(lawful::holds_laws(&Reply::new(200), &Reply::new(200), &Reply::new(200).with_body("a")));
     assert!(lawful::holds_laws(&Reply::lost(), &Reply::lost(), &Reply::silent()));
+    let sent = |body: &str| Sent {
+        method: Method::Post,
+        url: rattlebell__url::parse("http://shop.example/").unwrap(),
+        headers: Headers::default(),
+        body: Vec::from(body),
+    };
+    assert!(lawful::holds_laws(&sent("a"), &sent("a"), &sent("b")));
     assert!(lawful::is_same(&Aborted, &Aborted));
     assert!(lawful::hashes_alike(&Aborted, &Aborted));
 }

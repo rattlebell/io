@@ -11,8 +11,8 @@ use rattlebell__http_client_async::{
     Body, BodyError, Client, ConnectError, Deadlines, Error, Phase, RequestBuilder, ResponseError, Settings,
 };
 
-use super::connector::{answer, dialing, expect_close, greet, open, plain, Connecting, Peer, HELD, HELLO, URL};
-use crate::http_async::server::harness::Running;
+use super::connector::{answer, dialing, expect_close, greet, open, open_to, plain, Connecting, Peer, HELD, HELLO, URL};
+use crate::http_server::Running;
 use crate::runtime::{bind, poll_once, read_more, run_on_runtime, within_patience};
 
 /// The first part of a response of ten bytes.
@@ -30,6 +30,7 @@ pub fn run() {
     run_on_runtime(one_connection_at_a_time);
     run_on_runtime(limits_of_what_lies_idle);
     run_on_runtime(one_origin);
+    run_on_runtime(origin_asked_longest_ago);
     run_on_runtime(connection_that_ended_while_idle);
     run_on_runtime(stale_connection);
     run_on_runtime(stale_connection_beside_another);
@@ -241,6 +242,20 @@ async fn one_origin(handle: Handle) {
     .await;
     assert!(response.unwrap().is_success());
     expect_close(&mut peer).await;
+}
+
+/// The origin that leaves for a third one is not the one that came first, which was asked again since.
+async fn origin_asked_longest_ago(handle: Handle) {
+    let mut settings = plain();
+    settings.limits.origins = 2;
+    let (client, arrivals) = dialing(&handle, settings);
+    let mut first = open(&client, &arrivals).await;
+    let mut second = open_to(&client, &arrivals, "http://192.0.2.1:81/").await;
+    greet(&client, &mut first).await;
+    let _third = open_to(&client, &arrivals, "http://192.0.2.1:82/").await;
+    expect_close(&mut second).await;
+    greet(&client, &mut first).await;
+    arrivals.expect_none();
 }
 
 /// The client sees that the server has closed the connection before it sends anything, so a POST goes through too.
@@ -490,11 +505,7 @@ async fn close_waits_for_an_origin_that_left(handle: Handle) {
     let mut peer = open(&client, &arrivals).await;
     let (response, _) = join(client.get(URL).send(), answer(&mut peer, HALF)).await;
     let mut response = response.unwrap();
-    let (other, _) = join(client.get("http://192.0.2.1:81/").send(), async {
-        answer(&mut arrivals.next().await, HELLO).await
-    })
-    .await;
-    assert_eq!(other.unwrap().bytes(5).await.unwrap(), b"hello");
+    open_to(&client, &arrivals, "http://192.0.2.1:81/").await;
 
     assert!(poll_once(client.close()).await.is_none());
     assert!(poll_once(client.close()).await.is_none());

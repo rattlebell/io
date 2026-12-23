@@ -9,10 +9,10 @@ use rattlebell__tls_async::pem::parse_roots;
 use rattlebell__tls_async::read_system_roots;
 
 use super::connector::{answer, dialing, plain, Arrivals, Connecting, HELLO};
+use crate::certificates::{ROOT, STRANGER};
 use crate::memory::MemorySocket;
 use crate::runtime::run_on_runtime;
-use crate::tls_async::certificates::{ROOT, STRANGER};
-use crate::tls_async::server::{find_extension, Script, Server, ALERT, APPLICATION_DATA};
+use crate::tls_server::{find_extension, Script, Server, ALERT, APPLICATION_DATA};
 
 const URL: &str = "https://server.example/";
 

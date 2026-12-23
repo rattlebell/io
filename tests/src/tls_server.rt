@@ -13,7 +13,7 @@ use rattlebell__sha2::{Digest, Sha512};
 use rattlebell__tls_keys::{CipherSuite, HandshakeKeys, TrafficKeys, Transcript, TAG_LEN};
 use rattlebell__x25519::{PrivateKey, PublicKey};
 
-use super::certificates::{EXPIRED, KEY, SERVER};
+use crate::certificates::{EXPIRED, KEY, SERVER};
 use crate::memory::MemorySocket;
 
 pub const CHANGE_CIPHER_SPEC: u8 = 20;
