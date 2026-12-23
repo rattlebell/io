@@ -1,0 +1,28 @@
+#![dialect(Rattle)]
+
+//! Generic helpers under the lawful bounds of Rattle: a call compiles only for a type whose traits are
+//! lawful, not only loose. The rule on tests in CONTRIBUTING.md says which of them a test module calls.
+
+use std::cmp::Ordering;
+use std::hash::{hash_one, Hash};
+
+/// Whether `lesser` equals `lesser_again`, built alike, and orders before `greater`. The laws of the
+/// traits give the rest: the first two hash alike, and `lesser` is not `greater`.
+pub fn holds_laws<T: Ord + Hash>(lesser: &T, lesser_again: &T, greater: &T) -> bool {
+    is_same(lesser, lesser_again) && is_less(lesser, greater)
+}
+
+/// Whether `left` orders before `right` under the lawful `Ord`.
+pub fn is_less<T: Ord>(left: &T, right: &T) -> bool {
+    matches!(Ord::cmp(left, right), Ordering::Less)
+}
+
+/// Whether `left` equals `right` under the lawful `Eq`.
+pub fn is_same<T: Eq>(left: &T, right: &T) -> bool {
+    PartialEq::eq(left, right)
+}
+
+/// Whether `left` and `right` hash alike under the lawful `Hash`.
+pub fn hashes_alike<T: Hash>(left: &T, right: &T) -> bool {
+    hash_one(left) == hash_one(right)
+}
