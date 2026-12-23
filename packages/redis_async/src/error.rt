@@ -187,8 +187,8 @@ pub enum Cause {
     Protocol(ProtocolError),
     /// The server refused `EXEC` and left the transaction open, as Redis before 6.0.6 does while it loads its data.
     TransactionOpen,
-    /// An earlier call on the same `Watching` was dropped or failed before its answer came, so the connection is of no
-    /// more use.
+    /// An earlier call on the same `Watching` was dropped or failed before its answer came, or the server answered it
+    /// without taking all of it, so the connection is of no more use.
     Abandoned,
 }
 
@@ -200,7 +200,7 @@ impl fmt::Display for Cause {
             Cause::Socket(kind) => write!(f, "the socket failed: {}", kind),
             Cause::Protocol(error) => write!(f, "the server broke the protocol: {}", error),
             Cause::TransactionOpen => write!(f, "the server left a transaction open"),
-            Cause::Abandoned => write!(f, "an earlier call on the connection got no answer"),
+            Cause::Abandoned => write!(f, "an earlier call on the connection did not come to its end"),
         }
     }
 }

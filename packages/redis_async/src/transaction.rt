@@ -35,7 +35,7 @@ impl Client {
         let calls = batch.calls();
         check_together(&calls.calls)?;
         let mut lent = self.core.lend().await?;
-        match execute(lent.as_mut(), &batch, &calls, self.core.settings.deadlines.answer).await? {
+        match execute_batch(lent.as_mut(), &batch, &calls, self.core.settings.deadlines.answer).await? {
             Executed::Done(answers) => Ok(answers),
             // Nothing is watched, so no server says this.
             Executed::Conflict => Err(Error::Answer(AnswerError::Unexpected { expected: "the answers of a transaction" })),
@@ -93,7 +93,7 @@ impl Watching {
     pub async fn execute<B: Batch>(mut self, batch: B) -> Result<Executed<B::Answers>, Error> {
         let calls = batch.calls();
         check_together(&calls.calls)?;
-        execute(self.lent.as_mut(), &batch, &calls, self.answer_deadline).await
+        execute_batch(self.lent.as_mut(), &batch, &calls, self.answer_deadline).await
     }
 
     /// Gives the keys up without a transaction, and the connection back to the pool. Dropping the `Watching` does so
@@ -116,7 +116,7 @@ impl Watching {
 }
 
 #[unconfined]
-async fn execute<B: Batch>(
+async fn execute_batch<B: Batch>(
     lent: &mut dyn Lent,
     batch: &B,
     calls: &Calls,
