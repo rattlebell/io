@@ -1,0 +1,26 @@
+#![dialect(Rust)]
+
+use crate::error::SourceError;
+
+/// What a system call of Linux answers when a signal came before it did anything (`-EINTR`).
+const INTERRUPTED: isize = -4;
+
+/// The count of bytes a call of `getrandom` wrote, read from its answer: that count, or a negated error number.
+///
+/// An interrupted call wrote none, and the caller asks again, as after a call that wrote a part. Any other error is
+/// `SourceError::Failed`. An answer of 0 is `SourceError::NothingWritten`, since `fill` never asks for no bytes, so a
+/// kernel that makes no progress leaves no one in a loop.
+///
+/// `fill` hands each answer of the kernel to it. It is public so that a test reaches the answers no kernel gives on
+/// demand.
+pub fn bytes_written(answer: isize) -> Result<usize, SourceError> {
+    let size = answer.unsigned_abs();
+    if answer > 0 || answer == INTERRUPTED {
+        return Ok(if answer > 0 { size } else { 0 });
+    }
+    if size == 0 {
+        return Err(SourceError::NothingWritten);
+    }
+    // Linux keeps its error numbers below 4096.
+    Err(SourceError::Failed { code: i32::try_from(size).unwrap_or(i32::MAX) })
+}
