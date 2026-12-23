@@ -121,12 +121,18 @@ impl Task {
     /// Each batch that finds no connection opens one.
     #[unconfined]
     async fn run(self) {
-        while let Some(envelope) = self.next_envelope().await {
+        let mut unsent = None;
+        loop {
+            let next = match unsent.take() {
+                Some(envelope) => Some(envelope),
+                None => self.next_envelope().await,
+            };
+            let Some(envelope) = next else { return };
             if envelope.answer.is_closed() {
                 continue;
             }
             match self.dialer.open().await {
-                Ok(link) => self.serve(&link, envelope).await,
+                Ok(link) => unsent = self.serve(&link, envelope).await,
                 Err(why) => {
                     let _ = envelope.answer.send(Err(Error::Unreachable(why)));
                 }
@@ -144,11 +150,12 @@ impl Task {
     }
 
     /// Runs one connection to its end, from `first` on. Whoever still waits for an answer then learns that its fate is
-    /// unknown.
+    /// unknown. What it gives back came in and was not sent.
     #[unconfined]
-    async fn serve(&self, link: &Link, first: Envelope) {
+    async fn serve(&self, link: &Link, first: Envelope) -> Option<Envelope> {
+        let mut arrived = Some(first);
         let mut outstanding = Outstanding::new();
-        let ended = match race(link.write_on(), self.converse(link, first, &mut outstanding)).await {
+        let ended = match race(link.write_on(), self.converse(link, &mut arrived, &mut outstanding)).await {
             Either::First(cause) => Err(cause),
             Either::Second(ended) => ended,
         };
@@ -161,23 +168,26 @@ impl Task {
                 }
             }
         }
+        arrived
     }
 
-    /// Sends what comes in and hands out the answers, until no more comes in and all is answered, or the connection
-    /// fails.
+    /// Sends what is in `arrived` and what comes in after it, and hands out the answers, until no more comes in and all
+    /// is answered, or the connection fails.
     #[unconfined]
     async fn converse(
         &self,
         link: &Link,
-        first: Envelope,
+        arrived: &mut Option<Envelope>,
         outstanding: &mut Outstanding<oneshot::Sender<Answer>>,
     ) -> Result<(), Cause> {
         let mut buffer = new_buffer();
-        let mut arrived = Some(first);
         let mut is_ending = false;
         loop {
-            if let Some(envelope) = arrived.take() {
-                envelope.send(link, outstanding)?;
+            // Behind bytes the server does not take, a batch stays unsent, and its caller can still take it back.
+            if link.is_idle() {
+                if let Some(envelope) = arrived.take() {
+                    envelope.send(link, outstanding)?;
+                }
             }
             if is_ending && outstanding.len() == 0 {
                 return Ok(());
@@ -186,15 +196,24 @@ impl Task {
             if left.is_zero() {
                 return Err(Cause::TimedOut);
             }
+            let is_blocked = arrived.is_some();
             let is_full = outstanding.len() >= UNANSWERED_MOST;
             let arriving = async {
-                if is_ending || is_full { pending().await } else { self.next_envelope().await }
+                if is_blocked {
+                    link.until_idle().await;
+                    Arrival::Room
+                } else if is_ending || is_full {
+                    pending().await
+                } else {
+                    self.next_envelope().await.map_or(Arrival::End, Arrival::Batch)
+                }
             };
             // What comes in goes first, so that what many tasks send at once leaves in one write.
             match race(race(sleep(&self.handle, left), arriving), link.next_event(&mut buffer)).await {
                 Either::First(Either::First(())) => return Err(Cause::TimedOut),
-                Either::First(Either::Second(Some(envelope))) => arrived = Some(envelope),
-                Either::First(Either::Second(None)) => is_ending = true,
+                Either::First(Either::Second(Arrival::Room)) => {}
+                Either::First(Either::Second(Arrival::Batch(envelope))) => *arrived = Some(envelope),
+                Either::First(Either::Second(Arrival::End)) => is_ending = true,
                 Either::Second(Ok(Event::Reply { request, reply })) => {
                     if let Some((answer, replies)) = outstanding.settle(request, reply) {
                         let _ = answer.send(Ok(replies));
@@ -212,6 +231,15 @@ impl Task {
             }
         }
     }
+}
+
+/// What the task learns on the side of the callers.
+enum Arrival {
+    /// The write that held the batch back has ended.
+    Room,
+    Batch(Envelope),
+    /// No more batches come.
+    End,
 }
 
 impl Envelope {

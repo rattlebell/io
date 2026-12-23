@@ -19,6 +19,8 @@ pub fn run() {
     run_on_runtime(caller_dropped_before_its_command);
     run_on_runtime(timeout_before_the_connection);
     run_on_runtime(timeout_behind_too_many_unanswered);
+    run_on_runtime(timeout_behind_a_stuck_write);
+    run_on_runtime(end_during_a_stuck_write);
     run_on_runtime(server_that_never_answers);
     run_on_runtime(end_with_a_command_unanswered);
     run_on_runtime(repeatable_request);
@@ -163,6 +165,42 @@ async fn timeout_behind_too_many_unanswered(handle: Handle) {
     let ((many, behind), _peer) = join(calls, server.greet()).await;
     assert!(matches!(many, Err(Error::FateUnknown(Cause::TimedOut))));
     assert!(matches!(behind, Err(Error::NotSent(Cause::TimedOut))));
+}
+
+/// A call behind bytes the server does not take is not sent, and its caller learns so.
+async fn timeout_behind_a_stuck_write(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, hurried(500));
+    server.set_room(64);
+    let calling_behind = async {
+        let mut peer = server.greet().await;
+        peer.reads_bytes().await;
+        (client.run(commands::incr(b"a")).await, peer)
+    };
+    let calls = join(client.run(commands::set(b"a", &[b'x'; 10_000])), calling_behind);
+    let (large, (behind, _peer)) = calls.await;
+    assert!(matches!(large, Err(Error::FateUnknown(Cause::TimedOut))));
+    assert!(matches!(behind, Err(Error::NotSent(Cause::TimedOut))));
+}
+
+/// The call behind it was not sent, so it goes out on the next connection.
+async fn end_during_a_stuck_write(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, plain());
+    server.set_room(64);
+    let calling_behind = async {
+        let mut peer = server.greet().await;
+        peer.reads_bytes().await;
+        let answers = async {
+            // The second read waits for bytes that the client writes after it has taken up the call.
+            peer.reads_bytes().await;
+            peer.reads_bytes().await;
+            drop(peer);
+            server.greet().await.answers("INCR a", ":1\r\n").await;
+        };
+        join(client.run(commands::incr(b"a")), answers).await.0
+    };
+    let (large, behind) = join(client.run(commands::set(b"a", &[b'x'; 10_000])), calling_behind).await;
+    assert!(matches!(large, Err(Error::FateUnknown(_))));
+    assert_eq!(behind.unwrap(), 1);
 }
 
 /// Its connection is given up, so that the next caller does not wait behind the dead one.
