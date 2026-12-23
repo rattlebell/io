@@ -1,13 +1,17 @@
 #![dialect(Rust)]
 
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
-use beasync::time::timeout;
-use beasync::Handle;
-use rattlebell__http_client::{Method, Request};
+use beasync::time::{sleep, timeout};
+use beasync::{yield_now, Handle};
+use rattlebell__datetime::DateTime;
+use rattlebell__http_client::{Body, Failure, Method, RedirectPolicy, Request, Response as Head};
 use rattlebell__net_async::Connector;
+use rattlebell__secure_random::{draw, Uniform};
+use rattlebell__url::Url;
 
+use crate::address::is_public_host;
 use crate::body::Produce;
 use crate::cookies::CookieJar;
 use crate::deadlines::{Deadlines, End};
@@ -16,8 +20,15 @@ use crate::fake::{Fake, FakeTransport};
 use crate::network::Network;
 use crate::request::RequestBuilder;
 use crate::response::Response;
-use crate::settings::Settings;
-use crate::transport::{Order, Transport};
+use crate::settings::{Reach, Settings};
+use crate::transport::{is_repeatable, Answer, Order, Piece, Pieces, Transport};
+
+/// The most bytes read of a response that nobody gets, such as a redirect, so that its connection can be used again.
+/// A longer one costs more than a new connection.
+const DRAIN_BYTES: usize = 64 * 1024;
+
+/// How long that may take.
+const DRAIN_TIME: Duration = Duration::from_secs(1);
 
 /// An HTTP/1.1 client. Build it once, and share it: a clone is the same client, with the same connections and cookies.
 ///
@@ -108,7 +119,8 @@ impl Client {
         self.shared.transport.close().await
     }
 
-    /// Sends `request`, with `stream` as the function that writes its body where it has one.
+    /// Sends `request`, with `stream` as the function that writes its body where it has one, and follows it over its
+    /// redirects and retries to the response its caller gets.
     #[unconfined]
     pub(crate) async fn send(
         &self,
@@ -117,12 +129,170 @@ impl Client {
         deadlines: Deadlines,
     ) -> Result<Response, Error> {
         let whole = End::after(Instant::now(), deadlines.whole);
-        let order = Order { request: &request, stream, deadlines: &deadlines };
-        let sending = self.shared.transport.send(order);
-        let answer = match timeout(&self.shared.handle, whole.left(Instant::now()), sending).await {
-            Ok(answer) => answer?,
-            Err(_) => return Err(Error::TimedOut(Phase::Whole)),
+        let following = self.shared.follow(request, stream, &deadlines, whole);
+        match timeout(&self.shared.handle, deadlines.whole, following).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(Error::TimedOut(Phase::Whole)),
+        }
+    }
+}
+
+impl Shared {
+    #[unconfined]
+    async fn follow(
+        &self,
+        request: Request,
+        stream: Option<Produce>,
+        deadlines: &Deadlines,
+        whole: End,
+    ) -> Result<Response, Error> {
+        let mut request = request;
+        let mut stream = stream;
+        let mut redirects = 0;
+        let mut retries = 0;
+        loop {
+            let outcome = self.send_once(&request, stream.take(), deadlines).await;
+            if let Some(pause) = self.pause_before_retry(&request, &outcome, retries, whole) {
+                retries += 1;
+                if let Ok(answer) = outcome {
+                    drain(&self.handle, answer.body).await;
+                }
+                sleep(&self.handle, pause).await;
+                continue;
+            }
+            let answer = outcome?;
+            match next_hop(self.settings.redirects.as_ref(), &request, &answer.head, redirects)? {
+                None => return Ok(Response::new(&self.handle, request.url().clone(), answer, whole)),
+                Some(next) => {
+                    redirects += 1;
+                    drain(&self.handle, answer.body).await;
+                    request = next;
+                }
+            }
+        }
+    }
+
+    /// Sends `request` a single time, with the cookies of the jar, and takes those of its response into it.
+    #[unconfined]
+    async fn send_once(
+        &self,
+        request: &Request,
+        stream: Option<Produce>,
+        deadlines: &Deadlines,
+    ) -> Result<Answer, Error> {
+        if self.settings.reach == Reach::Public && !is_public_host(request.endpoint().host()) {
+            return Err(Error::NotPublic);
+        }
+        // The next request of a redirect is made from the one without the cookies, so each hop asks the jar anew.
+        let with_cookies = self.with_cookies(request);
+        let order = Order { request: with_cookies.as_ref().unwrap_or(request), stream, deadlines };
+        let answer = self.transport.send(order).await?;
+        self.keep_cookies(request.url(), &answer.head);
+        Ok(answer)
+    }
+
+    /// `request` with the cookies the jar holds for it, or `None` where it goes out as it is, because there are none or
+    /// because the caller set some.
+    #[unconfined]
+    fn with_cookies(&self, request: &Request) -> Option<Request> {
+        let cookies = self.cookies.as_ref()?;
+        if request.headers().get("cookie").is_some() {
+            return None;
+        }
+        let header = cookies.lock().unwrap().header_for(request.url(), now()?)?;
+        request.clone().with_credential("cookie", &header).ok()
+    }
+
+    #[unconfined]
+    fn keep_cookies(&self, url: &Url, head: &Head) {
+        let (Some(cookies), Some(now)) = (&self.cookies, now()) else {
+            return;
         };
-        Ok(Response::new(&self.shared.handle, request.url().clone(), answer, whole))
+        let mut cookies = cookies.lock().unwrap();
+        for value in head.headers().get_all("set-cookie") {
+            cookies.store(url, value, now);
+        }
+    }
+
+    /// The pause after which `request` goes out again, after `retries` of them, or `None` where `outcome` is what its
+    /// caller gets. That is also so where the pause would not end before `whole`.
+    #[unconfined]
+    fn pause_before_retry(
+        &self,
+        request: &Request,
+        outcome: &Result<Answer, Error>,
+        retries: u32,
+        whole: End,
+    ) -> Option<Duration> {
+        let (failure, asked) = match outcome {
+            // A wait the server asks for in a form nobody can read is no wait.
+            Ok(answer) => {
+                let asked = now().and_then(|now| answer.head.retry_after(now).ok().flatten());
+                (Failure::Status(answer.head.status()), asked)
+            }
+            Err(error) => (error.failure()?, None),
+        };
+        if !is_repeatable(request) || !request.may_retry(failure) {
+            return None;
+        }
+        let (least, longest) = self.settings.retries.pauses(retries, asked)?;
+        let pause = draw_between(least, longest);
+        if pause < whole.left(Instant::now()) { Some(pause) } else { None }
+    }
+}
+
+/// The request that follows `head`, the response to `request`, or `None` where that response is what the caller gets.
+///
+/// The body of a request that is not repeatable is gone by now. So only a 303, which asks for the next request without
+/// one, leads on from there.
+fn next_hop(
+    policy: Option<&RedirectPolicy>,
+    request: &Request,
+    head: &Head,
+    redirects: u32,
+) -> Result<Option<Request>, Error> {
+    let Some(policy) = policy else {
+        return Ok(None);
+    };
+    match policy.next_request(request, head, redirects).map_err(Error::Redirect)? {
+        None => Ok(None),
+        Some(next) if is_repeatable(request) || (head.status() == 303 && *next.body() == Body::Empty) => Ok(Some(next)),
+        Some(_) => Err(Error::BodyGone),
+    }
+}
+
+/// Any time between `least` and `longest`, each as likely, so that clients that failed together come back apart. Without
+/// random bytes it is the longest.
+#[unconfined]
+fn draw_between(least: Duration, longest: Duration) -> Duration {
+    let nanoseconds = |time: Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+    match Uniform::new_inclusive(nanoseconds(least), nanoseconds(longest)) {
+        Ok(range) => draw(&range).map(Duration::from_nanos).unwrap_or(longest),
+        Err(_) => longest,
+    }
+}
+
+/// The time by the clock of the system, or `None` where that stands outside the years 0000 to 9999.
+#[unconfined]
+fn now() -> Option<DateTime> {
+    DateTime::from_system_time(SystemTime::now()).ok()
+}
+
+/// Reads what is left of a response nobody gets. One that is long or slow is dropped, which closes its connection.
+#[unconfined]
+async fn drain(handle: &Handle, body: Box<dyn Pieces>) {
+    let mut body = body;
+    let _ = timeout(handle, DRAIN_TIME, read_out(&mut *body)).await;
+}
+
+#[unconfined]
+async fn read_out(body: &mut dyn Pieces) {
+    let mut left = DRAIN_BYTES;
+    while let Ok(Piece::Data(bytes)) = body.next().await {
+        if bytes.len() > left {
+            return;
+        }
+        left -= bytes.len();
+        yield_now().await;
     }
 }
