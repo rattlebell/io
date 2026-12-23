@@ -18,11 +18,9 @@ use rattlebell__websocket::Client;
 pub use self::error::ConnectError;
 pub use self::request::{Request, RequestError};
 use crate::connection::Connection;
-use crate::driver::open;
+use crate::driver::{open, READ_MAX};
+use crate::headers::as_texts;
 use crate::settings::Settings;
-
-/// The most bytes of one read.
-const READ_MAX: usize = 8 * 1024;
 
 /// Opens a connection to the server the URL of `request` names, over TLS for `wss`, all of it within `most`.
 ///
@@ -103,9 +101,7 @@ async fn shake_hands<S: Socket>(
     if response.status() != 101 {
         return Err(ConnectError::Refused(response));
     }
-    // A value that is no UTF-8 fails its check, where one left out would pass unseen.
-    let headers: Vec<_> =
-        response.headers().iter().map(|(name, value)| (name, String::from_utf8_lossy(value))).collect();
+    let headers = as_texts(response.headers().iter());
     let subprotocol = handshake.finish(response.status(), &headers).map_err(ConnectError::Handshake)?;
     // HTTP ends behind a 101, and what came after it belongs to the connection.
     exchange.next_event().map_err(ConnectError::Http)?;

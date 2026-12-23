@@ -101,14 +101,14 @@ impl Request {
     /// This request with the header `name` set to `value`, in place of any of that name, such as an `Origin` for a
     /// server that asks for one. Those of the handshake itself are refused.
     pub fn with_header(self, name: &str, value: &str) -> Result<Request, RequestError> {
-        check_header_name(name)?;
+        validate_header_name(name)?;
         let http = self.http.with_header(name, value).map_err(RequestError::Http)?;
         Ok(Request { http, ..self })
     }
 
     /// The same for a value that is a credential, such as `Authorization` with a token.
     pub fn with_credential(self, name: &str, value: &str) -> Result<Request, RequestError> {
-        check_header_name(name)?;
+        validate_header_name(name)?;
         let http = self.http.with_credential(name, value).map_err(RequestError::Http)?;
         Ok(Request { http, ..self })
     }
@@ -167,7 +167,7 @@ fn host_text(request: &http::Request) -> String {
     }
 }
 
-fn check_header_name(name: &str) -> Result<(), RequestError> {
+fn validate_header_name(name: &str) -> Result<(), RequestError> {
     let name = name.to_ascii_lowercase();
     if HANDSHAKE_NAMES.contains(&name.as_str()) || name.starts_with("sec-websocket-") {
         return Err(RequestError::HandshakeHeader { name });
