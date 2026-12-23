@@ -18,7 +18,7 @@ use crate::postgres_async::harness::ask;
 use crate::postgres_async::messages::{authentication, cancel_key, first_answer, ready, IDLE};
 use crate::postgres_async::requests::{describe_message, first_use, take_message, take_opening};
 use crate::runtime::{poll_once, read_more, until_ready};
-use crate::tls_async::server::{Refusal, Script, Server, APPLICATION_DATA};
+use crate::tls_server::{Refusal, Script, Server, APPLICATION_DATA};
 
 /// What the client hears no more of: the line for the end of the connection.
 pub const END: &str = "End";

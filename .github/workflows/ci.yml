@@ -16,9 +16,9 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # The servers redis_async and postgres_async are held against, each image pinned by its digest. The scripts
-    # scripts/with-redis-peers.sh and scripts/with-postgres-peers.sh switch TLS on and find the ports of this machine that
-    # the containers are published at.
+    # The servers redis_async and postgres_async are held against, each image pinned by its digest.
+    # scripts/with-redis-peers.sh and scripts/with-postgres-peers.sh switch TLS on, and find the ports of this machine
+    # that the containers are published at.
     services:
       redis:
         image: redis@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71 # 8.12.2
@@ -28,15 +28,15 @@ jobs:
         image: valkey/valkey@sha256:4f4df4329a2987d49cc51196136f523cbba2f8bd331cca23a7d85ca058e2d28d # 9.2.2
         ports: [6379, 6380]
         options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 30
-      # The oldest and the newest major version PostgreSQL supports, each with and without TLS. Move them on once a year,
-      # when a version comes and one goes.
+      # The oldest and the newest major version PostgreSQL supports, each with and without TLS. Move them on once a
+      # year, when a version comes and one goes.
       postgres-oldest: &postgres-oldest
         image: postgres@sha256:dc4093953f104054d485ef4829eb20b7e72d7aec8851de75408333d4002f9dcd # 15.20
         env: &postgres-login
           POSTGRES_PASSWORD: secret
         ports: [5432]
-        # The address keeps out the server that the image starts for its setup alone, which takes no connection over TCP.
-        # The user keeps the log free of a line each time about a role `root`.
+        # The address keeps out the server that the image starts for its setup alone, which takes no connection over
+        # TCP. The user keeps the log free of a line each time about a role `root`.
         options: &postgres-health >-
           --health-cmd "pg_isready --host 127.0.0.1 --username postgres"
           --health-interval 2s --health-timeout 2s --health-retries 30

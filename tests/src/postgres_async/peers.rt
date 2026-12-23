@@ -13,14 +13,14 @@ use rattlebell__postgres_async::{
 
 use super::harness::{ask, code_of, refusal, trusting};
 use super::messages::FORGOTTEN;
+use crate::certificates::{ROOT, STRANGER};
 use crate::runtime::{patience, poll_once, run_on_runtime};
-use crate::tls_async::certificates::{ROOT, STRANGER};
 
 rattlebell__net_async::beasync_sockets!(Stream);
 rattlebell__net_async::beasync_connector!(Connecting, Stream);
 
-/// The variable that names the servers, with a blank between two of them: the port on the loopback interface, and
-/// `/tls` behind it where the server has the certificate of `scripts/turn-on-postgres-tls.sh`. Each has the user
+/// The variable in which `scripts/with-postgres-peers.sh` names the servers, with a space between two of them: the port
+/// on the loopback interface, and `/tls` behind it where the server has the certificate `SERVER`. Each has the user
 /// `postgres` with the password `secret`.
 const PEERS: &str = "POSTGRES_PEERS";
 

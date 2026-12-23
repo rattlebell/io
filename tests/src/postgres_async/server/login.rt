@@ -9,12 +9,12 @@ use rattlebell__postgres_async::{
 };
 
 use super::script::{beside, expect_own_answer, plain_config, Host, Peer, Reach, END};
+use crate::certificates::ROOT;
 use crate::memory::ROOMY;
 use crate::postgres_async::harness::trusting;
 use crate::postgres_async::messages::{authentication, cancel_key, failure_saying, notice, ready, setting, IDLE};
 use crate::runtime::{poll_once, run_on_runtime, short_deadline, until_ready};
-use crate::tls_async::certificates::ROOT;
-use crate::tls_async::server::Script;
+use crate::tls_server::Script;
 
 /// The method of an authentication that asks for the password in clear text.
 const CLEAR_TEXT: u32 = 3;
