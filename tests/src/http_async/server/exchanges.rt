@@ -12,12 +12,11 @@ use rattlebell__http_async::{
     Target, Version,
 };
 
-use super::harness::{get, path_of, post, post_chunked, with_state, Client, Running, Stream, Work};
+use super::harness::{
+    get, path_of, post, post_chunked, with_state, Client, Running, Stream, Work, MORE_THAN_HELD,
+};
 use crate::http_async::values::{authority, path_target};
 use crate::runtime::{a_while, run_on_runtime, within_patience};
-
-/// More than the buffers of the kernel hold for one connection, and far less than what a test offers.
-const MOST_HELD: usize = 64 << 20;
 
 /// The most bytes of an unread body that the server drops to keep the connection.
 const MOST_DROPPED: usize = 256 << 10;
@@ -605,7 +604,7 @@ async fn client_held_back(handle: Handle) {
     let mut sent = 0;
     while let Ok(count) = timeout(&handle, a_while(), client.stream.0.write(&piece)).await {
         sent += count.unwrap();
-        assert!(sent < MOST_HELD);
+        assert!(sent < MORE_THAN_HELD);
     }
     // What was held back arrives whole once the handler reads.
     client.end_sending();
@@ -631,7 +630,7 @@ async fn writer_held_back(handle: Handle) {
     let mut before = usize::MAX;
     while written.load(Ordering::SeqCst) != before {
         before = written.load(Ordering::SeqCst);
-        assert!(before < MOST_HELD);
+        assert!(before < MORE_THAN_HELD);
         sleep(&handle, a_while()).await;
     }
 }

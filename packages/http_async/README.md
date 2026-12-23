@@ -90,6 +90,12 @@ upgrade. The calls of one connection come one after another, those of several at
 | `slowest`   | 1024    | the slowest rate of a body and a response in bytes per second; with 0, a byte starts it anew |
 | `stop`      | 30 s    | from the stop until the handlers that still run are cancelled                                |
 
+Over a socket that keeps bytes back, such as a TLS stream, the server learns what the client took only by whole portions
+of a response, of at most 16 KiB. There a portion counts as a whole for `idle`, and with a `slowest` of 0 each portion
+starts `write` anew. Beyond `write` the client gets the time one portion takes at `slowest`, or at 1024 bytes per second
+with 0: at most half of `write`, or the time of 256 bytes where that is longer. A client that takes nothing is cut by
+then.
+
 ### The message
 
 - `Request<B>`: `method: Method`, `target: Target`, `authority: Option<Authority>`, `version: Version`,
@@ -164,7 +170,8 @@ The module `protocol` is the server side of HTTP/1.1 as values, for another runt
 
 Beside it stand `pace::Pace`, the count behind `body`, `write`, and `slowest`; `pace::HeadWait`, the one behind `head`
 and `idle`; `pace::decide_half_closed_wait`, how long a client that ended its side keeps a streamed body;
-`pace::decide_write_portion`, how many bytes the server writes before it waits until they are on their way; and
+`pace::decide_write_portion`, how many bytes the server writes before it waits until they are on their way;
+`pace::decide_write_slice`, how long one call waits for the client to take bytes before a new one goes on; and
 `accepting::judge_accept_error`, which says by a `Retry` whether the server goes on after a failed accept.
 
 Every type of the message, of `protocol`, of `pace`, and of the settings, and every error has the lawful `Eq`, `Ord`,

@@ -1,12 +1,20 @@
 #![dialect(Rust)]
 
 //! The deadlines of a peer, as decisions without a clock: `Pace` for a body and a response, `HeadWait` for a head,
-//! `decide_half_closed_wait` for a client that may be gone, and `decide_write_portion` for how often the server learns
-//! what a client took. A fixed deadline would cut a large body of an honest client, and one per read would let a client
-//! send a byte every now and then for ever.
+//! `decide_half_closed_wait` for a client that may be gone, and `decide_write_portion` and `decide_write_slice` for how
+//! often the server learns what a client took. A fixed deadline would cut a large body of an honest client, and one per
+//! read would let a client send a byte every now and then for ever.
+//!
+//! The server writes a response in portions and flushes behind each, since a socket may keep bytes back, as a TLS
+//! stream does, and only the end of a flush tells that the client took them. While such a portion is in flight, the
+//! client gets the time it takes at `slowest` on top of its grace.
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::time::Duration;
+
+/// The default of `Deadlines::slowest`, in bytes per second, far below any connection in use. A portion in flight is
+/// held to it where `slowest` is 0.
+pub(crate) const SLOWEST_DEFAULT: u32 = 1024;
 
 /// How long a peer may still keep the server waiting: a grace that waiting uses up and bytes earn back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -35,6 +43,34 @@ impl Pace {
             _ => Duration::from_secs(bytes as u64).checked_div(self.slowest).unwrap_or(self.grace),
         };
         self.left = self.left.saturating_sub(waited).saturating_add(earned).min(self.grace);
+    }
+
+    /// How long the wait for a portion of `bytes` in flight may take: beyond `left` by the time the portion takes at
+    /// `slowest`, or at 1024 bytes per second with 0. The peer may have taken most of it by then, which the server
+    /// learns only at its end.
+    pub fn left_in_flight(&self, bytes: usize) -> Duration {
+        self.left.saturating_add(self.decide_flight_time(bytes))
+    }
+
+    /// Counts a wait at whose end the peer had taken a portion of `bytes`. Unlike `count`, it sets the whole wait
+    /// against what the portion earns, since the wait was allowed to use that up; else a peer at half of `slowest`
+    /// could go on for ever.
+    pub fn count_flight(&mut self, waited: Duration, bytes: usize) {
+        if self.slowest == 0 && bytes > 0 {
+            self.left = self.grace;
+            return;
+        }
+        let earned = self.decide_flight_time(bytes);
+        // Not by way of `left_in_flight`, whose sum may saturate.
+        let left = match self.left.checked_sub(waited) {
+            Some(rest) => rest.saturating_add(earned),
+            None => earned.saturating_sub(waited - self.left),
+        };
+        self.left = left.min(self.grace);
+    }
+
+    fn decide_flight_time(&self, bytes: usize) -> Duration {
+        Duration::from_secs(bytes as u64) / decide_portion_rate(self.slowest)
     }
 }
 
@@ -78,17 +114,43 @@ pub fn decide_half_closed_wait(idle: Duration, since_end: Duration, since_taken:
     idle.saturating_sub(since_end.min(since_taken))
 }
 
+/// The most of `decide_write_slice`. Linux tells of room only once a third of its buffer is free, which a slow but
+/// honest peer may put off beyond a deadline where the buffer is large. A new call takes the room there is.
+const SLICE_MAX_MILLIS: u64 = 500;
+
+/// The least of `decide_write_slice`, since calls without a wait would hold the worker.
+const SLICE_MIN_MILLIS: u64 = 1;
+
+/// The longest wait of one call for the client to take bytes, behind which a new call goes on: half of `idle`, which
+/// leaves a client that reads on the time to show it before `idle` is over. At least 1 millisecond, and at most 500. An
+/// `idle` of 0 gives the most, since with it a client that ended its side is cut at once, whatever the server hears.
+pub fn decide_write_slice(idle: Duration) -> Duration {
+    let most = Duration::from_millis(SLICE_MAX_MILLIS);
+    if idle.is_zero() {
+        return most;
+    }
+    (idle / 2).clamp(Duration::from_millis(SLICE_MIN_MILLIS), most)
+}
+
 /// The most bytes of one portion, the size of a TLS record.
 const PORTION_MAX: usize = 16 * 1024;
 
+/// The least bytes of one portion, since each costs a call, a flush, and often a packet.
+const PORTION_MIN: usize = 256;
+
 /// The most bytes of a response to write before the server waits until they are on their way, since only then it knows
 /// that the client took them: what a client at the rate of `slowest` takes within half of the shorter of `write` and
-/// `idle`, so that it is heard of before either ends. At least 1 byte, and at most 16 KiB, also with a `slowest` of 0.
+/// `idle`, so that it is heard of before either ends. At least 256 bytes, and at most 16 KiB. A `slowest` of 0 counts
+/// as 1024 bytes per second, and an `idle` of 0 is left out, since no portion is small enough to be heard of within it.
 pub fn decide_write_portion(write: Duration, idle: Duration, slowest: u32) -> usize {
-    if slowest == 0 {
-        return PORTION_MAX;
-    }
+    let shorter = if idle.is_zero() { write } else { write.min(idle) };
     // The product stays below 2^126, even of the longest time and the fastest rate.
-    let taken = (write.min(idle) / 2).as_nanos() * u128::from(slowest) / 1_000_000_000;
-    taken.clamp(1, PORTION_MAX as u128) as usize
+    let taken = (shorter / 2).as_nanos() * u128::from(decide_portion_rate(slowest)) / 1_000_000_000;
+    taken.clamp(PORTION_MIN as u128, PORTION_MAX as u128) as usize
+}
+
+/// The rate, in bytes per second, at which a portion is measured and waited for. It is never 0, since a portion needs a
+/// size and an end also where no rate is asked for.
+fn decide_portion_rate(slowest: u32) -> u32 {
+    if slowest == 0 { SLOWEST_DEFAULT } else { slowest }
 }
