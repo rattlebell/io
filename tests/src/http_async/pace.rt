@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use rattlebell__http_async::pace::{decide_half_closed_wait, HeadWait, Pace};
+use rattlebell__http_async::pace::{
+    decide_half_closed_wait, decide_write_portion, decide_write_slice, HeadWait, Pace,
+};
 
 use crate::lawful;
 
@@ -14,6 +16,12 @@ pub fn run() {
     next_head();
     extremes_of_a_head();
     half_closed();
+    write_portions();
+    write_slices();
+    flights();
+    flights_at_half_the_rate();
+    extremes_of_flights();
+    flights_without_a_rate();
     lawful_traits();
 }
 
@@ -160,6 +168,131 @@ fn half_closed() {
     assert_eq!(left(60, 11), Duration::ZERO);
     assert_eq!(decide_half_closed_wait(Duration::MAX, seconds(1), Duration::MAX), Duration::MAX - seconds(1));
     assert_eq!(decide_half_closed_wait(Duration::ZERO, Duration::ZERO, Duration::ZERO), Duration::ZERO);
+}
+
+fn write_portions() {
+    const LEAST: usize = 256;
+    const MOST: usize = 16 * 1024;
+    const MAX: Duration = Duration::MAX;
+
+    // Half of the shorter of the two, at 100 bytes per second.
+    assert_eq!(decide_write_portion(ten(), seconds(60), 100), 500);
+    assert_eq!(decide_write_portion(seconds(60), ten(), 100), 500);
+    assert_eq!(decide_write_portion(Duration::from_millis(10_030), ten() * 2, 100), 501);
+    // The defaults.
+    assert_eq!(decide_write_portion(seconds(30), seconds(60), 1024), 15 * 1024);
+
+    assert_eq!(decide_write_portion(seconds(32), seconds(32), 1024), MOST);
+    assert_eq!(decide_write_portion(seconds(33), seconds(33), 1024), MOST);
+    assert_eq!(decide_write_portion(MAX, MAX, u32::MAX), MOST);
+    assert_eq!(decide_write_portion(ten(), ten(), u32::MAX), MOST);
+    assert_eq!(decide_write_portion(MAX, MAX, 1), MOST);
+
+    // Never fewer than cost little: 256 bytes, which take 2.56 seconds.
+    assert_eq!(decide_write_portion(Duration::from_millis(5140), ten(), 100), 257);
+    assert_eq!(decide_write_portion(Duration::from_millis(5120), ten(), 100), LEAST);
+    assert_eq!(decide_write_portion(Duration::from_millis(5100), ten(), 100), LEAST);
+    assert_eq!(decide_write_portion(seconds(30), seconds(60), 1), LEAST);
+    assert_eq!(decide_write_portion(Duration::from_nanos(1), ten(), 1), LEAST);
+    assert_eq!(decide_write_portion(Duration::ZERO, ten(), u32::MAX), LEAST);
+    assert_eq!(decide_write_portion(Duration::ZERO, Duration::ZERO, u32::MAX), LEAST);
+
+    // An `idle` of 0 asks for nothing.
+    assert_eq!(decide_write_portion(seconds(30), Duration::ZERO, 1024), 15 * 1024);
+    assert_eq!(decide_write_portion(seconds(30), MAX, 1024), 15 * 1024);
+    assert_eq!(decide_write_portion(ten(), Duration::from_nanos(1), 100), LEAST);
+
+    // Without a rate it is that of 1024 bytes per second.
+    assert_eq!(decide_write_portion(seconds(30), seconds(60), 0), 15 * 1024);
+    assert_eq!(decide_write_portion(ten(), ten(), 0), 5 * 1024);
+    assert_eq!(decide_write_portion(MAX, MAX, 0), MOST);
+    assert_eq!(decide_write_portion(Duration::ZERO, Duration::ZERO, 0), LEAST);
+}
+
+fn write_slices() {
+    let slice = |idle: u64| decide_write_slice(Duration::from_millis(idle));
+    assert_eq!(slice(400), Duration::from_millis(200));
+    assert_eq!(slice(999), Duration::from_micros(499_500));
+    assert_eq!(slice(1000), Duration::from_millis(500));
+    assert_eq!(slice(1001), Duration::from_millis(500));
+    assert_eq!(decide_write_slice(Duration::MAX), Duration::from_millis(500));
+
+    assert_eq!(slice(3), Duration::from_micros(1500));
+    assert_eq!(slice(2), Duration::from_millis(1));
+    assert_eq!(slice(1), Duration::from_millis(1));
+    assert_eq!(decide_write_slice(Duration::from_nanos(1)), Duration::from_millis(1));
+    // No slice is short enough for an `idle` of 0, so it asks for nothing.
+    assert_eq!(slice(0), Duration::from_millis(500));
+}
+
+/// What is left of `grace` after the waits, each for a portion of so many bytes in flight.
+fn left_after_flights(grace: Duration, slowest: u32, flights: &[(Duration, usize)]) -> Duration {
+    let mut pace = Pace::new(grace, slowest);
+    for (waited, bytes) in flights {
+        pace.count_flight(*waited, *bytes);
+    }
+    pace.left()
+}
+
+fn flights() {
+    // 100 bytes per second, so 500 bytes may take 5 seconds more.
+    assert_eq!(Pace::new(ten(), 100).left_in_flight(500), seconds(15));
+    assert_eq!(Pace::new(ten(), 100).left_in_flight(0), ten());
+    let mut late = Pace::new(ten(), 100);
+    late.count(seconds(9), 0);
+    assert_eq!(late.left_in_flight(500), seconds(6));
+    late.count(seconds(9), 0);
+    assert_eq!(late.left_in_flight(500), seconds(5));
+
+    assert_eq!(left_after_flights(ten(), 100, &[(seconds(4), 100)]), seconds(7));
+    // The wait beyond the grace comes off what the bytes earn, where `count` would forgive it.
+    assert_eq!(left_after_flights(ten(), 100, &[(seconds(12), 500)]), seconds(3));
+    assert_eq!(left_after(ten(), 100, &[(seconds(12), 500)]), seconds(5));
+    assert_eq!(left_after_flights(ten(), 100, &[(seconds(15), 500)]), Duration::ZERO);
+    assert_eq!(left_after_flights(ten(), 100, &[(seconds(16), 500)]), Duration::ZERO);
+    assert_eq!(left_after_flights(ten(), 100, &[(seconds(4), 0)]), seconds(6));
+    // Never more than the grace.
+    assert_eq!(left_after_flights(ten(), 100, &[(seconds(1), 500)]), ten());
+    assert_eq!(left_after_flights(ten(), 100, &[(seconds(5), 500); 50]), ten());
+}
+
+/// A client at half of `slowest` has less time for each portion, until one does not come in time.
+fn flights_at_half_the_rate() {
+    let portion = 100;
+    let taking = seconds(2);
+    let mut pace = Pace::new(ten(), 100);
+    let mut portions = 0;
+    while taking <= pace.left_in_flight(portion) {
+        pace.count_flight(taking, portion);
+        portions += 1;
+    }
+    assert_eq!((portions, pace.left()), (10, Duration::ZERO));
+}
+
+fn extremes_of_flights() {
+    const MAX: Duration = Duration::MAX;
+
+    assert_eq!(Pace::new(MAX, 100).left_in_flight(500), MAX);
+    assert_eq!(Pace::new(MAX, 1).left_in_flight(usize::MAX), MAX);
+    assert_eq!(Pace::new(Duration::ZERO, 1).left_in_flight(256), seconds(256));
+    assert_eq!(Pace::new(Duration::ZERO, u32::MAX).left_in_flight(usize::MAX), seconds((1 << 32) + 1));
+    // The sum of the grace and what the bytes earn is beyond the longest time, and the count is still exact.
+    assert_eq!(left_after_flights(MAX, 100, &[(seconds(3600), 500)]), MAX - seconds(3595));
+    assert_eq!(left_after_flights(MAX, 100, &[(MAX, 500)]), seconds(5));
+    assert_eq!(left_after_flights(MAX, 1, &[(seconds(1), usize::MAX)]), MAX);
+    assert_eq!(left_after_flights(ten(), 1, &[(MAX, 1)]), Duration::ZERO);
+    assert_eq!(left_after_flights(Duration::ZERO, 1, &[(seconds(1), 5)]), Duration::ZERO);
+}
+
+fn flights_without_a_rate() {
+    // The portion has the time it takes at 1024 bytes per second.
+    assert_eq!(Pace::new(ten(), 0).left_in_flight(512), Duration::from_millis(10_500));
+    assert_eq!(Pace::new(ten(), 0).left_in_flight(15 * 1024), seconds(25));
+    assert_eq!(Pace::new(Duration::MAX, 0).left_in_flight(1), Duration::MAX);
+    // Behind it the grace is whole again, whatever was left before.
+    assert_eq!(left_after_flights(ten(), 0, &[(seconds(4), 1)]), ten());
+    assert_eq!(left_after_flights(ten(), 0, &[(seconds(25), 15 * 1024)]), ten());
+    assert_eq!(left_after_flights(ten(), 0, &[(seconds(4), 0)]), seconds(6));
 }
 
 fn lawful_traits() {

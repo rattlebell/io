@@ -1,0 +1,196 @@
+//! A server over a socket that keeps what is written until its `flush`, as a TLS stream may.
+
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use beasync::time::sleep;
+use beasync::Handle;
+use rattlebell__http_async::{Answer, Body, Deadlines, Incoming, Request, Response, Socket, Status};
+
+use super::harness::{
+    answer_in_one_chunk, answer_in_two_parts, far_deadlines, serve_one, with_deadlines, with_state, Client, Work, GET,
+    LAST_GET,
+};
+use crate::memory::{pair, MemorySocket};
+use crate::runtime::{run_on_runtime, within_patience};
+
+pub fn run() {
+    run_on_runtime(answers_on_a_connection_that_stays);
+    run_on_runtime(chunk_before_the_next);
+    run_on_runtime(flush_in_slices);
+    run_on_runtime(peer_that_never_takes);
+    run_on_runtime(steadily_taken_bytes);
+    run_on_runtime(steadily_taken_chunk_of_a_half_closed_client);
+    run_on_runtime(stall_and_catch_up);
+    run_on_runtime(whole_body_in_one_write);
+}
+
+async fn answers_on_a_connection_that_stays(handle: Handle) {
+    let handler = |_| async { Response::new(Status::OK, Body::from("whole")) };
+    let mut client = connect(&handle, 4096, far_deadlines(), handler);
+    for _ in 0..2 {
+        client.expect_ok(GET, b"whole").await;
+    }
+}
+
+async fn chunk_before_the_next(handle: Handle) {
+    let work = Work::new();
+    let mut client = connect(&handle, 4096, far_deadlines(), with_state(work.clone(), answer_in_two_parts));
+    client.send(GET).await;
+    client.read_until(b"\r\n\r\n").await;
+    assert_eq!(client.read_until(b"first \r\n").await, b"6\r\nfirst \r\n");
+    work.gate.add_permits(1);
+    assert_eq!(client.read_until(b"0\r\n\r\n").await, b"6\r\nsecond\r\n0\r\n\r\n");
+}
+
+/// The server waits for the peer in slices of half a second, and drops the call of each that ends.
+async fn flush_in_slices(handle: Handle) {
+    let body: String = (0..500).map(|number| format!("{} ", number)).collect();
+    let handler = with_state(body.clone(), |body, _| async move { Response::new(Status::OK, Body::from(body)) });
+    let mut client = connect(&handle, 16, far_deadlines(), handler);
+    client.send(GET).await;
+    sleep(&handle, Duration::from_millis(700)).await;
+    let reply = client.read_reply(false).await;
+    assert_eq!((reply.code, reply.body.as_slice()), (200, body.as_bytes()));
+    // The next answer comes right behind it, so no byte went out twice.
+    client.expect_ok(GET, body.as_bytes()).await;
+}
+
+async fn peer_that_never_takes(handle: Handle) {
+    let write = Duration::from_millis(150);
+    let handler = |_| async { Response::new(Status::OK, Body::from("never taken")) };
+    let start = Instant::now();
+    let mut client = connect(&handle, 16, Deadlines { write, ..far_deadlines() }, handler);
+    client.send(GET).await;
+    // The server reads on until it holds enough, so a write fails only once its socket is gone.
+    let cut = async { while client.stream.write(b"x").await.is_ok() {} };
+    within_patience(&handle, "the end of the connection", cut).await;
+    assert!(start.elapsed() >= write);
+    assert_eq!(client.read_to_end().await, b"HTTP/1.1 200 OK\r");
+}
+
+/// The length of a body that takes half as long again as a deadline of 800 milliseconds at `TAKEN_PER_MILLISECOND`.
+const LENGTH: usize = 6000;
+/// Five times the slowest rate the server allows.
+const TAKEN_PER_MILLISECOND: usize = 5;
+/// Far less than `LENGTH`, and enough that a portion of the server passes in few turns of the two tasks, which a slow
+/// machine may put off.
+const HELD_BETWEEN: usize = 128;
+
+async fn steadily_taken_bytes(handle: Handle) {
+    let write = Duration::from_millis(800);
+    let handler = |_| async { Response::new(Status::OK, Body::from(vec![b'x'; LENGTH])) };
+    let mut client = connect(&handle, HELD_BETWEEN, Deadlines { write, slowest: 1000, ..far_deadlines() }, handler);
+    client.send(LAST_GET).await;
+    client.expect_steadily(LENGTH, LENGTH, TAKEN_PER_MILLISECOND).await;
+}
+
+/// The client is never `write` behind. The portion that its stall holds up ends beyond `write` all the same, since the
+/// client takes the bytes of it only once it goes on.
+async fn stall_and_catch_up(handle: Handle) {
+    let write = Duration::from_millis(800);
+    let handler = |_| async { Response::new(Status::OK, Body::from(vec![b'x'; LENGTH])) };
+    let mut client = connect(&handle, 16, Deadlines { write, slowest: 1000, ..far_deadlines() }, handler);
+    client.send(LAST_GET).await;
+    sleep(&handle, Duration::from_millis(700)).await;
+    // Twice the slowest rate, at which a portion of 400 bytes needs 200 milliseconds.
+    client.expect_steadily(LENGTH, LENGTH, 2).await;
+}
+
+/// An `idle` of 0 lets no connection wait for a next request, and has no part in how a response goes out.
+async fn whole_body_in_one_write(handle: Handle) {
+    let (client, below) = pair(8192);
+    let lengths = Arc::new(Mutex::new(Vec::new()));
+    let socket = RecordingSocket { below, lengths: lengths.clone() };
+    let handler = |_| async { Response::new(Status::OK, Body::from(vec![b'x'; 4000])) };
+    let deadlines = Deadlines { idle: Duration::ZERO, ..far_deadlines() };
+    let _serving = serve_one(&handle, with_deadlines(deadlines), socket, handler);
+    let mut client = Client::over(&handle, client);
+    client.send(LAST_GET).await;
+    let answer = client.read_to_end().await;
+    assert!(answer.ends_with(&[b'x'; 4000]));
+    // The head goes out with it.
+    assert_eq!(*lengths.lock().unwrap(), [answer.len()]);
+}
+
+/// Every byte the client takes counts for `idle`, though the server wrote the chunk at once.
+async fn steadily_taken_chunk_of_a_half_closed_client(handle: Handle) {
+    let idle = Duration::from_millis(800);
+    let deadlines = Deadlines { idle, slowest: 1000, ..far_deadlines() };
+    let mut client = connect(&handle, HELD_BETWEEN, deadlines, with_state(LENGTH, answer_in_one_chunk));
+    client.send(GET).await;
+    client.stream.shutdown().await.unwrap();
+    client.expect_steadily(LENGTH, LENGTH, TAKEN_PER_MILLISECOND).await;
+}
+
+/// A client of a server over a `HoldingSocket`, between which each direction holds `capacity` bytes.
+fn connect<H, F>(handle: &Handle, capacity: usize, deadlines: Deadlines, handler: H) -> Client<MemorySocket>
+where
+    H: Fn(Request<Incoming>) -> F + Send + Sync + 'static,
+    F: Future + Send + 'static,
+    F::Output: Into<Answer<HoldingSocket>>,
+{
+    let (client, below) = pair(capacity);
+    let socket = HoldingSocket { below, held: Mutex::new(Vec::new()) };
+    let _serving = serve_one(handle, with_deadlines(deadlines), socket, handler);
+    Client::over(handle, client)
+}
+
+/// Hands on to `below` at once, and records the length of each write.
+struct RecordingSocket {
+    below: MemorySocket,
+    lengths: Arc<Mutex<Vec<usize>>>,
+}
+
+impl Socket for RecordingSocket {
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.below.read(buffer).await
+    }
+
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.lengths.lock().unwrap().push(bytes.len());
+        self.below.write(bytes).await
+    }
+
+    async fn shutdown(&self) -> io::Result<()> {
+        self.below.shutdown().await
+    }
+}
+
+/// Hands on to `below` at a flush alone.
+struct HoldingSocket {
+    below: MemorySocket,
+    held: Mutex<Vec<u8>>,
+}
+
+impl Socket for HoldingSocket {
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.below.read(buffer).await
+    }
+
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.held.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    async fn shutdown(&self) -> io::Result<()> {
+        self.flush().await?;
+        self.below.shutdown().await
+    }
+
+    fn flush(&self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            loop {
+                let held = self.held.lock().unwrap().clone();
+                if held.is_empty() {
+                    return Ok(());
+                }
+                let count = self.below.write(&held).await?;
+                self.held.lock().unwrap().drain(..count);
+            }
+        })
+    }
+}

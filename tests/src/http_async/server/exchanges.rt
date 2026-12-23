@@ -12,12 +12,11 @@ use rattlebell__http_async::{
     Target, Version,
 };
 
-use super::harness::{get, path_of, post, post_chunked, with_state, Client, Running, Stream, Work};
+use super::harness::{
+    get, path_of, post, post_chunked, with_state, Client, Running, Stream, Work, MORE_THAN_HELD,
+};
 use crate::http_async::values::{authority, path_target};
 use crate::runtime::{a_while, run_on_runtime, within_patience};
-
-/// More than the buffers of the kernel hold for one connection, and far less than what a test offers.
-const MOST_HELD: usize = 64 << 20;
 
 /// The most bytes of an unread body that the server drops to keep the connection.
 const MOST_DROPPED: usize = 256 << 10;
@@ -120,7 +119,7 @@ async fn pipelined_requests(handle: Handle) {
 async fn byte_by_byte(handle: Handle) {
     let running = Running::start(&handle, Settings::default(), echo);
     let mut client = running.connect().await;
-    client.stream.set_nodelay(true).unwrap();
+    client.stream.0.set_nodelay(true).unwrap();
     let coded = "a\r\n0123456789\r\n1;name=value\r\nX\r\n0\r\nSum: 1\r\n\r\n";
     for byte in [post("/sized", b"abc"), post_chunked("/chunked", coded)].concat() {
         client.send(&[byte]).await;
@@ -195,7 +194,7 @@ async fn request_bodies(handle: Handle) {
         ok(body).with_header("sum", sum).unwrap()
     });
     let mut client = running.connect().await;
-    client.stream.set_nodelay(true).unwrap();
+    client.stream.0.set_nodelay(true).unwrap();
     let large: Vec<u8> = (0..300_000u32).map(|number| (number % 251) as u8).collect();
     for path in ["/bytes", "/chunk"] {
         for body in [b"".as_slice(), b"a", b"hello", &large] {
@@ -429,7 +428,7 @@ async fn expected_continue(handle: Handle) {
         client.send(b"PUT /a HTTP/1.1\r\nHost: a\r\nExpect: 100-Continue\r\nContent-Length: 5\r\n\r\n").await;
         work.wait_for_arrival(&handle).await;
         let mut buffer = [0; 1];
-        assert!(timeout(&handle, a_while() / 4, client.stream.read(&mut buffer)).await.is_err());
+        assert!(timeout(&handle, a_while() / 4, client.stream.0.read(&mut buffer)).await.is_err());
         work.gate.add_permits(1);
         assert_eq!(client.read_reply(false).await.code, 100);
         client.expect_ok(b"hello", b"/a hello").await;
@@ -603,9 +602,9 @@ async fn client_held_back(handle: Handle) {
     client.send(format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n", 1u64 << 40).as_bytes()).await;
     let piece = vec![b'x'; 1 << 20];
     let mut sent = 0;
-    while let Ok(count) = timeout(&handle, a_while(), client.stream.write(&piece)).await {
+    while let Ok(count) = timeout(&handle, a_while(), client.stream.0.write(&piece)).await {
         sent += count.unwrap();
-        assert!(sent < MOST_HELD);
+        assert!(sent < MORE_THAN_HELD);
     }
     // What was held back arrives whole once the handler reads.
     client.end_sending();
@@ -631,7 +630,7 @@ async fn writer_held_back(handle: Handle) {
     let mut before = usize::MAX;
     while written.load(Ordering::SeqCst) != before {
         before = written.load(Ordering::SeqCst);
-        assert!(before < MOST_HELD);
+        assert!(before < MORE_THAN_HELD);
         sleep(&handle, a_while()).await;
     }
 }

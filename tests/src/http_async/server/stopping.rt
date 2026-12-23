@@ -5,21 +5,22 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use beasync::net::{TcpListener, TcpStream};
+use beasync::net::TcpStream;
 use beasync::sync::{channel, oneshot};
 use beasync::{race, yield_now, Either, Handle, Runtime};
 use rattlebell__http_async::protocol::Limits;
 use rattlebell__http_async::{
-    serve, Aborted, Answer, Body, Deadlines, Headers, Incoming, Listener, Request, Response, Settings, Socket, Status,
+    serve, Aborted, Answer, Body, Deadlines, Headers, Incoming, Request, Response, Settings, Status,
 };
 
 use super::harness::{
-    answer_in_two_parts, ask_once, far_deadlines, get, path_of, post_chunked, with_deadlines, with_state, Client,
-    DropWitness, GreedySocket, Listening, Running, SingleListener, Stream, Work, GET,
+    answer_in_two_parts, ask_once, far_deadlines, get, path_of, post_chunked, serve_one, wait_until_closed,
+    with_deadlines, with_state, Client, DropWitness, GreedySocket, Listening, Running, ScriptedListener, Stream, Work,
+    GET, LAST_GET,
 };
+use crate::memory::pair;
 use crate::runtime::{bind, run_on_runtime, within_patience};
 
-const LAST_GET: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
 const UPGRADE: &[u8] = b"GET /upgrade HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n";
 
 pub fn run() {
@@ -74,21 +75,26 @@ async fn stop_with_waiting_connections(handle: Handle) {
 }
 
 async fn stop_within_a_head(handle: Handle) {
-    let work = Work::new();
-    let (listener, address) = bind(&handle);
-    let listener = WatchedListener { listener, work: work.clone() };
+    // More than the second request, or the client and the server would wait for each other.
+    const HELD_BETWEEN: usize = 64;
+
+    let (client, socket) = pair(HELD_BETWEEN);
+    let (arrivals, arriving) = channel::channel(1);
+    arrivals.try_send(Ok(socket)).ok().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
     let of_server = handle.clone();
     let serving = handle.spawn(async move {
-        serve(&of_server, patient_settings(), listener, answer, stopped).await
+        serve(&of_server, patient_settings(), ScriptedListener(arriving), answer, stopped).await
     });
-    let mut client = Client::connect(&handle, address).await;
-    client.send(&GET[..9]).await;
-    work.wait_for_arrival(&handle).await;
+    let mut client = Client::over(&handle, client);
+    let request = get(&format!("/{}", "a".repeat(HELD_BETWEEN)));
+    let (start, rest) = request.split_at(HELD_BETWEEN + 1);
+    // It has room only once the server has read a part of it.
+    client.send(start).await;
 
     stop.send(()).unwrap();
-    wait_until_refused(&handle, address).await;
-    client.send(&[&GET[9..], GET].concat()).await;
+    wait_until_closed(&handle, &arrivals).await;
+    client.send(&[rest, GET].concat()).await;
     let reply = client.read_reply(false).await;
     assert_eq!((reply.code, reply.header("connection")), (200, Some("close")));
     assert_eq!(client.read_to_end().await, b"");
@@ -297,15 +303,20 @@ async fn seat_of_an_upgrade(handle: Handle) {
 }
 
 async fn passing_errors_of_the_listener(handle: Handle) {
-    let (listener, address) = bind(&handle);
-    let (errors, failing) = channel::channel(2);
-    // EMFILE and ECONNABORTED.
+    let (client, socket) = pair(4096);
+    let (arrivals, arriving) = channel::channel(3);
+    // EMFILE and ECONNABORTED, and then a connection.
     for code in [24, 103] {
-        errors.try_send(io::Error::from_raw_os_error(code)).ok().unwrap();
+        arrivals.try_send(Err(io::Error::from_raw_os_error(code))).ok().unwrap();
     }
-    let failing = FailingListener { errors: failing, listener };
-    let serving = serve(&handle, patient_settings(), failing, answer, pending::<()>());
-    let answer = until_ready(ask_once(&handle, address, LAST_GET), serving).await;
+    arrivals.try_send(Ok(socket)).ok().unwrap();
+    let serving = serve(&handle, patient_settings(), ScriptedListener(arriving), answer, pending::<()>());
+    let asking = async {
+        let mut client = Client::over(&handle, client);
+        client.send(LAST_GET).await;
+        client.read_to_end().await
+    };
+    let answer = until_ready(asking, serving).await;
     assert!(answer.starts_with(b"HTTP/1.1 200 "));
 }
 
@@ -313,9 +324,9 @@ async fn lasting_errors_of_the_listener(handle: Handle) {
     // EBADF, and an error that comes from no kernel.
     for error in [io::Error::from_raw_os_error(9), io::Error::new(io::ErrorKind::Other, "gone")] {
         let expected = (error.raw_os_error(), error.to_string());
-        let (listener, address) = bind(&handle);
-        let (errors, failing) = channel::channel(1);
-        let failing = FailingListener { errors: failing, listener };
+        let (client, socket) = pair(4096);
+        let (arrivals, arriving) = channel::channel(1);
+        arrivals.try_send(Ok(socket)).ok().unwrap();
         let work = Work::new();
         let handler = with_state(work.clone(), |work, _| async move {
             work.reach_gate().await;
@@ -324,14 +335,14 @@ async fn lasting_errors_of_the_listener(handle: Handle) {
         });
         let of_server = handle.clone();
         let serving = handle.spawn(async move {
-            serve(&of_server, patient_settings(), failing, handler, pending::<()>()).await
+            serve(&of_server, patient_settings(), ScriptedListener(arriving), handler, pending::<()>()).await
         });
-        let mut client = Client::connect(&handle, address).await;
+        let mut client = Client::over(&handle, client);
         client.send(GET).await;
         work.wait_for_arrival(&handle).await;
 
-        errors.try_send(error).ok().unwrap();
-        wait_until_refused(&handle, address).await;
+        arrivals.try_send(Err(error)).ok().unwrap();
+        wait_until_closed(&handle, &arrivals).await;
         assert!(!serving.is_finished());
         work.gate.add_permits(1);
         let reply = client.read_reply(false).await;
@@ -344,13 +355,13 @@ async fn lasting_errors_of_the_listener(handle: Handle) {
 }
 
 async fn socket_of_single_bytes(handle: Handle) {
-    let (listener, address) = bind(&handle);
+    let (client, socket) = pair(1);
     let body: String = (0..2000).map(|number| format!("{} ", number)).collect();
     let handler = with_state(body.clone(), |body, _| async move { Response::new(Status::OK, Body::from(body)) });
-    let serving = serve(&handle, patient_settings(), NarrowListener(listener), handler, pending::<()>());
-    let answer = String::from_utf8(until_ready(ask_once(&handle, address, LAST_GET), serving).await).unwrap();
-    assert!(answer.starts_with("HTTP/1.1 200 "));
-    assert_eq!(answer.split_once("\r\n\r\n").unwrap().1, body);
+    let _serving = serve_one(&handle, patient_settings(), socket, handler);
+    let mut client = Client::over(&handle, client);
+    client.expect_ok(LAST_GET, body.as_bytes()).await;
+    assert_eq!(client.read_to_end().await, b"");
 }
 
 fn greedy_sockets() {
@@ -374,9 +385,7 @@ fn share_the_worker(socket: GreedySocket) {
     });
     let limits = Limits { body: u64::MAX, ..Limits::default() };
     let settings = Settings { limits, ..patient_settings() };
-    let listener = SingleListener::new(socket);
-    let of_server = handle.clone();
-    let serving = handle.spawn(async move { serve(&of_server, settings, listener, handler, pending::<()>()).await });
+    let serving = serve_one(&handle, settings, socket, handler);
     beasync::block_on(async {
         within_patience(&handle, "the first request", arrivals.recv()).await.unwrap();
         let other = handle.spawn(async {
@@ -404,88 +413,6 @@ async fn hang(work: Work, request: Request<Incoming>) -> Answer<Stream> {
     }
     hanging.await;
     Answer::from(answer(request).await)
-}
-
-/// Fails with each error it is sent before it accepts another connection of `listener`.
-struct FailingListener {
-    errors: channel::Receiver<io::Error>,
-    listener: TcpListener,
-}
-
-impl Listener for FailingListener {
-    type Socket = Stream;
-
-    async fn accept(&self) -> io::Result<Stream> {
-        match race(self.errors.recv(), self.listener.accept()).await {
-            Either::First(error) => Err(error.unwrap()),
-            Either::Second(accepted) => accepted.map(|(stream, _)| Stream(stream)),
-        }
-    }
-}
-
-/// Tells `work` of each read of its connections that gave bytes.
-struct WatchedListener {
-    listener: TcpListener,
-    work: Work,
-}
-
-impl Listener for WatchedListener {
-    type Socket = WatchedSocket;
-
-    async fn accept(&self) -> io::Result<WatchedSocket> {
-        let (stream, _) = self.listener.accept().await?;
-        Ok(WatchedSocket { stream, work: self.work.clone() })
-    }
-}
-
-struct WatchedSocket {
-    stream: TcpStream,
-    work: Work,
-}
-
-impl Socket for WatchedSocket {
-    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = self.stream.read(buffer).await?;
-        if count > 0 {
-            self.work.arrived.try_send(()).unwrap();
-        }
-        Ok(count)
-    }
-
-    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        self.stream.write(bytes).await
-    }
-
-    async fn shutdown(&self) -> io::Result<()> {
-        self.stream.shutdown(std::net::Shutdown::Write)
-    }
-}
-
-struct NarrowListener(TcpListener);
-
-impl Listener for NarrowListener {
-    type Socket = NarrowSocket;
-
-    async fn accept(&self) -> io::Result<NarrowSocket> {
-        self.0.accept().await.map(|(stream, _)| NarrowSocket(stream))
-    }
-}
-
-/// Writes one byte per call.
-struct NarrowSocket(TcpStream);
-
-impl Socket for NarrowSocket {
-    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buffer).await
-    }
-
-    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.write(&bytes[..1]).await
-    }
-
-    async fn shutdown(&self) -> io::Result<()> {
-        self.0.shutdown(std::net::Shutdown::Write)
-    }
 }
 
 async fn answer(_request: Request<Incoming>) -> Response<Body> {

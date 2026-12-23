@@ -8,13 +8,13 @@ use std::time::Duration;
 use beasync::sync::Semaphore;
 use beasync::time::{sleep, timeout};
 use beasync::{race, yield_now, Either, Handle, JoinHandle};
+use rattlebell__net_async::{Listener, Socket};
 
 use crate::accepting::{judge_accept_error, Retry};
 use crate::body::Incoming;
 use crate::connection::{run_connection, Answer, Handler};
 use crate::message::Request;
 use crate::settings::Settings;
-use crate::socket::{Listener, Socket};
 
 /// How long the server waits after an accept that failed for a want of files, memory, or a network.
 const ACCEPT_PAUSE_MILLIS: u64 = 100;

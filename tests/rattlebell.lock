@@ -31,6 +31,7 @@
       "dependencies": [
         "beasync",
         "rattlebell__datetime",
+        "rattlebell__net_async",
         "rattlebell__url"
       ]
     },

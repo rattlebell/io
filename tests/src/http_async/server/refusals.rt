@@ -14,7 +14,8 @@ use rattlebell__http_async::{
 use rattlebell__rand::Xoshiro256StarStar;
 
 use super::harness::{
-    far_deadlines, get, path_of, post, post_chunked, with_deadlines, with_state, Client, Running, Work, GET,
+    answer_without_end, far_deadlines, get, path_of, post, post_chunked, with_deadlines, with_state, Client, Running,
+    Work, GET,
 };
 use crate::runtime::{a_while, run_on_runtime, within_patience};
 
@@ -248,28 +249,18 @@ async fn clients_that_leave_a_body(handle: Handle) {
 }
 
 async fn clients_that_leave_a_response(handle: Handle) {
-    let (writing, writers) = channel::channel::<()>(1);
-    let writing = std::sync::Mutex::new(Some(writing));
-    let running = Running::start(&handle, Settings::default(), move |request: Request<Incoming>| {
-        // The channel closes once the function that writes the body is dropped.
-        let writing = if path_of(&request) == "/endless" { writing.lock().unwrap().take() } else { None };
-        async move {
-            if writing.is_none() {
-                return fine();
-            }
-            Response::new(Status::OK, Body::stream(move |mut writer| async move {
-                let _writing = writing;
-                loop {
-                    writer.write(vec![b'x'; 10_000]).await?;
-                }
-            }))
+    let work = Work::new();
+    let running = Running::start(&handle, Settings::default(), with_state(work.clone(), |work, request| async move {
+        match path_of(&request) {
+            "/endless" => answer_without_end(work, request).await,
+            _ => fine(),
         }
-    });
+    }));
     let mut client = running.connect().await;
     client.send(&get("/endless")).await;
     client.read_until(b"xxx").await;
     drop(client);
-    assert_eq!(within_patience(&handle, "the end of the function", writers.recv()).await, None);
+    work.wait_for_drop(&handle).await;
     expect_fine(&running).await;
 }
 
@@ -337,7 +328,7 @@ async fn client_that_resets_before_its_answer(handle: Handle) {
         let mut next = running.connect().await;
         next.send(&get("/fine")).await;
         // The handler keeps the only seat.
-        assert!(timeout(&handle, a_while(), next.stream.read(&mut [0; 1])).await.is_err());
+        assert!(timeout(&handle, a_while(), next.stream.0.read(&mut [0; 1])).await.is_err());
         work.gate.add_permits(1);
         assert_eq!(next.read_reply(false).await.body, b"fine");
     }
