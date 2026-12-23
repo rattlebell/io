@@ -1,0 +1,77 @@
+#![dialect(Rust)]
+
+//! The certificates of a PEM text, RFC 7468, as the files of roots hold them. It does no IO.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__base64::decode;
+use rattlebell__x509::{Certificate, TrustAnchor};
+
+const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
+
+/// The roots of a text, and how many certificates of it are none.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Roots {
+    /// The certificates that could be read, in the order of the text.
+    pub anchors: Vec<TrustAnchor>,
+    /// How many certificates were left out: one with broken base64 or without its end, one `rattlebell__x509` cannot
+    /// read, and one in the form `TRUSTED CERTIFICATE` of OpenSSL, whose rules of trust nothing here would follow.
+    pub left_out: usize,
+}
+
+/// A block between its first and its last line.
+struct Block<'a> {
+    label: &'a [u8],
+    /// The base64 without its line breaks.
+    body: Vec<u8>,
+}
+
+/// Reads every certificate of a PEM text. A caller that needs each of them looks at `Roots::left_out`.
+///
+/// Text between the blocks is skipped, and so is a block of another kind, such as a private key. The lines may end in
+/// CRLF and may be indented. No text panics, and the work and the memory grow with its length, which the caller bounds.
+pub fn parse_roots(text: &[u8]) -> Roots {
+    let mut roots = Roots { anchors: Vec::new(), left_out: 0 };
+    let mut open: Option<Block<'_>> = None;
+    for line in text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text).split(|byte| *byte == b'\n') {
+        let line = line.trim_ascii();
+        if let Some(label) = label_of(line, b"-----BEGIN ") {
+            // A block that is still open lost its end.
+            close(open.replace(Block { label, body: Vec::new() }), None, &mut roots);
+        } else if let Some(label) = label_of(line, b"-----END ") {
+            close(open.take(), Some(label), &mut roots);
+        } else if let Some(block) = &mut open {
+            block.body.extend_from_slice(line);
+        }
+    }
+    close(open, None, &mut roots);
+    roots
+}
+
+/// The label of a line that starts with `prefix` and ends as the first and the last line of a block do.
+fn label_of<'a>(line: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    line.strip_prefix(prefix)?.strip_suffix(b"-----")
+}
+
+/// Takes the certificate of `block`, whose last line has the label `end`, or counts it. Any other block does nothing.
+fn close(block: Option<Block<'_>>, end: Option<&[u8]>, roots: &mut Roots) {
+    let Some(Block { label, body }) = block else {
+        return;
+    };
+    let anchor = match label {
+        // The second is the name older programs write.
+        b"CERTIFICATE" | b"X509 CERTIFICATE" if end == Some(label) => read_anchor(&body),
+        b"CERTIFICATE" | b"X509 CERTIFICATE" | b"TRUSTED CERTIFICATE" => None,
+        _ => return,
+    };
+    match anchor {
+        Some(anchor) => roots.anchors.push(anchor),
+        None => roots.left_out += 1,
+    }
+}
+
+fn read_anchor(body: &[u8]) -> Option<TrustAnchor> {
+    let der = decode(std::str::from_utf8(body).ok()?).ok()?;
+    let certificate = Certificate::from_der(&der).ok()?;
+    Some(TrustAnchor::from_certificate(&certificate))
+}

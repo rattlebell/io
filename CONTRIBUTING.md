@@ -56,6 +56,11 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
    it expects and not for a time, and where a deadline is the thing tested, it sets a short one. `tests/src/runtime.rt`
    holds the runtime, the port, and the patience of such a test, and `tests/src/memory.rt` two sockets in memory for one
    that needs no kernel.
+
+   **Differs:** a test may talk to a foreign program as its peer. Rattle starts no process, so a script does, which runs
+   the test program beside the peer and names the port in the environment: `scripts/with-tls-peer.sh` starts the server
+   of `openssl` for `tls_async`. Without the peer the test program says that it left it out, and passes. So a peer only
+   confirms: each behaviour is also held against a server inside the test program.
 8. **`proofs/Lib.antt` and nothing else of proofs.** **Differs:** safe code that calls the kernel or awaits a future
    leaves goals, so each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default
    tactic of Rattle try them. No function states a contract yet, as "State" in the README says, so no manifest has a

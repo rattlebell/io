@@ -9,8 +9,8 @@ use beasync::sync::oneshot;
 use beasync::{join, join_all, yield_now, Handle, Runtime};
 use rattlebell__pool_async::{Limits, Pool, TakeError};
 
-use super::server::{begin, open_pool, patient, poll_once, take, Refused, Server, Step};
-use crate::runtime::{patience, run_on_runtime, wait_until, within_patience};
+use super::server::{begin, open_pool, patient, take, Refused, Server, Step};
+use crate::runtime::{patience, poll_once, run_on_runtime, wait_until, within_patience};
 
 /// How long the pool gives `ConnectionLifecycle::close`.
 const CLOSE_SECONDS: u64 = 5;

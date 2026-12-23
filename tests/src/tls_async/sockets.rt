@@ -1,0 +1,204 @@
+//! Sockets below a `TlsStream` that do what a network or a hostile server does.
+
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use rattlebell__net_async::{write_all, Socket};
+
+use super::server::Writer;
+use crate::memory::MemorySocket;
+
+/// Changes one byte of what comes, or cuts it off.
+pub struct Meddler {
+    socket: MemorySocket,
+    /// The place of the byte that is changed.
+    changed: Option<usize>,
+    /// How many bytes come before the end.
+    end: usize,
+    /// How many bytes came.
+    seen: AtomicUsize,
+}
+
+impl Meddler {
+    pub fn changing(socket: MemorySocket, place: usize) -> Meddler {
+        Meddler { socket, changed: Some(place), end: usize::MAX, seen: AtomicUsize::new(0) }
+    }
+
+    pub fn cutting(socket: MemorySocket, end: usize) -> Meddler {
+        Meddler { socket, changed: None, end, seen: AtomicUsize::new(0) }
+    }
+}
+
+impl Socket for Meddler {
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        let seen = self.seen.load(Ordering::Relaxed);
+        let room = buffer.len().min(self.end - seen);
+        if room == 0 {
+            return Ok(0);
+        }
+        let count = self.socket.read(&mut buffer[..room]).await?;
+        if let Some(place) = self.changed.filter(|place| (seen..seen + count).contains(place)) {
+            buffer[place - seen] ^= 1;
+        }
+        self.seen.fetch_add(count, Ordering::Relaxed);
+        Ok(count)
+    }
+
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.socket.write(bytes).await
+    }
+
+    async fn shutdown(&self) -> io::Result<()> {
+        self.socket.shutdown().await
+    }
+}
+
+/// Keeps what is written until it is flushed, as another TLS stream below would.
+pub struct Buffered {
+    socket: MemorySocket,
+    held: Mutex<Vec<u8>>,
+}
+
+impl Buffered {
+    pub fn new(socket: MemorySocket) -> Buffered {
+        Buffered { socket, held: Mutex::default() }
+    }
+}
+
+impl Socket for Buffered {
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.socket.read(buffer).await
+    }
+
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.held.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    /// Ends the side without the bytes that were not flushed.
+    async fn shutdown(&self) -> io::Result<()> {
+        self.socket.shutdown().await
+    }
+
+    fn flush(&self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(async {
+            let held = std::mem::take(&mut *self.held.lock().unwrap());
+            write_all(&self.socket, &held).await
+        })
+    }
+}
+
+/// Holds its owner to the contract of `Socket`: it panics when a call of `write`, `flush`, or `shutdown` begins while
+/// another one of them runs. A call runs from its first poll until it is ready or dropped, also while nobody polls it.
+pub struct Exclusive<S> {
+    socket: S,
+    /// Whether such a call runs.
+    pub is_busy: Arc<AtomicBool>,
+}
+
+impl<S> Exclusive<S> {
+    pub fn new(socket: S) -> Exclusive<S> {
+        Exclusive { socket, is_busy: Arc::default() }
+    }
+
+    fn begin(&self) -> Turn<'_> {
+        assert!(!self.is_busy.swap(true, Ordering::SeqCst), "two calls of the write side of a socket at once");
+        Turn { is_busy: &self.is_busy }
+    }
+}
+
+/// A call that runs. Its future holds it, so it ends with the future.
+struct Turn<'a> {
+    is_busy: &'a AtomicBool,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.is_busy.store(false, Ordering::SeqCst);
+    }
+}
+
+impl<S: Socket> Socket for Exclusive<S> {
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.socket.read(buffer).await
+    }
+
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        let _turn = self.begin();
+        self.socket.write(bytes).await
+    }
+
+    async fn shutdown(&self) -> io::Result<()> {
+        let _turn = self.begin();
+        self.socket.shutdown().await
+    }
+
+    fn flush(&self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(async {
+            let _turn = self.begin();
+            self.socket.flush().await
+        })
+    }
+}
+
+/// Has the next record of `source` ready at every read while that runs, and is a plain socket before and after.
+pub struct Endless {
+    pub socket: MemorySocket,
+    pub source: Arc<Source>,
+}
+
+/// A server that sends one record after another.
+pub struct Source {
+    /// Its keys, while it runs.
+    writer: Mutex<Option<Writer>>,
+    next: fn(&mut Writer) -> Vec<u8>,
+    count: AtomicUsize,
+}
+
+impl Source {
+    pub fn new(next: fn(&mut Writer) -> Vec<u8>) -> Source {
+        Source { writer: Mutex::new(None), next, count: AtomicUsize::new(0) }
+    }
+
+    pub fn start(&self, writer: Writer) {
+        *self.writer.lock().unwrap() = Some(writer);
+    }
+
+    /// Stops it, and hands back the keys for what follows.
+    pub fn stop(&self) -> Writer {
+        self.writer.lock().unwrap().take().unwrap()
+    }
+
+    /// How many records it sent.
+    pub fn count(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    fn next_record(&self) -> Option<Vec<u8>> {
+        let mut writer = self.writer.lock().unwrap();
+        let record = (self.next)(writer.as_mut()?);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        Some(record)
+    }
+}
+
+impl Socket for Endless {
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        let Some(record) = self.source.next_record() else {
+            return self.socket.read(buffer).await;
+        };
+        buffer[..record.len()].copy_from_slice(&record);
+        Ok(record.len())
+    }
+
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.socket.write(bytes).await
+    }
+
+    async fn shutdown(&self) -> io::Result<()> {
+        self.socket.shutdown().await
+    }
+}
