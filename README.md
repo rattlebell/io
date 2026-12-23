@@ -53,6 +53,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `proofs/Lib.antt`                 | the default tactic of the verified build, which each package carries a copy of            |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
 | `scripts/with-tls-peer.sh`        | runs the test program beside a TLS server of `openssl`, which `scripts/check.sh` does     |
+| `scripts/with-mysql-servers.sh`   | runs the test program beside real servers of MySQL and MariaDB in Docker, a step of CI    |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI    |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
 | `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI               |

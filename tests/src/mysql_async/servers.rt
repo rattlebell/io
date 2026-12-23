@@ -1,3 +1,127 @@
-//! Real servers, where the environment names some.
+//! Real servers of MySQL and MariaDB, where the environment names them. They confirm what the server in memory is
+//! written by: each behaviour here is also held without them.
+//!
+//! Each list of tests is a module with a `run` for one server, and a line in `run` here. It runs against all servers at
+//! the same time.
 
-pub fn run() {}
+mod logins;
+mod results;
+mod sessions;
+mod statements;
+mod values;
+
+use std::future::Future;
+
+use beasync::Handle;
+use rattlebell__mysql_async::{beasync_connector, beasync_sockets, Client, Settings, SslMode, Trust};
+use rattlebell__tls_async::pem::parse_roots;
+
+use crate::runtime::run_on_runtime;
+use crate::tls_async::certificates::LOCAL_ROOT;
+
+beasync_sockets!(Stream);
+beasync_connector!(Connecting, Stream);
+
+type Connection = rattlebell__mysql_async::Connection<Stream>;
+
+/// The variable `scripts/with-mysql-servers.sh` hands the names of the servers and their ports over in.
+const SERVERS: &str = "MYSQL_SERVERS";
+
+/// The password of the accounts that have one.
+const PASSWORD: &str = "open sesame";
+
+/// Every connection is protected or not, and nothing else differs between the two.
+const MODES: [SslMode; 2] = [SslMode::Verified, SslMode::Disabled];
+
+/// What the script starts. A server it names is one of these, and none of them may be missing.
+const KNOWN: [Known; 6] = [
+    Known { name: "mysql-8.4", collation: "utf8mb4_0900_ai_ci", accounts: &["sha2", "native"] },
+    Known { name: "mysql-9.7", collation: "utf8mb4_0900_ai_ci", accounts: &["sha2"] },
+    Known { name: "mariadb-10.11", collation: "utf8mb4_general_ci", accounts: &["native"] },
+    Known { name: "mariadb-11.4", collation: "utf8mb4_uca1400_ai_ci", accounts: &["sha2", "native"] },
+    Known { name: "mariadb-11.8", collation: "utf8mb4_uca1400_ai_ci", accounts: &["sha2", "native"] },
+    Known { name: "mariadb-12.3", collation: "utf8mb4_uca1400_ai_ci", accounts: &["sha2", "native"] },
+];
+
+/// What is known of a server before a test asks it.
+struct Known {
+    /// The program and its version.
+    name: &'static str,
+    /// The one of `utf8mb4` by default.
+    collation: &'static str,
+    /// Those with a password, each named by its method.
+    accounts: &'static [&'static str],
+}
+
+pub fn run() {
+    let Ok(named) = std::env::var(SERVERS) else {
+        println!("mysql_async: the real servers are left out, since {} names none", SERVERS);
+        return;
+    };
+    let ports = read_ports(&named);
+    run_beside(&ports, logins::run);
+    run_beside(&ports, sessions::run);
+    run_beside(&ports, values::run);
+    run_beside(&ports, statements::run);
+    run_beside(&ports, results::run);
+    println!("mysql_async: held against {}", named);
+}
+
+/// The port of each server of `KNOWN`, in its order.
+fn read_ports(named: &str) -> Vec<u16> {
+    let servers: Vec<_> = named.split(' ').map(|server| server.split_once('=').unwrap()).collect();
+    let names: Vec<_> = servers.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, KNOWN.iter().map(|known| known.name).collect::<Vec<_>>());
+    servers.iter().map(|(_, port)| port.parse().unwrap()).collect()
+}
+
+/// Runs `list` against every server at the same time. A failed check ends the program with its line.
+fn run_beside<T, F>(ports: &[u16], list: T)
+where
+    T: Fn(Server) -> F,
+    F: Future<Output = ()> + Send + 'static,
+{
+    run_on_runtime(|handle| async move {
+        let start = |(known, port): (&'static Known, &u16)| {
+            handle.spawn(list(Server { handle: handle.clone(), known, port: *port }))
+        };
+        let tasks: Vec<_> = KNOWN.iter().zip(ports).map(start).collect();
+        for task in tasks {
+            assert!(task.await.is_ok());
+        }
+    });
+}
+
+/// A real server.
+struct Server {
+    handle: Handle,
+    known: &'static Known,
+    port: u16,
+}
+
+impl Server {
+    /// Those of the account without a password, in the database the tests use.
+    fn settings(&self, mode: SslMode) -> Settings {
+        let mut settings = Settings::new("localhost", "open");
+        settings.port = self.port;
+        settings.database = Some(String::from("test"));
+        settings.ssl_mode = mode;
+        settings.trust = Trust::Anchors(parse_roots(LOCAL_ROOT.as_bytes()).anchors);
+        settings
+    }
+
+    fn client(&self, settings: Settings) -> Client<Connecting> {
+        Client::new(&self.handle, Connecting, settings).unwrap()
+    }
+
+    async fn connect(&self, mode: SslMode) -> Connection {
+        match self.client(self.settings(mode)).connect().await {
+            Ok(connection) => connection,
+            Err(error) => panic!("{} {:?}: {:?}", self.known.name, mode, error),
+        }
+    }
+
+    fn is_mariadb(&self) -> bool {
+        self.known.name.starts_with("mariadb")
+    }
+}
