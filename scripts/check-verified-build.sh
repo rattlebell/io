@@ -6,7 +6,8 @@
 # that fails, which https://rattlebell.com/docs/checking explains under "Exit status", or 0.
 set -eu
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+# Without the CDPATH of the caller, under which cd may find another folder and print it.
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 
 # The digest the tag 0.1.2 of ghcr.io/rattlebell/checker names, as docker pull ghcr.io/rattlebell/checker:0.1.2 prints
 # it. No page names the digest the registry pins, so this copy can lag the image of the platform: renew it with each
@@ -18,7 +19,9 @@ checker_image="ghcr.io/rattlebell/checker@sha256:9f3c6e2e066d06b8dfd6108c7b5e5af
 docker run --rm --init --platform linux/amd64 --user checker --env HOME=/home/checker --env TINI_KILL_PROCESS_GROUP=1 \
   --volume "$root:/io:ro" --workdir /home/checker --entrypoint sh "$checker_image" -euc '
     mkdir project
-    for folder in packages tests examples; do
+    # With no condition, so a checkout the container cannot read fails here in place of passing with nothing checked.
+    cp -R /io/tests project/
+    for folder in packages examples; do
       [ ! -d "/io/$folder" ] || cp -R "/io/$folder" project/
     done
     # Without what an earlier build on the machine left behind, the copy starts as a fresh checkout does.

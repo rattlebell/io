@@ -12,7 +12,8 @@ fail() {
 
 [ "$#" -eq 1 ] || fail "usage: scripts/check-tag.sh <name>-v<version>"
 tag=$1
-root=$(cd "$(dirname "$0")/.." && pwd)
+# Without the CDPATH of the caller, under which cd may find another folder and print it.
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 
 case "$tag" in
   *-v*) ;;

@@ -18,8 +18,17 @@ const SECTION_HEADING_PREFIX = '## ';
 
 // The merges of main as the checkout last fetched it, not those of HEAD: a release branch may stand behind main, and
 // a pull request that merged since is part of the release all the same. -z ends each commit with a NUL, and %s%n%b
-// prints its subject and, from the next line on, its body.
-export const mergeLogArguments = ['log', '-z', '--first-parent', '--merges', '--format=%s%n%b', 'origin/main'];
+// prints its subject and, from the next line on, its body. Under log.showSignature git would print the answer of gpg
+// before the subject of a signed merge, whatever the format.
+export const mergeLogArguments = [
+  'log',
+  '-z',
+  '--first-parent',
+  '--merges',
+  '--no-show-signature',
+  '--format=%s%n%b',
+  'origin/main',
+];
 
 const mergeSubjectPattern = /^Merge pull request #(?<number>[0-9]+) from \S+$/u;
 

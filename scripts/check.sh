@@ -7,7 +7,8 @@
 # pass. scripts/check-verified-build.sh is the other check.
 set -eu
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+# Without the CDPATH of the caller, under which cd may find another folder and print it.
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 bell="$root/node_modules/.bin/bell"
 
 # The distroless image bell builds in. A copy of COMPILER_CONTAINER_IMAGE in

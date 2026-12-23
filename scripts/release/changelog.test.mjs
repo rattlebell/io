@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { devNull, tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
@@ -16,6 +14,7 @@ import {
   mergeLogArguments,
   parseMergeLog,
 } from './changelog.mjs';
+import { runGit, withTestRepository } from './test-repository.mjs';
 
 // A merge commit as git prints it with mergeLogArguments: the subject, the body from the next line on, and a NUL.
 const buildMergeCommit = (subject, bodyLines) =>
@@ -60,63 +59,67 @@ const buildChanges = (pullRequests, changelog, version) =>
   });
 };
 
-// Git takes its repository from a variable such as GIT_DIR before the folder it runs in, so the test passes on none
-// of the git variables of its own process, and sets the identity of no person and no configuration of the machine.
-const gitEnvironment = {
-  ...Object.fromEntries(Object.entries(process.env).filter((entry) => !entry[0].startsWith('GIT_'))),
-  GIT_CONFIG_GLOBAL: devNull,
-  GIT_CONFIG_NOSYSTEM: '1',
-  GIT_AUTHOR_NAME: 'test',
-  GIT_AUTHOR_EMAIL: 'test@example.invalid',
-  GIT_COMMITTER_NAME: 'test',
-  GIT_COMMITTER_EMAIL: 'test@example.invalid',
-};
-
-const runGit = (repositoryFolder, gitArguments) =>
+// Merges the pull request #9 into main, and leaves the checkout on a branch that stands behind it.
+const mergeTestPullRequest = (repositoryFolder) =>
 {
-  return execFileSync('git', gitArguments, {
-    cwd: repositoryFolder,
-    encoding: 'utf8',
-    env: gitEnvironment,
-    stdio: 'pipe',
-  });
+  runGit(repositoryFolder, ['commit', '--quiet', '--allow-empty', '--message', 'chore(repo): start']);
+  runGit(repositoryFolder, ['branch', 'release/next']);
+  runGit(repositoryFolder, ['checkout', '--quiet', '-b', 'feat/hex-upper']);
+  runGit(repositoryFolder, ['commit', '--quiet', '--allow-empty', '--message', 'feat(hex): plan the digits']);
+  runGit(repositoryFolder, ['checkout', '--quiet', 'main']);
+  runGit(repositoryFolder, [
+    'merge',
+    '--quiet',
+    '--no-ff',
+    '--message',
+    'Merge pull request #9 from rattlebell/feat/hex-upper',
+    '--message',
+    'feat(hex): decode upper case digits',
+    'feat/hex-upper',
+  ]);
+  runGit(repositoryFolder, ['update-ref', 'refs/remotes/origin/main', 'main']);
+  runGit(repositoryFolder, ['checkout', '--quiet', 'release/next']);
 };
 
 describe('mergeLogArguments', () =>
 {
   it('reads the merges of origin/main, also on a branch that stands behind it', async () =>
   {
-    const repositoryFolder = await mkdtemp(join(tmpdir(), 'io-merge-log-'));
-
-    try
+    await withTestRepository((repositoryFolder) =>
     {
-      runGit(repositoryFolder, ['init', '--quiet', '--initial-branch=main']);
-      runGit(repositoryFolder, ['commit', '--quiet', '--allow-empty', '--message', 'chore(repo): start']);
-      runGit(repositoryFolder, ['branch', 'release/next']);
-      runGit(repositoryFolder, ['checkout', '--quiet', '-b', 'feat/hex-upper']);
-      runGit(repositoryFolder, ['commit', '--quiet', '--allow-empty', '--message', 'feat(hex): plan the digits']);
-      runGit(repositoryFolder, ['checkout', '--quiet', 'main']);
-      runGit(repositoryFolder, [
-        'merge',
-        '--quiet',
-        '--no-ff',
-        '--message',
-        'Merge pull request #9 from rattlebell/feat/hex-upper',
-        '--message',
-        'feat(hex): decode upper case digits',
-        'feat/hex-upper',
-      ]);
-      runGit(repositoryFolder, ['update-ref', 'refs/remotes/origin/main', 'main']);
-      runGit(repositoryFolder, ['checkout', '--quiet', 'release/next']);
+      mergeTestPullRequest(repositoryFolder);
 
       assert.deepEqual(parseMergeLog(runGit(repositoryFolder, mergeLogArguments)), [
         { number: 9, title: 'feat(hex): decode upper case digits' },
       ]);
-    }
-    finally
+    });
+  });
+
+  it('reads a signed merge under log.showSignature, where git prints the answer of gpg first', async () =>
+  {
+    await withTestRepository(async (repositoryFolder) =>
     {
-      await rm(repositoryFolder, { recursive: true, force: true });
-    }
+      mergeTestPullRequest(repositoryFolder);
+
+      const signature = 'gpgsig -----BEGIN PGP SIGNATURE-----\n \n dGVzdA==\n -----END PGP SIGNATURE-----\n';
+      const merge = runGit(repositoryFolder, ['cat-file', 'commit', 'origin/main']);
+      const signedMerge = merge.replace('\n\n', `\n${signature}\n`);
+      const signedMergeId = runGit(
+        repositoryFolder,
+        ['hash-object', '-t', 'commit', '-w', '--stdin'],
+        signedMerge,
+      ).trim();
+      const gpgPath = join(repositoryFolder, 'gpg.sh');
+
+      await writeFile(gpgPath, '#!/bin/sh\necho "gpg: Signature made by a test" >&2\nexit 1\n', { mode: 0o755 });
+      runGit(repositoryFolder, ['update-ref', 'refs/remotes/origin/main', signedMergeId]);
+      runGit(repositoryFolder, ['config', 'gpg.program', gpgPath]);
+      runGit(repositoryFolder, ['config', 'log.showSignature', 'true']);
+
+      assert.deepEqual(parseMergeLog(runGit(repositoryFolder, mergeLogArguments)), [
+        { number: 9, title: 'feat(hex): decode upper case digits' },
+      ]);
+    });
   });
 });
 

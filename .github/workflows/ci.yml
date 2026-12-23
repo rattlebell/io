@@ -45,3 +45,8 @@ jobs:
         with:
           persist-credentials: false
       - run: scripts/check-verified-build.sh --timeout 900
+      # From a checkout without the test program the script has to fail, not to pass with nothing checked.
+      - run: |
+          mkdir -p "$RUNNER_TEMP/empty/scripts"
+          cp scripts/check-verified-build.sh "$RUNNER_TEMP/empty/scripts/"
+          ! "$RUNNER_TEMP/empty/scripts/check-verified-build.sh"
