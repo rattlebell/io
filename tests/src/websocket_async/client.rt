@@ -1,1 +1,310 @@
-pub fn run() {}
+//! How a client gets from a URL to a connection, and what it makes of every other answer.
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use beasync::{join, Handle};
+use rattlebell__base64::decode;
+use rattlebell__http_async::Answer;
+use rattlebell__net_async::{self as net, Connector, Socket};
+use rattlebell__tls_async::HandshakeError;
+use rattlebell__websocket_async::{accept, connect, connect_over, ConnectError, Connection, Message, Request};
+
+use super::harness::{answer_to, client_side, far_settings, frame, open_policy, Connecting, Peer, Stream, ROOMY, TEXT};
+use crate::http_async::server::harness::{far_deadlines, with_deadlines, with_state, Running};
+use crate::memory::{pair, MemorySocket};
+use crate::pool_async::server::begin;
+use crate::runtime::{bind, patience, run_on_runtime, within_patience};
+use crate::tls_async::certificates::ROOT;
+use crate::tls_async::harness::{connected as connected_by_tls, trusting};
+use crate::tls_async::server::{Script, Server, APPLICATION_DATA};
+
+pub fn run() {
+    run_on_runtime(line_and_host_of_a_request);
+    run_on_runtime(headers_of_a_request);
+    run_on_runtime(echo_over_tcp);
+    run_on_runtime(echo_over_tls);
+    run_on_runtime(certificate_of_another_host);
+    run_on_runtime(no_config_for_tls);
+    run_on_runtime(answers_that_open_nothing);
+    run_on_runtime(refusals_keep_their_headers);
+    run_on_runtime(answer_and_frame_in_one_write);
+    run_on_runtime(deadline);
+    run_on_runtime(dropped_call);
+    run_on_runtime(nobody_listens);
+}
+
+/// Gives the one socket it has, and fails the test where a client asks without one.
+struct OneSocket(Mutex<Option<MemorySocket>>);
+
+impl Connector for OneSocket {
+    type Socket = MemorySocket;
+
+    async fn connect(&self, _handle: &Handle, _address: SocketAddr) -> io::Result<MemorySocket> {
+        let socket = self.0.lock().unwrap().take();
+        Ok(socket.expect("a client asked for a connection"))
+    }
+}
+
+/// Connects to a peer that answers the head of the request by `answer`, and then ends its side where `is_last`.
+async fn answered(
+    handle: &Handle,
+    request: &Request,
+    answer: impl FnOnce(&str) -> Vec<u8>,
+    is_last: bool,
+) -> Result<Connection, ConnectError> {
+    let (of_client, of_peer) = pair(ROOMY);
+    let mut peer = Peer::over(handle, of_peer, false);
+    let answering = async {
+        let head = peer.read_head().await;
+        peer.send(&answer(&head)).await;
+        if is_last {
+            peer.socket.shutdown().await.unwrap();
+        }
+    };
+    join(connect_over(handle, of_client, request, far_settings(), patience()), answering).await.0
+}
+
+/// The head of the request as it goes out.
+async fn head_of(handle: &Handle, request: &Request) -> String {
+    let (of_client, of_peer) = pair(ROOMY);
+    let _connecting = begin(connect_over(handle, of_client, request, far_settings(), patience())).await;
+    Peer::over(handle, of_peer, false).read_head().await
+}
+
+/// Sends a text through an echo.
+async fn expect_echo(handle: &Handle, client: Connection) {
+    let (sender, mut receiver) = client.split();
+    sender.send("hello").await.unwrap();
+    let echoed = within_patience(handle, "the echo", receiver.receive()).await;
+    assert_eq!(echoed, Ok(Message::Text(String::from("hello"))));
+}
+
+async fn line_and_host_of_a_request(handle: Handle) {
+    let cases = [
+        ("ws://a.example", "/", "a.example"),
+        ("ws://a.example:80/chat", "/chat", "a.example"),
+        ("ws://a.example:8080/chat?room=7&x", "/chat?room=7&x", "a.example:8080"),
+        ("wss://a.example:443/?q", "/?q", "a.example"),
+        ("wss://a.example:80/", "/", "a.example:80"),
+        ("WS://[::1]:9000/", "/", "[::1]:9000"),
+    ];
+    for (url, target, host) in cases {
+        let head = head_of(&handle, &Request::new(url).unwrap()).await;
+        assert!(head.starts_with(&format!("GET {} HTTP/1.1\r\n", target)), "{}: {}", url, head);
+        assert!(head.to_ascii_lowercase().contains(&format!("\r\nhost: {}\r\n", host)), "{}: {}", url, head);
+    }
+}
+
+async fn headers_of_a_request(handle: Handle) {
+    let request = Request::new("ws://a.example/")
+        .unwrap()
+        .with_header("Origin", "https://a.example")
+        .unwrap()
+        .with_credential("Authorization", "Bearer token")
+        .unwrap()
+        .with_subprotocols(&["soap", "chat"])
+        .unwrap();
+    let mut keys = Vec::new();
+    for _ in 0..2 {
+        let head = head_of(&handle, &request).await;
+        let mut headers = Vec::new();
+        for line in head.trim_end().lines().skip(1) {
+            let (name, value) = line.split_once(": ").unwrap();
+            match name.to_ascii_lowercase().as_str() {
+                "sec-websocket-key" => keys.push(value.to_string()),
+                name => headers.push(format!("{}: {}", name, value)),
+            }
+        }
+        headers.sort();
+        assert_eq!(headers, [
+            "authorization: Bearer token",
+            "connection: Upgrade",
+            "host: a.example",
+            "origin: https://a.example",
+            "sec-websocket-protocol: soap, chat",
+            "sec-websocket-version: 13",
+            "upgrade: websocket",
+        ]);
+    }
+    assert_eq!(keys.len(), 2);
+    assert!(keys.iter().all(|key| decode(key).unwrap().len() == 16));
+    assert!(keys[0] != keys[1], "a key came twice");
+}
+
+async fn echo_over_tcp(handle: Handle) {
+    let handler = with_state(handle.clone(), |handle, request| async move {
+        let echo = |connection: Connection| async move {
+            let (sender, mut receiver) = connection.split();
+            while let Ok(message) = receiver.receive().await {
+                sender.send(message).await.unwrap();
+            }
+        };
+        let answer: Answer<Stream> = accept(&handle, &request, &open_policy(far_settings()), echo).unwrap();
+        answer
+    });
+    let running = Running::start(&handle, with_deadlines(far_deadlines()), handler);
+    let request = Request::new(&format!("ws://{}/", running.address)).unwrap();
+    let client = connect(&handle, &Connecting, None, &request, far_settings(), patience()).await.unwrap();
+    expect_echo(&handle, client).await;
+}
+
+/// By `connect_over`, since the name in the certificate of the server has no address that `connect` could look up.
+async fn echo_over_tls(handle: Handle) {
+    let (stream, Server { mut reader, mut writer, .. }) = connected_by_tls(&handle, ROOMY).await;
+    let request = Request::new("wss://server.example/").unwrap();
+    let connecting = connect_over(&handle, stream, &request, far_settings(), patience());
+    let answering = async {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.extend(reader.data(1).await);
+        }
+        writer.send(APPLICATION_DATA, answer_to(&String::from_utf8(head).unwrap(), "").as_bytes()).await;
+    };
+    let (client, ()) = within_patience(&handle, "the handshake", join(connecting, answering)).await;
+    let echoing = async {
+        // Two bytes of a head and four of a mask stand before the text.
+        let sent = reader.data(11).await;
+        let text: Vec<u8> = (0..5).map(|index| sent[6 + index] ^ sent[2 + index % 4]).collect();
+        writer.send(APPLICATION_DATA, &frame(TEXT, &text, false)).await;
+    };
+    join(expect_echo(&handle, client.unwrap()), echoing).await;
+}
+
+async fn certificate_of_another_host(handle: Handle) {
+    let (of_client, of_server) = pair(ROOMY);
+    let connector = OneSocket(Mutex::new(Some(of_client)));
+    let config = trusting(ROOT);
+    let request = Request::new("wss://localhost/").unwrap();
+    let connecting = connect(&handle, &connector, Some(&config), &request, far_settings(), patience());
+    let shaking_hands = join(connecting, Server::accept(of_server, Script::default()));
+    let (client, server) = within_patience(&handle, "the end of the handshake", shaking_hands).await;
+    assert!(matches!(client, Err(ConnectError::Tls(HandshakeError::Tls(_)))), "{:?}", client.err());
+    // The server got an alert, and no request.
+    assert!(matches!(server, Err(Some(_))));
+}
+
+async fn no_config_for_tls(handle: Handle) {
+    let connector = OneSocket(Mutex::new(None));
+    let request = Request::new("wss://localhost/").unwrap();
+    let client = connect(&handle, &connector, None, &request, far_settings(), patience()).await;
+    assert!(matches!(client, Err(ConnectError::NoTlsConfig)), "{:?}", client.err());
+}
+
+async fn answers_that_open_nothing(handle: Handle) {
+    let switching = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n";
+    let without_accept = format!("{}\r\n", switching);
+    let wrong_accept = format!("{}Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", switching);
+    let endless = format!("HTTP/1.1 101 Switching Protocols\r\nx: {}", "x".repeat(ROOMY / 2));
+    let interims = "HTTP/1.1 103 Early Hints\r\n\r\n".repeat(1000);
+    type Build<'a> = &'a dyn Fn(&str) -> String;
+    let cases: [(Build, bool, &str); 11] = [
+        (&|_| without_accept.clone(), false, "Handshake(Header(Missing { name: \"Sec-WebSocket-Accept\" }))"),
+        (&|_| wrong_accept.clone(), false, "Handshake(WrongAccept)"),
+        (
+            &|head| answer_to(head, "Sec-WebSocket-Extensions: permessage-deflate\r\n"),
+            false,
+            "Handshake(UnexpectedExtension)",
+        ),
+        (&|head| answer_to(head, "Sec-WebSocket-Protocol: soap\r\n"), false, "Handshake(UnofferedSubprotocol)"),
+        (&|head| answer_to(head, "").replace("websocket", "h2c"), false, "Http(InvalidUpgrade)"),
+        (&|_| String::from("SSH-2.0-OpenSSH_9.6\r\n"), false, "Http(InvalidStatusLine)"),
+        (&|_| String::new(), true, "Http(ClosedBeforeResponse)"),
+        (&|head| answer_to(head, "").trim_end().to_string(), true, "Http(ClosedInsideResponse)"),
+        (&|_| endless.clone(), false, "Http(HeadTooLarge)"),
+        (&|_| interims.clone(), false, "Http(TooManyInterimResponses)"),
+        (&|_| String::from("HTTP/1.1 503 Busy\r\n\r\n"), false, "Refused(503)"),
+    ];
+    let request = Request::new("ws://a/").unwrap().with_subprotocols(&["chat"]).unwrap();
+    for (build, is_last, expected) in cases {
+        let client = answered(&handle, &request, |head| build(head).into_bytes(), is_last).await;
+        assert_eq!(client.err().map(|error| format!("{:?}", error)).as_deref(), Some(expected));
+    }
+}
+
+async fn refusals_keep_their_headers(handle: Handle) {
+    let cases = [
+        (401, "www-authenticate", "Bearer realm=\"secret\""),
+        (302, "location", "https://a/?token=secret"),
+    ];
+    for (status, name, value) in cases {
+        let answer = format!("HTTP/1.1 {} No\r\n{}: {}\r\nContent-Length: 9\r\n\r\n", status, name, value);
+        let client = answered(&handle, &Request::new("ws://a/").unwrap(), |_| answer.into_bytes(), false).await;
+        let Err(error) = client else {
+            panic!("a {} opened a connection", status);
+        };
+        for shown in [format!("{:?}", error), format!("{}", error)] {
+            assert!(shown.contains(&status.to_string()) && !shown.contains("secret"), "{}", shown);
+        }
+        let ConnectError::Refused(response) = error else {
+            panic!("{}", error);
+        };
+        assert_eq!((response.status(), response.headers().get_str(name)), (status, Some(value)));
+    }
+}
+
+/// An interim response comes before the 101, and the first frame behind it.
+async fn answer_and_frame_in_one_write(handle: Handle) {
+    let request = Request::new("ws://a/").unwrap().with_subprotocols(&["soap", "chat"]).unwrap();
+    let answer = |head: &str| {
+        let interim = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+        let switching = answer_to(head, "Sec-WebSocket-Protocol: chat\r\n");
+        [interim, switching.as_bytes(), &frame(TEXT, b"early", false)].concat()
+    };
+    let client = answered(&handle, &request, answer, false).await.unwrap();
+    assert_eq!(client.subprotocol(), Some("chat"));
+    let (_sender, mut receiver) = client.split();
+    let first = within_patience(&handle, "the first message", receiver.receive()).await;
+    assert_eq!(first, Ok(Message::Text(String::from("early"))));
+
+    let (client, _peer) = client_side(&handle, ROOMY, far_settings()).await;
+    assert_eq!(client.subprotocol(), None);
+}
+
+async fn deadline(handle: Handle) {
+    let most = Duration::from_millis(50);
+    // The kernel takes the connection, and nobody reads it.
+    let (_listener, address) = bind(&handle);
+    let request = Request::new(&format!("ws://{}/", address)).unwrap();
+    let over_tls = Request::new("wss://localhost/").unwrap();
+    let config = trusting(ROOT);
+    let (of_client, _silent) = pair(ROOMY);
+    let (of_tls_client, _also_silent) = pair(ROOMY);
+    let connector = OneSocket(Mutex::new(Some(of_tls_client)));
+    let start = Instant::now();
+    let calls = join(
+        connect(&handle, &Connecting, None, &request, far_settings(), most),
+        join(
+            connect_over(&handle, of_client, &request, far_settings(), most),
+            connect(&handle, &connector, Some(&config), &over_tls, far_settings(), most),
+        ),
+    );
+    let (by_tcp, (over_socket, by_tls)) = within_patience(&handle, "the deadline", calls).await;
+    assert!(start.elapsed() >= most);
+    for client in [by_tcp, over_socket, by_tls] {
+        assert!(matches!(client, Err(ConnectError::TimedOut)), "{:?}", client.err());
+    }
+}
+
+async fn dropped_call(handle: Handle) {
+    let (of_client, of_peer) = pair(ROOMY);
+    let request = Request::new("ws://a/").unwrap();
+    let connecting = begin(connect_over(&handle, of_client, &request, far_settings(), patience())).await;
+    let mut peer = Peer::over(&handle, of_peer, false);
+    peer.read_head().await;
+    drop(connecting);
+    peer.expect_end().await;
+}
+
+async fn nobody_listens(handle: Handle) {
+    let (listener, address) = bind(&handle);
+    drop(listener);
+    let request = Request::new(&format!("ws://{}/", address)).unwrap();
+    let client = connect(&handle, &Connecting, None, &request, far_settings(), patience()).await;
+    let Err(ConnectError::Reach(net::ConnectError::Refused(failures))) = client else {
+        panic!("{:?}", client.err());
+    };
+    assert_eq!(failures.iter().map(|(tried, _)| *tried).collect::<Vec<_>>(), [address]);
+}
