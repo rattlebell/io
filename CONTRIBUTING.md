@@ -59,9 +59,10 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
 
    **Differs:** a test may talk to a foreign program as its peer. Rattle starts no process, so a script does, which runs
    the test program beside the peer and names the port in the environment: `scripts/with-tls-peer.sh` starts the server
-   of `openssl` for `tls_async`, and `scripts/with-redis-peers.sh` takes the containers of Redis and Valkey that CI runs
-   for `redis_async`. Without the peer the test program says that it left it out, and passes. So a peer only confirms:
-   each behaviour is also held against a server inside the test program.
+   of `openssl` for `tls_async`, `scripts/with-redis-peers.sh` takes the containers of Redis and Valkey that CI runs for
+   `redis_async`, and `scripts/check-autobahn.sh`, a job of CI of its own, starts the Autobahn test suite for
+   `websocket_async`. Without the peer the test program says that it left it out, and passes. So a peer only confirms:
+   each behaviour is also held against a server or a client inside the test program.
 8. **`proofs/Lib.antt` and nothing else of proofs.** **Differs:** safe code that calls the kernel or awaits a future
    leaves goals, so each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default
    tactic of Rattle try them. No function states a contract yet, as "State" in the README says, so no manifest has a
