@@ -1,4 +1,5 @@
 mod address;
+mod connector;
 mod cookies;
 mod cookies_in_use;
 mod exchange;

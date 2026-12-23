@@ -1,1 +1,134 @@
-pub fn run() {}
+//! Requests through the tunnel of a proxy. `tls.rt` has those of `https`.
+
+use std::time::Duration;
+
+use beasync::{join, Handle};
+use rattlebell__http_client_async::{
+    Authorization, Deadlines, Error, Phase, Proxy, ResponseError, Settings, SettingsError,
+};
+
+use super::connector::{answer, dialing, expect_close, plain, HELLO};
+use crate::runtime::run_on_runtime;
+
+/// A name that exists nowhere: the proxy looks it up, not the client.
+const SHOP: &str = "http://shop.example/basket?id=7";
+
+const ACCEPTED: &str = "HTTP/1.1 200 Connection established\r\n\r\n";
+
+pub fn run() {
+    urls_of_a_proxy();
+    run_on_runtime(plain_http);
+    run_on_runtime(interim_response);
+    run_on_runtime(refusals);
+    run_on_runtime(proxy_that_says_nothing);
+}
+
+fn proxied() -> Settings {
+    Settings { proxy: Some(Proxy::new("http://192.0.2.9:3128").unwrap()), ..plain() }
+}
+
+fn urls_of_a_proxy() {
+    for url in ["http://127.0.0.1:3128", "HTTP://proxy.example:8080/", "http://proxy.example", "http://[::1]:3128"] {
+        assert!(Proxy::new(url).is_ok(), "{}", url);
+    }
+    for url in [
+        "",
+        "proxy.example:3128",
+        "//proxy.example:3128",
+        "https://proxy.example:3128",
+        "socks5://proxy.example:1080",
+        "http://user:s3cret@proxy.example:3128",
+        "http://proxy.example:3128/path",
+        "http://proxy.example:3128/?a",
+        "http://proxy.example:3128#a",
+        "http://:3128",
+        "http://proxy.example:99999",
+        "http://proxy example",
+    ] {
+        assert!(matches!(Proxy::new(url), Err(SettingsError::Proxy)), "{}", url);
+    }
+}
+
+async fn plain_http(handle: Handle) {
+    let authorization = Authorization::basic("user", "s3cret").unwrap();
+    let proxy = Proxy::new("http://192.0.2.9").unwrap().with_authorization(authorization);
+    let (client, arrivals) = dialing(&handle, Settings { proxy: Some(proxy), ..plain() });
+    let (response, mut peer) = join(client.get(SHOP).send(), async {
+        let (address, mut peer) = arrivals.next_from().await;
+        assert_eq!(address.to_string(), "192.0.2.9:80");
+        let tunnel = "CONNECT shop.example:80 HTTP/1.1\r\nhost: shop.example:80\r\n\
+            proxy-authorization: Basic dXNlcjpzM2NyZXQ=\r\n\r\n";
+        assert_eq!(answer(&mut peer, ACCEPTED).await, tunnel);
+        // The server behind the tunnel never sees the password.
+        let request = "GET /basket?id=7 HTTP/1.1\r\nhost: shop.example\r\n\r\n";
+        assert_eq!(answer(&mut peer, HELLO).await, request);
+        peer
+    })
+    .await;
+    assert_eq!(response.unwrap().bytes(5).await.unwrap(), b"hello");
+
+    // The next request to the same origin goes through the same tunnel.
+    let (response, head) = join(client.get(SHOP).send(), answer(&mut peer, HELLO)).await;
+    assert!(response.unwrap().is_success());
+    assert!(head.starts_with("GET /basket?id=7 "), "{}", head);
+    arrivals.expect_none();
+}
+
+async fn interim_response(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, proxied());
+    let (response, ()) = join(client.get(SHOP).send(), async {
+        let mut peer = arrivals.next().await;
+        // The headers of a 2xx to a CONNECT declare no body, whatever they say.
+        let accepted = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 201 Created\r\ncontent-length: 5\r\n\r\n";
+        answer(&mut peer, accepted).await;
+        answer(&mut peer, HELLO).await;
+    })
+    .await;
+    assert!(response.unwrap().is_success());
+}
+
+async fn refusals(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, proxied());
+    for (reply, expected) in [
+        ("HTTP/1.1 407 Who\r\ncontent-length: 5\r\n\r\nhello", Error::ProxyRefused { status: 407 }),
+        ("HTTP/1.1 302 Found\r\nlocation: /\r\n\r\n", Error::ProxyRefused { status: 302 }),
+        // Someone before the server says what it would say.
+        (
+            "HTTP/1.1 200 OK\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nwrong",
+            Error::Proxy(ResponseError::BodyTooLarge),
+        ),
+        ("SSH-2.0-OpenSSH\r\n\r\n", Error::Proxy(ResponseError::InvalidStatusLine)),
+    ] {
+        let (error, ()) = join(client.get(SHOP).send(), async {
+            let mut peer = arrivals.next().await;
+            answer(&mut peer, reply).await;
+            // Without the request behind the tunnel.
+            expect_close(&mut peer).await;
+        })
+        .await;
+        assert_eq!(format!("{:?}", error.err()), format!("{:?}", Some(expected)));
+    }
+
+    for (reply, expected) in
+        [("", ResponseError::ClosedBeforeResponse), ("HTTP/1.1 20", ResponseError::ClosedInsideResponse)]
+    {
+        let (error, ()) = join(client.get(SHOP).send(), async {
+            answer(&mut arrivals.next().await, reply).await;
+        })
+        .await;
+        let error = error.err();
+        assert!(matches!(&error, Some(Error::Proxy(fault)) if *fault == expected), "{:?}", error);
+    }
+    arrivals.expect_none();
+}
+
+/// The deadline of the connection holds the tunnel too.
+async fn proxy_that_says_nothing(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, proxied());
+    let deadlines = Deadlines { connect: Duration::from_millis(30), ..Deadlines::default() };
+    let (error, mut peer) = join(client.get(SHOP).with_deadlines(deadlines).send(), arrivals.next()).await;
+    let error = error.err();
+    assert!(matches!(error, Some(Error::TimedOut(Phase::Connect))), "{:?}", error);
+    peer.read_until(b"\r\n\r\n").await;
+    expect_close(&mut peer).await;
+}
