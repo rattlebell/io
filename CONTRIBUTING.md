@@ -93,6 +93,12 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes:
   sockets is generic over the traits of `net_async`, whose macros implement them in the program of the caller. For the
   same reason, no public `async fn` of a package here hands a closure of its own to a private generic
   `async fn`.
+- **A closure that has to be `'static` in a function with a type parameter that need not be**, also where the closure
+  holds no value of that type. The log says "a generic type may not live long enough". Make the closure in a function of
+  its own without that parameter, as `upgrade` beside `accept` in `websocket_async` does.
+- **A function with an `impl Future` in what it returns and type parameters behind two traits**, seen in
+  `websocket_async` with `Socket` as one of them. The log says "expected type" and a generated name that ends in
+  `ByLifetimes`. Return a struct with an `async` method in its place, as the `Driver` there.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.

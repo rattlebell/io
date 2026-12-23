@@ -53,6 +53,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `proofs/Lib.antt`                 | the default tactic of the verified build, which each package carries a copy of            |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
 | `scripts/with-tls-peer.sh`        | runs the test program beside a TLS server of `openssl`, which `scripts/check.sh` does     |
+| `scripts/check-autobahn.sh`       | holds `websocket_async` against the Autobahn test suite, the same on a machine and in CI  |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI    |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
 | `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI               |
@@ -80,7 +81,14 @@ On x86-64 Linux the test program also talks to the TLS server of the `openssl` o
 `scripts/with-tls-peer.sh` starts and ends. Where there is none, and in the container, it says that it left that server
 out.
 
-The verified build is a second check:
+Both sides of `websocket_async` are held against the Autobahn test suite, which plays the cases of RFC 6455. That needs
+Docker on x86-64 Linux, and takes about a minute behind the pull of the image, about 390 MB:
+
+```sh
+scripts/check-autobahn.sh
+```
+
+The verified build is another check:
 
 ```sh
 scripts/check-verified-build.sh
