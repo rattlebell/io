@@ -1,0 +1,9 @@
+#![dialect(Rust)]
+
+use std::borrow::Cow;
+
+/// The header fields of a request or a response as a handshake reads them. A value that is no UTF-8 stays in as a lossy
+/// text, which fails its check, where one left out would pass unseen, an `Origin` among them.
+pub(crate) fn as_texts<'a>(fields: impl Iterator<Item = (&'a str, &'a [u8])>) -> Vec<(&'a str, Cow<'a, str>)> {
+    fields.map(|(name, value)| (name, String::from_utf8_lossy(value))).collect()
+}

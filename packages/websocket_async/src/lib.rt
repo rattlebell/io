@@ -13,6 +13,7 @@ mod client;
 mod connection;
 mod driver;
 mod ending;
+mod headers;
 mod hub;
 mod message;
 mod server;

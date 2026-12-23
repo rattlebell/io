@@ -13,6 +13,7 @@ use rattlebell__websocket::{Acceptance, RequestError, Server, ServerHandshake};
 
 use crate::connection::{close_normally, Connection};
 use crate::driver::open;
+use crate::headers::as_texts;
 use crate::settings::Settings;
 
 /// What a server asks of its clients and grants them.
@@ -105,7 +106,7 @@ where
     T: FnOnce(Connection) -> F + Send + 'static,
     F: Future<Output = ()> + Send + 'static,
 {
-    Ok(upgrade(handle.clone(), check(request, policy)?, policy.settings, take))
+    Ok(upgrade(handle.clone(), validate_handshake(request, policy)?, policy.settings, take))
 }
 
 /// The answer of `accept` for a request that is checked. It stands apart from `accept` because the verified build
@@ -137,7 +138,7 @@ where
 /// Checks the handshake of a request, and gives the headers of the answer.
 ///
 /// It takes nothing that `rattlebell__http_async` does not upgrade, since the client would get a 500 for it.
-fn check<B>(request: &Request<B>, policy: &Policy) -> Result<Acceptance, Refusal> {
+fn validate_handshake<B>(request: &Request<B>, policy: &Policy) -> Result<Acceptance, Refusal> {
     if request.method != Method::Get {
         return Err(Refusal::NotGet);
     }
@@ -147,10 +148,7 @@ fn check<B>(request: &Request<B>, policy: &Policy) -> Result<Acceptance, Refusal
     if has_body(&request.headers) {
         return Err(Refusal::HasBody);
     }
-    // A value that is no UTF-8 fails its check, where one left out would pass unseen, an `Origin` among them.
-    let headers: Vec<_> =
-        request.headers.iter().map(|(name, value)| (name, String::from_utf8_lossy(value))).collect();
-    let handshake = ServerHandshake::read(&headers).map_err(Refusal::Handshake)?;
+    let handshake = ServerHandshake::read(&as_texts(request.headers.iter())).map_err(Refusal::Handshake)?;
     if let Origins::Only(allowed) = &policy.origins {
         handshake.check_origin(&as_strs(allowed)).map_err(Refusal::Handshake)?;
     }
