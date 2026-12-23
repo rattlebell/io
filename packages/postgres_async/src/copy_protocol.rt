@@ -41,6 +41,7 @@ pub struct CopyProtocol {
     /// How many bytes of its body are still to come.
     body_left: usize,
     course: Course,
+    /// Whether a COPY is asked for, which it is up to the `Ready` behind its statement.
     is_expected: bool,
     messages: VecDeque<CopyMessage>,
 }
@@ -67,9 +68,9 @@ impl CopyProtocol {
         }
     }
 
-    /// Whether a COPY is asked for from now on. It is from its statement to the `Ready` behind it.
-    pub fn expect(&mut self, is_expected: bool) {
-        self.is_expected = is_expected;
+    /// A COPY is asked for, which its messages may follow up to the next `Ready`.
+    pub fn expect(&mut self) {
+        self.is_expected = true;
     }
 
     /// Takes the next bytes of the server, cut anywhere, and gives those for the machine.
@@ -113,6 +114,10 @@ impl CopyProtocol {
             b'H' => Some(CopyMessage::SendsData),
             b'c' => Some(CopyMessage::Done),
             b'd' => Some(CopyMessage::Data(Vec::new())),
+            b'Z' => {
+                self.is_expected = false;
+                None
+            }
             _ => None,
         };
         // The machine refuses a length that does not count itself, so what follows such a one reaches nobody.

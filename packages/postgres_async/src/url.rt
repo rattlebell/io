@@ -25,6 +25,10 @@ struct Piece {
 impl Piece {
     fn read(text: &str, offset: usize) -> Result<Piece, UrlError> {
         let bytes = percent_decode(text).map_err(|error| UrlError::Syntax { offset: offset + error.offset })?;
+        // No message of the login has a place for a zero byte.
+        if let Some(place) = text.find("%00") {
+            return Err(UrlError::Syntax { offset: offset + place });
+        }
         Ok(Piece { bytes, offset })
     }
 

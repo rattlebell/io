@@ -151,6 +151,8 @@ async fn hear(
                     _ => {}
                 }
             }
+            // A caller that was away for long finds what the server said meanwhile, which is no silence.
+            Err(_) if connection.wire.take_waiting()? => listening.hear(began.elapsed()),
             Err(_) => match patience.then {
                 Silence::Ask => {
                     connection.wire.session.run_script("")?;

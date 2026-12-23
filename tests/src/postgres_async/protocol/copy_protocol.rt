@@ -17,7 +17,9 @@ pub fn run() {
 /// What the machine gets of `pieces`, and what of a COPY came out of them, its data joined.
 fn read(pieces: &[&[u8]], is_expected: bool) -> (Vec<u8>, Vec<CopyMessage>) {
     let mut protocol = CopyProtocol::new();
-    protocol.expect(is_expected);
+    if is_expected {
+        protocol.expect();
+    }
     let mut passed = Vec::new();
     let mut messages = Vec::new();
     for piece in pieces {
@@ -76,17 +78,14 @@ fn only_when_asked_for() {
     let both = message(b'W', &[0, 0, 0]);
     assert_eq!(read(&[&both], true), (both.clone(), vec![]));
 
-    let mut protocol = CopyProtocol::new();
-    protocol.expect(true);
-    protocol.expect(false);
-    let bytes = message(b'c', b"");
-    assert_eq!(protocol.receive(&bytes), bytes);
-    assert_eq!(protocol.next_message(), None);
+    // The `Ready` behind the statement is the end of what was asked for.
+    let bytes = [message(b'Z', b"I"), message(b'G', &[0, 0, 0])].concat();
+    assert_eq!(read(&[&bytes], true), (bytes.clone(), vec![]));
 }
 
 fn pieces_of_data() {
     let mut protocol = CopyProtocol::new();
-    protocol.expect(true);
+    protocol.expect();
     let bytes = message(b'd', b"abcdef");
     // What came is given at once, and not only with the end of its message.
     assert!(protocol.receive(&bytes[..7]).is_empty());

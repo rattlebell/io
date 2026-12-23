@@ -5,7 +5,7 @@
 use std::future::{ready, Future};
 use std::io;
 use std::pin::pin;
-use std::task::{Context, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use beasync::time::timeout;
@@ -59,10 +59,22 @@ impl Wire {
         matches!(self.socket, MaybeTls::Tls(_))
     }
 
-    /// Whether nothing is open and the server has said nothing since, as far as this side can tell at once.
+    /// Whether nothing is open and the server has said nothing since, as far as this side can tell at once. After a
+    /// `false` the connection is of no use any more, unless its next call settles it.
     #[unconfined]
-    pub(crate) fn is_quiet(&self) -> bool {
-        self.session.is_settled() && is_quiet(&self.socket)
+    pub(crate) fn is_quiet(&mut self) -> bool {
+        self.session.is_settled() && matches!(self.session.next_event(), Ok(None)) && is_quiet(&self.socket)
+    }
+
+    /// Takes what the server has said and nobody has read so far, without a wait, and gives whether there was anything.
+    #[unconfined]
+    pub(crate) fn take_waiting(&mut self) -> Result<bool, Error> {
+        let mut context = Context::from_waker(Waker::noop());
+        let polled = pin!(self.socket.read(&mut self.received)).poll(&mut context);
+        match polled {
+            Poll::Pending => Ok(false),
+            Poll::Ready(read) => self.take_read(read).map(|_| true),
+        }
     }
 
     /// Waits for the next event, and sends meanwhile what the session has to send. A call that is dropped before it
@@ -84,12 +96,19 @@ impl Wire {
     #[unconfined]
     pub(crate) async fn settle(&mut self) -> Result<(), Error> {
         self.session.wind_up()?;
-        while !self.session.is_settled() {
-            if let SessionEvent::Failed { error, is_final: true, .. } = self.next_event().await? {
+        loop {
+            let event = if !self.session.is_settled() {
+                self.next_event().await?
+            } else if let Some(event) = self.session.next_event()? {
+                // It came behind the last answer, and must not pass for one to the next request.
+                event
+            } else {
+                return Ok(());
+            };
+            if let SessionEvent::Failed { error, is_final: true, .. } = event {
                 return Err(Error::Server(error));
             }
         }
-        Ok(())
     }
 
     /// Settles behind an error of the server, and gives that error whatever else happens. So the next caller finds the
@@ -223,6 +242,11 @@ impl Wire {
         } else {
             self.socket.read(&mut self.received).await
         };
+        self.take_read(read)
+    }
+
+    /// Hands the session what a read gave.
+    fn take_read(&mut self, read: io::Result<usize>) -> Result<(), Error> {
         match read {
             Ok(0) => Err(self.fail(io::Error::from(io::ErrorKind::UnexpectedEof))),
             Ok(count) => self.session.receive(&self.received[..count]),

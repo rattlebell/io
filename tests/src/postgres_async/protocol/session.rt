@@ -30,6 +30,7 @@ pub fn run() {
     copies_without_their_call();
     winding_up();
     debts();
+    debts_behind_a_copy();
     refused_debts();
     ends();
     every_cut();
@@ -448,9 +449,9 @@ fn forgotten_statements() {
     run_whole(&mut session, &[plain("a")]);
     let answer = [error("26000"), ready(b'I')].concat();
     assert_eq!(receive(&mut session, &answer), ["failed 26000 repeatable", "ready"]);
-    // The server lost them all, so there is nothing to close.
+    // The server most likely lost them all, and takes the close of one it lost.
     let bytes = run_whole(&mut session, &[plain("a"), plain("b")]);
-    assert_eq!(bytes, [first_use("s3", "a"), first_use("s4", "b"), sync()].concat());
+    assert_eq!(bytes, [close("s2"), close("s1"), first_use("s3", "a"), first_use("s4", "b"), sync()].concat());
 }
 
 fn errors_that_repeat_nothing() {
@@ -688,6 +689,45 @@ fn debts() {
     assert_eq!(sent(&mut session), [copy_failure(), query("ROLLBACK")].concat());
 }
 
+/// A server that is about to ask for data takes nothing but data next, and ends the connection at a statement. So a debt
+/// waits for the end of a COPY that may still ask.
+fn debts_behind_a_copy() {
+    let debts = [query("ROLLBACK TO SAVEPOINT sp_1; RELEASE SAVEPOINT sp_1"), query("ROLLBACK")].concat();
+    for (has_data, answers) in [
+        // It asks, refuses the statement, or sends data where some was wanted.
+        (true, vec![copy_start(b'G'), error("57014")]),
+        (true, vec![error("42P01")]),
+        (false, vec![copy_start(b'G'), error("57014")]),
+        (false, vec![done("SELECT 1")]),
+    ] {
+        let mut session = open(100);
+        session.copy("COPY item", has_data).unwrap();
+        sent(&mut session);
+        session.owe(Owed::RollbackTo { depth: 1 });
+        session.owe(Owed::Rollback);
+        assert!(session.unsent().is_empty());
+        for answer in answers {
+            let is_question = answer[0] == b'G';
+            receive(&mut session, &answer);
+            assert_eq!(sent(&mut session), if is_question { copy_failure() } else { Vec::new() });
+        }
+        assert_eq!(receive(&mut session, &ready(b'E')), ["ready"]);
+        assert!(!session.is_settled());
+        assert_eq!(sent(&mut session), debts);
+        let answer = [done("ROLLBACK"), done("RELEASE"), ready(b'T'), done("ROLLBACK"), ready(b'I')].concat();
+        assert_eq!(receive(&mut session, &answer), ["rolled back", "complete 0", "ready", "rolled back", "ready"]);
+        assert!(session.is_settled());
+    }
+
+    // Once the server sends, it asks no more, and the debt need not wait for all of the data.
+    let mut session = open(100);
+    session.copy("COPY item TO STDOUT", false).unwrap();
+    receive(&mut session, &copy_start(b'H'));
+    sent(&mut session);
+    session.owe(Owed::Rollback);
+    assert_eq!(sent(&mut session), query("ROLLBACK"));
+}
+
 fn refused_debts() {
     let mut session = open(100);
     session.owe(Owed::Rollback);
@@ -727,7 +767,15 @@ fn ends() {
     // What waits is not sent any more.
     session.run_script("SELECT 1").unwrap();
     session.end();
+    session.end();
     assert_eq!(sent(&mut session), goodbye());
+    assert_ended(session);
+
+    // Behind a part of a message the server would read the word as the rest of it.
+    let mut session = open(100);
+    session.run_script("SELECT 1").unwrap();
+    session.mark_sent(3);
+    session.end();
     assert_ended(session);
 
     // The server ends it, within a statement and while nothing is open.
@@ -869,6 +917,14 @@ fn copy_data_behind_the_end() {
     session.send_data(b"1\n");
     session.finish_data();
     assert_eq!(sent(&mut session), goodbye());
+
+    // Neither does a server that asks for data just then.
+    let mut session = open(100);
+    session.copy("COPY item FROM STDIN", true).unwrap();
+    session.receive(&copy_start(b'G')).unwrap();
+    session.end();
+    assert_eq!(sent(&mut session), goodbye());
+    assert_ended(session);
 }
 
 /// Any error at the login ends the session, also one that a pooler calls no `FATAL`.

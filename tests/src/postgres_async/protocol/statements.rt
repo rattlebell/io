@@ -155,9 +155,17 @@ fn descriptions() {
     assert_eq!(cache.plan("a", &[]).columns.map(|columns| columns.len()), Some(0));
 
     // The answer for a statement that had to go meanwhile meets no other one.
-    cache.plan("b", &[]);
+    let name_of_b = cache.plan("b", &[]).name;
     cache.describe(&name, &[column("id", DataType::INT8)]);
     assert!(cache.plan("b", &[]).columns.is_none());
+
+    // The most columns PostgreSQL gives, each with the longest name, are kept, and more memory than that is not.
+    let widest = vec![column(&"n".repeat(63), DataType::INT8); 1664];
+    cache.describe(&name_of_b, &widest);
+    assert_eq!(cache.plan("b", &[]).columns.map(|columns| columns.len()), Some(1664));
+    let name_of_c = cache.plan("c", &[]).name;
+    cache.describe(&name_of_c, &[column(&"n".repeat(256 * 1024), DataType::INT8)]);
+    assert!(cache.plan("c", &[]).columns.is_none());
 }
 
 fn forgotten_ones() {
@@ -178,9 +186,10 @@ fn forgotten_ones() {
     assert_eq!(cache.take_unclosed(), ["s2"]);
     assert_eq!(plan(&mut cache, "c"), prepared("s3"));
 
+    // One of them may still stand there, such as one prepared just before.
     cache.discard("s3");
-    cache.forget_all();
-    assert!(cache.take_unclosed().is_empty());
+    cache.discard_all();
+    assert_eq!(cache.take_unclosed(), ["s3", "s4"]);
     for (sql, name) in [("a", "s5"), ("b", "s6"), ("c", "s7")] {
         assert_eq!(plan(&mut cache, sql), fresh(name));
     }

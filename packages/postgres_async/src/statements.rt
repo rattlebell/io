@@ -8,6 +8,10 @@ use rattlebell__postgres::{Column, DataType, Format, Value};
 
 use crate::row::is_readable;
 
+/// The most memory for the columns of one statement, more than those of any statement PostgreSQL takes, which have 1664
+/// columns at most. A server that answers more is asked for them at each use, so it can not fill the memory with them.
+const COLUMNS_MAX: usize = 256 * 1024;
+
 /// The prepared statements of a connection, at most as many as its limit. With the limit 0 it stores nothing, and each
 /// statement goes by the unnamed one.
 ///
@@ -91,6 +95,10 @@ impl StatementCache {
 
     /// The server said what the statement `name` answers. Later uses ask for the binary form where `Value` reads it.
     pub fn describe(&mut self, name: &str, columns: &[Column]) {
+        let size = columns.iter().map(|column| size_of::<Column>() + column.name.len()).sum::<usize>();
+        if size > COLUMNS_MAX {
+            return;
+        }
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.plan.name == name) {
             entry.plan.columns = Some(Arc::new(with_formats(columns, |column| {
                 if is_readable(column.data_type) { Format::Binary } else { Format::Text }
@@ -114,10 +122,10 @@ impl StatementCache {
         is_known
     }
 
-    /// The server holds none of the statements any more, such as after a `DEALLOCATE ALL` or behind a pooler.
-    pub fn forget_all(&mut self) {
-        self.entries.clear();
-        self.unclosed.clear();
+    /// The server forgot a statement, and with it most likely all it held until then, such as after a `DEALLOCATE ALL`
+    /// or behind a pooler. The close of one it does not hold is no error, so each goes back that way.
+    pub fn discard_all(&mut self) {
+        self.unclosed.extend(std::mem::take(&mut self.entries).into_iter().map(|entry| entry.plan.name));
     }
 }
 

@@ -153,10 +153,13 @@ enum Request {
 /// The way of the data of a COPY to the server.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CopyIn {
-    /// Nobody has data. A server that asks for it gets the word that there is none.
+    /// The server waits for no data.
     Closed,
     /// The statement is sent, and its caller has data once the server asks.
     Expected,
+    /// The statement is sent, and nobody has data. A server that asks gets the word that there is none, and takes nothing
+    /// else at that point, so what is sent next waits for its `Ready`.
+    Unwanted,
     Open,
 }
 
@@ -169,6 +172,8 @@ pub struct Session {
     statements: StatementCache,
     /// The requests the machine has open, the oldest first.
     requests: VecDeque<Request>,
+    /// What waits for the end of a COPY, the oldest first.
+    debts: Vec<Owed>,
     /// Whether requests of the extended protocol stand without a `Sync` behind them.
     is_sequence_open: bool,
     /// The state of the transaction at the last `Ready`.
@@ -180,6 +185,8 @@ pub struct Session {
     unsent: Vec<u8>,
     /// How many bytes of `unsent` the socket has.
     sent: usize,
+    /// Whether `end` was called.
+    has_ended: bool,
 }
 
 impl Session {
@@ -194,12 +201,14 @@ impl Session {
             copy_in: CopyIn::Closed,
             statements: StatementCache::new(cached_statements),
             requests: VecDeque::new(),
+            debts: Vec::new(),
             is_sequence_open: false,
             status: TransactionStatus::Idle,
             has_started: false,
             columns: Arc::new(Vec::new()),
             unsent,
             sent: 0,
+            has_ended: false,
         })
     }
 
@@ -228,8 +237,10 @@ impl Session {
     pub fn next_event(&mut self) -> Result<Option<SessionEvent>, Error> {
         loop {
             if let Some(message) = self.copy.next_message() {
-                if message == CopyMessage::AsksForData {
-                    self.answer_copy();
+                match message {
+                    CopyMessage::AsksForData => self.answer_copy(),
+                    CopyMessage::SendsData => self.copy_in = CopyIn::Closed,
+                    CopyMessage::Data(_) | CopyMessage::Done => {}
                 }
                 return Ok(Some(SessionEvent::Copy(message)));
             }
@@ -259,10 +270,13 @@ impl Session {
     /// Queues what the open requests owe the server: the end of their sequence, and the word that a COPY gets no more
     /// data.
     pub fn wind_up(&mut self) -> Result<(), Error> {
-        if self.copy_in == CopyIn::Open {
+        if self.is_data_wanted() {
             copy_protocol::write_failure(&mut self.unsent);
         }
-        self.copy_in = CopyIn::Closed;
+        self.copy_in = match self.copy_in {
+            CopyIn::Expected | CopyIn::Unwanted => CopyIn::Unwanted,
+            CopyIn::Open | CopyIn::Closed => CopyIn::Closed,
+        };
         if self.is_sequence_open {
             self.sync()?;
         }
@@ -271,7 +285,18 @@ impl Session {
 
     /// Queues the payment of `debt` behind whatever is open. A session that ended owes nothing.
     pub fn owe(&mut self, debt: Owed) {
-        if self.wind_up().is_ok() && self.machine.simple_query(&debt.statement()).is_ok() {
+        if self.wind_up().is_err() {
+            return;
+        }
+        if self.copy_in == CopyIn::Unwanted {
+            self.debts.push(debt);
+        } else {
+            self.pay(debt);
+        }
+    }
+
+    fn pay(&mut self, debt: Owed) {
+        if self.machine.simple_query(&debt.statement()).is_ok() {
             self.requests.push_back(Request::Debt);
             self.collect_output();
         }
@@ -324,33 +349,48 @@ impl Session {
     /// Queues the COPY `sql`. With `has_data` its caller calls `send_data` and `finish_data` once the server asks.
     pub fn copy(&mut self, sql: &str, has_data: bool) -> Result<(), Error> {
         self.run_script(sql)?;
-        self.copy.expect(true);
-        self.copy_in = if has_data { CopyIn::Expected } else { CopyIn::Closed };
+        self.copy.expect();
+        self.copy_in = if has_data { CopyIn::Expected } else { CopyIn::Unwanted };
         Ok(())
     }
 
     /// Queues data of the COPY.
     pub fn send_data(&mut self, data: &[u8]) {
-        if self.copy_in == CopyIn::Open {
+        if self.is_data_wanted() {
             copy_protocol::write_data(data, &mut self.unsent);
         }
     }
 
     /// Queues the end of the data of the COPY.
     pub fn finish_data(&mut self) {
-        if self.copy_in == CopyIn::Open {
+        if self.is_data_wanted() {
             copy_protocol::write_done(&mut self.unsent);
         }
         self.copy_in = CopyIn::Closed;
     }
 
+    /// Whether the server waits for data. The machine has no request open once the session has ended.
+    fn is_data_wanted(&self) -> bool {
+        self.copy_in == CopyIn::Open && self.machine.pending() > 0
+    }
+
     /// Ends the session, with nothing but the word of it to send. Each later call gives an `Err`.
     pub fn end(&mut self) {
+        if self.has_ended {
+            return;
+        }
+        self.has_ended = true;
+        self.copy = CopyProtocol::new();
+        // Behind the first part of a message the server would take that word for the rest of it, and might run it.
+        let is_cut = self.sent > 0;
         self.sent = 0;
         self.unsent = Vec::new();
-        // It is an error only for a session that ended before.
+        // It is an error only where the server ended the session, which waits for no word then.
         let _ = self.machine.terminate();
-        self.collect_output();
+        let goodbye = self.machine.take_output();
+        if !is_cut {
+            self.unsent = goodbye;
+        }
     }
 
     /// The bytes that ask the server to cancel what this session runs, a secret, or `None` where it gave no key.
@@ -428,8 +468,10 @@ impl Session {
             (Event::Ready(status), _) => {
                 self.status = status;
                 self.has_started = false;
-                self.copy.expect(false);
                 self.copy_in = CopyIn::Closed;
+                for debt in std::mem::take(&mut self.debts) {
+                    self.pay(debt);
+                }
                 Some(SessionEvent::Ready)
             }
             (Event::Columns(columns), Some(Request::Describe { name })) => {
@@ -495,6 +537,8 @@ impl Session {
                 self.end();
                 is_final = true;
             }
+            // It is the login that failed, and the server ends a session it does not start.
+            None if self.requests.is_empty() => is_final = true,
             _ => {}
         }
         SessionEvent::Failed {
@@ -509,7 +553,7 @@ impl Session {
     fn drop_stale(&mut self, name: &str, code: &SqlState) -> bool {
         match code.as_str() {
             FORGOTTEN_STATEMENT => {
-                self.statements.forget_all();
+                self.statements.discard_all();
                 true
             }
             CHANGED_PLAN => self.statements.discard(name),
