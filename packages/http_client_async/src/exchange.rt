@@ -308,8 +308,8 @@ impl<S: Socket> Running<S> {
     }
 }
 
-/// The body of the response of one exchange. The connection goes back at the end of the body, and it closes at the first
-/// fault or with the drop of this.
+/// The body of the response of one exchange. The connection goes back at the end of the body, and it closes at the
+/// first fault or with the drop of this.
 pub(crate) struct Exchange<S> {
     /// `None` once the response has ended or failed.
     running: Option<Running<S>>,

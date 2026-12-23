@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
-//! Which addresses belong to the public internet, by the registries of special-purpose addresses of IANA. `Reach::Public`
-//! holds a client to them.
+//! Which addresses belong to the public internet, by the registries of special-purpose addresses of IANA.
+//! `Reach::Public` holds a client to them.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

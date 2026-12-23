@@ -1,8 +1,8 @@
 //! The builder of a request, by what the fake recorded of it.
 
 use rattlebell__http_client_async::{
-    AuthorizationError, Body, Client, Error, Fake, Form, FormError, Method, Part, Reply, RequestBuilder, RequestError,
-    Sent, Settings, UrlPart, Value,
+    AuthorizationError, Body, Error, Fake, Form, FormError, Method, Part, Reply, RequestBuilder, RequestError, Sent,
+    Settings, UrlPart, Value,
 };
 
 use crate::http_client_async::exchange::answered;
@@ -20,10 +20,10 @@ pub fn run() {
     the_first_fault_wins();
 }
 
-/// The one request that went out of `builder`.
-async fn sent_by(client: &Client, fake: &Fake, build: impl FnOnce(&Client) -> RequestBuilder) -> Sent {
+/// The one request that goes out of `builder` to `fake`.
+async fn sent_by(fake: &Fake, builder: RequestBuilder) -> Sent {
     let before = fake.sent().len();
-    build(client).send().await.unwrap();
+    builder.send().await.unwrap();
     let mut sent = fake.sent();
     assert_eq!(sent.len(), before + 1);
     sent.pop().unwrap()
@@ -49,7 +49,7 @@ fn methods() {
             (client.delete(URL), Method::Delete),
             (client.request(purge.clone(), URL), purge),
         ] {
-            assert_eq!(sent_by(&client, &fake, |_| builder).await.method, method);
+            assert_eq!(sent_by(&fake, builder).await.method, method);
         }
     });
 }
@@ -65,12 +65,12 @@ fn queries() {
             ("http://shop.example/b#d?e", "http://shop.example/b?a=1&a=2#d?e"),
             ("http://shop.example/b?c?#d", "http://shop.example/b?c?&a=1&a=2#d"),
         ] {
-            let sent = sent_by(&client, &fake, |client| client.get(url).with_query("a", "1").with_query("a", "2")).await;
+            let sent = sent_by(&fake, client.get(url).with_query("a", "1").with_query("a", "2")).await;
             assert_eq!(sent.url.to_string(), expected);
         }
 
         let any = "a b&c=d#e?f/g:h@i[j]k!l$m'n(o)p*q+r,s;t%u\r\n\u{e4}\u{1f600}\0";
-        let sent = sent_by(&client, &fake, |client| client.get(URL).with_query(any, any).with_query("", "")).await;
+        let sent = sent_by(&fake, client.get(URL).with_query(any, any).with_query("", "")).await;
         let query = sent.url.query().unwrap();
         assert!(query.bytes().all(|byte| byte.is_ascii_graphic()), "{}", query);
         let expected = vec![(String::from(any), String::from(any)), (String::new(), String::new())];
@@ -82,14 +82,13 @@ fn headers_and_credentials() {
     run_on_runtime(|handle| async move {
         let (client, fake) = answered(&handle, Settings::default(), Reply::new(204));
         // The example of RFC 7617.
-        let sent = sent_by(&client, &fake, |client| client.get(URL).with_basic("Aladdin", "open sesame")).await;
+        let sent = sent_by(&fake, client.get(URL).with_basic("Aladdin", "open sesame")).await;
         assert_eq!(sent.headers.get_str("authorization"), Some("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="));
-        let sent = sent_by(&client, &fake, |client| client.get(URL).with_bearer("mF_9.B5f-4.1JqM")).await;
+        let sent = sent_by(&fake, client.get(URL).with_bearer("mF_9.B5f-4.1JqM")).await;
         assert_eq!(sent.headers.get_str("authorization"), Some("Bearer mF_9.B5f-4.1JqM"));
-        let sent = sent_by(&client, &fake, |client| {
-            client.get(URL).with_credential("X-Api-Key", "k3y").with_header("Accept", "a").with_header("ACCEPT", "b")
-        })
-        .await;
+
+        let keyed = client.get(URL).with_credential("X-Api-Key", "k3y");
+        let sent = sent_by(&fake, keyed.with_header("Accept", "a").with_header("ACCEPT", "b")).await;
         assert_eq!((sent.headers.get_str("x-api-key"), sent.headers.get_str("accept")), (Some("k3y"), Some("b")));
         assert_eq!(sent.headers.len(), 2);
         assert!(!format!("{:?}", sent).contains("k3y"), "{:?}", sent);
@@ -100,12 +99,12 @@ fn bodies() {
     run_on_runtime(|handle| async move {
         let (client, fake) = answered(&handle, Settings::default(), Reply::new(204));
         let value = Value::Array(vec![Value::from("\u{e4}\"\n"), Value::Null, Value::Bool(true)]);
-        let sent = sent_by(&client, &fake, |client| client.post(URL).with_json(&value)).await;
+        let sent = sent_by(&fake, client.post(URL).with_json(&value)).await;
         assert_eq!(sent.headers.get_str("content-type"), Some("application/json"));
         assert_eq!(rattlebell__json::parse(std::str::from_utf8(&sent.body).unwrap()), Ok(value));
 
         let pairs = [("name", "J\u{f6}rg & co"), ("a=b", "1+1"), ("name", "")];
-        let sent = sent_by(&client, &fake, |client| client.post(URL).with_form(&pairs)).await;
+        let sent = sent_by(&fake, client.post(URL).with_form(&pairs)).await;
         assert_eq!(sent.headers.get_str("content-type"), Some("application/x-www-form-urlencoded"));
         assert_eq!(sent.body, b"name=J%C3%B6rg+%26+co&a%3Db=1%2B1&name=");
     });
@@ -120,8 +119,7 @@ fn a_multipart_form() {
             content_type: Some(String::from("image/png")),
         };
         let form = Form::new().with_text("name", "Ada").with_part(file, b"\x89PNG\r\n\0".to_vec());
-        let same = form.clone();
-        let sent = sent_by(&client, &fake, |client| client.post(URL).with_multipart(form)).await;
+        let sent = sent_by(&fake, client.post(URL).with_multipart(form.clone())).await;
         let content_type = String::from(sent.headers.get_str("content-type").unwrap());
         let boundary = content_type.strip_prefix("multipart/form-data; boundary=").unwrap();
         let expected = [
@@ -136,7 +134,7 @@ fn a_multipart_form() {
         assert_eq!(sent.body, expected);
 
         // Another boundary for each request.
-        let again = sent_by(&client, &fake, |client| client.post(URL).with_multipart(same)).await;
+        let again = sent_by(&fake, client.post(URL).with_multipart(form)).await;
         assert!(again.headers.get_str("content-type") != Some(&content_type));
     });
 }
@@ -144,23 +142,18 @@ fn a_multipart_form() {
 fn the_last_call_wins() {
     run_on_runtime(|handle| async move {
         let (client, fake) = answered(&handle, Settings::default(), Reply::new(204));
-        let sent = sent_by(&client, &fake, |client| {
-            let streamed = Body::stream(|mut writer| async move { writer.write(b"stream".to_vec()).await });
-            let builder = client.post(URL).with_form(&[("a", "1")]).with_body(streamed).with_json(&Value::Null);
-            builder.with_header("content-type", "application/problem+json").with_basic("a", "b").with_bearer("c")
-        })
-        .await;
+        let streamed = Body::stream(|mut writer| async move { writer.write(b"stream".to_vec()).await });
+        let builder = client.post(URL).with_form(&[("a", "1")]).with_body(streamed).with_json(&Value::Null);
+        let builder = builder.with_header("content-type", "application/problem+json").with_basic("a", "b");
+        let sent = sent_by(&fake, builder.with_bearer("c")).await;
         assert_eq!(sent.body, b"null");
         assert_eq!(sent.headers.get_str("content-type"), Some("application/problem+json"));
         assert_eq!(sent.headers.get_str("authorization"), Some("Bearer c"));
 
-        let sent = sent_by(&client, &fake, |client| {
-            let streamed = Body::sized(6, |mut writer| async move { writer.write(b"stream".to_vec()).await });
-            client.post(URL).with_multipart(Form::new()).with_body(streamed)
-        })
-        .await;
+        let sized = Body::sized(6, |mut writer| async move { writer.write(b"stream".to_vec()).await });
+        let sent = sent_by(&fake, client.post(URL).with_multipart(Form::new()).with_body(sized)).await;
         assert_eq!(sent.body, b"stream");
-        let sent = sent_by(&client, &fake, |client| client.post(URL).with_body("a".into()).with_body(Body::empty())).await;
+        let sent = sent_by(&fake, client.post(URL).with_body("a".into()).with_body(Body::empty())).await;
         assert!(sent.body.is_empty());
     });
 }

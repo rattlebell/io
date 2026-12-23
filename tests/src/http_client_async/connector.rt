@@ -29,6 +29,13 @@ pub type Peer = harness::Client<MemorySocket>;
 /// Opens a connection to any address at once, and hands the other end to `Arrivals`. Once those are gone it is refused.
 pub struct Dialing(Sender<(SocketAddr, MemorySocket)>);
 
+impl Dialing {
+    pub fn new(handle: &Handle) -> (Dialing, Arrivals) {
+        let (sender, arrivals) = channel(8);
+        (Dialing(sender), Arrivals { handle: handle.clone(), arrivals })
+    }
+}
+
 impl Connector for Dialing {
     type Socket = MemorySocket;
 
@@ -71,9 +78,8 @@ pub fn plain() -> Settings {
 }
 
 pub fn dialing(handle: &Handle, settings: Settings) -> (Client, Arrivals) {
-    let (sender, arrivals) = channel(8);
-    let client = Client::new(handle, Dialing(sender), settings).unwrap();
-    (client, Arrivals { handle: handle.clone(), arrivals })
+    let (connector, arrivals) = Dialing::new(handle);
+    (Client::new(handle, connector, settings).unwrap(), arrivals)
 }
 
 /// Reads the head of a request, sends `reply`, and gives the head.

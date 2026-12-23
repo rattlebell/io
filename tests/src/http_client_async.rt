@@ -4,13 +4,16 @@ mod cookies;
 mod cookies_in_use;
 mod exchange;
 mod guard;
+mod hops;
 mod network;
+mod peer;
 mod proxy;
 mod redirects;
 mod requests;
 mod responses;
 mod retries;
 mod retry;
+mod secrets;
 mod tls;
 mod values;
 
@@ -29,4 +32,7 @@ pub fn run() {
     guard::run();
     proxy::run();
     tls::run();
+    hops::run();
+    secrets::run();
+    peer::run();
 }

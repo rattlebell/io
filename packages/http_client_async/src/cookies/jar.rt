@@ -17,8 +17,8 @@ const MAX_COOKIES: usize = 3000;
 /// The cookies a client got from servers, and sends back to them.
 ///
 /// It keeps to rfc6265bis (draft-ietf-httpbis-rfc6265bis-22) as a program without scripts and sites can: it ignores
-/// `SameSite` and `HttpOnly`. What breaks a rule is left out in silence, as the draft asks, and so is a cookie without a
-/// name, which `rattlebell__cookie` reads on no server.
+/// `SameSite` and `HttpOnly`. What breaks a rule is left out in silence, as the draft asks, and so is a cookie without
+/// a name, which `rattlebell__cookie` reads on no server.
 ///
 /// It knows no list of public suffixes. It refuses a cookie for a whole top-level domain such as `com`, but a server
 /// under `co.uk` could set a cookie for all of `co.uk`, which then goes to every host there.

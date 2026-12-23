@@ -27,8 +27,8 @@ use crate::transport::{is_repeatable, Answer, Order, Piece, Pieces, Transport};
 /// A longer one costs more than a new connection.
 const DRAIN_BYTES: usize = 64 * 1024;
 
-/// How long that may take.
-const DRAIN_TIME: Duration = Duration::from_secs(1);
+/// How many seconds that may take.
+const DRAIN_SECONDS: u64 = 1;
 
 /// An HTTP/1.1 client. Build it once, and share it: a clone is the same client, with the same connections and cookies.
 ///
@@ -261,8 +261,8 @@ fn next_hop(
     }
 }
 
-/// Any time between `least` and `longest`, each as likely, so that clients that failed together come back apart. Without
-/// random bytes it is the longest.
+/// Any time between `least` and `longest`, each as likely, so that clients that failed together come back apart. It is
+/// the longest where the kernel gives no random bytes.
 #[unconfined]
 fn draw_between(least: Duration, longest: Duration) -> Duration {
     let nanoseconds = |time: Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
@@ -282,7 +282,7 @@ fn now() -> Option<DateTime> {
 #[unconfined]
 async fn drain(handle: &Handle, body: Box<dyn Pieces>) {
     let mut body = body;
-    let _ = timeout(handle, DRAIN_TIME, read_out(&mut *body)).await;
+    let _ = timeout(handle, Duration::from_secs(DRAIN_SECONDS), read_out(&mut *body)).await;
 }
 
 #[unconfined]

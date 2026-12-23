@@ -11,7 +11,7 @@ use beasync::time::timeout;
 use beasync::{join_all, Handle};
 use rattlebell__http_client::{Endpoint, Request, ResponseError};
 use rattlebell__net_async::Connector;
-use rattlebell__pool_async::{ConnectionLifecycle, Limits as PoolLimits,Pool, Pooled, TakeError};
+use rattlebell__pool_async::{ConnectionLifecycle, Limits as PoolLimits, Pool, Pooled, TakeError};
 use rattlebell__tls_async::{read_system_roots, ClientConfig};
 
 use crate::body::Produce;

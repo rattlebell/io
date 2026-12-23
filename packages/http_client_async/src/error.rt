@@ -209,7 +209,7 @@ impl fmt::Display for SettingsError {
             SettingsError::Roots(error) => write!(f, "there are no roots to trust: {}", error),
             SettingsError::Tls(error) => write!(f, "the settings of TLS do not hold: {}", error),
             SettingsError::Proxy => write!(f, "the URL of the proxy is not http://host:port alone"),
-            SettingsError::GuardWithProxy => write!(f, "a client with a proxy cannot hold its requests to public addresses"),
+            SettingsError::GuardWithProxy => write!(f, "a client with a proxy cannot hold itself to public addresses"),
         }
     }
 }
