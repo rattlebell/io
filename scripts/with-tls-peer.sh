@@ -10,10 +10,7 @@
 # counts as that: its s_server takes no address to listen on, so it would stand open to the network. A server that does
 # not start although OpenSSL is there is a failure.
 set -eu
-
-# Without the CDPATH of the caller, under which cd may find another folder and print it.
-root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-. "$root/scripts/peer.sh"
+. "$(dirname "$0")/peer.sh"
 
 [ "$#" -gt 0 ] || fail "usage: scripts/with-tls-peer.sh <command> [<argument>...]"
 

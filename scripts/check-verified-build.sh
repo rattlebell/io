@@ -5,9 +5,7 @@
 # The arguments go to each bell check. Once the installs are through, the exit status is the one of the first bell check
 # that fails, which https://rattlebell.com/docs/checking explains under "Exit status", or 0.
 set -eu
-
-# Without the CDPATH of the caller, under which cd may find another folder and print it.
-root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+. "$(dirname "$0")/common.sh"
 
 # The digest the tag 0.1.2 of ghcr.io/rattlebell/checker names, as docker pull ghcr.io/rattlebell/checker:0.1.2 prints
 # it. No page names the digest the registry pins, so this copy can lag the image of the platform: renew it with each

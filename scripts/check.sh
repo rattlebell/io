@@ -8,9 +8,8 @@
 # scripts/with-postgres-peers.sh, as far as there are any. Exit 0 is a pass. scripts/check-verified-build.sh
 # is the other check.
 set -eu
+. "$(dirname "$0")/common.sh"
 
-# Without the CDPATH of the caller, under which cd may find another folder and print it.
-root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 bell="$root/node_modules/.bin/bell"
 
 # The distroless image bell builds in. A copy of COMPILER_CONTAINER_IMAGE in
@@ -27,21 +26,16 @@ finish() {
 }
 trap finish EXIT
 
-fail() {
-  echo "check.sh: $1" >&2
-  exit 1
-}
-
 step="test the release scripts"
 node --test "$root"/scripts/release/*.test.mjs
 
 step="find bell"
 [ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
 
-step="wire every package into the test program"
 for dir in "$root"/packages/*/; do
-  [ -d "$dir" ] || continue
   name=$(basename "$dir")
+
+  step="find packages/$name in the test program"
   node -e '
     const [manifest, name] = process.argv.slice(1);
     const dependency = (require(manifest).dependencies ?? {})["rattlebell__" + name];
@@ -52,11 +46,8 @@ for dir in "$root"/packages/*/; do
   # refuses the call without its mod line.
   grep -Fqx "    $name::run();" "$root/tests/src/main.rt" ||
     fail "packages/$name: tests/src/main.rt does not call $name::run(); on a line of its own"
-done
 
-step="hold each package to the dependencies CONTRIBUTING.md allows"
-for dir in "$root"/packages/*/; do
-  [ -d "$dir" ] || continue
+  step="hold packages/$name to the dependencies CONTRIBUTING.md allows"
   refused=$(node -e '
     // bell publishes the entries of both keys as the dependencies of the package.
     const { dependencies = {}, unsafeDependencies = {} } = require(process.argv[1]);
@@ -68,22 +59,15 @@ for dir in "$root"/packages/*/; do
     console.log(refused.map(([name, wanted]) => `${name} at ${JSON.stringify(wanted)}`).join(", "));
   ' "$dir/rattlebell.json")
   [ -z "$refused" ] ||
-    fail "packages/$(basename "$dir") may depend on rattlebell__* and on beasync at \"0.1.0\" alone, not on $refused"
-done
+    fail "packages/$name may depend on rattlebell__* and on beasync at \"0.1.0\" alone, not on $refused"
 
-step="compare the files every package carries with those of the root"
-for dir in "$root"/packages/*/; do
-  [ -d "$dir" ] || continue
+  step="compare the files packages/$name carries with those of the root"
   for file in LICENSE proofs/Lib.antt; do
-    cmp -s "$root/$file" "$dir/$file" ||
-      fail "packages/$(basename "$dir")/$file is missing or differs from the root $file"
+    cmp -s "$root/$file" "$dir/$file" || fail "packages/$name/$file is missing or differs from the root $file"
   done
-done
 
-# Packs each package in memory and checks it by the rules of a publish, with no login, no request, and no file.
-step="check each package as a publish would"
-for dir in "$root"/packages/*/; do
-  [ -d "$dir" ] || continue
+  # Packs the package in memory and checks it by the rules of a publish, with no login, no request, and no file.
+  step="check packages/$name as a publish would"
   (cd "$dir" && "$bell" publish --dry-run)
 done
 

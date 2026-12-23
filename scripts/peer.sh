@@ -1,14 +1,9 @@
 # What the scripts share that run the test program beside a foreign peer: with-tls-peer.sh, with-redis-peers.sh,
-# with-postgres-peers.sh, and check-autobahn.sh. They source it under `set -eu`, and it does nothing by itself. It keeps
-# to the bash 3.2 of macOS.
+# with-postgres-peers.sh, and check-autobahn.sh. They source it in the place of common.sh, as that says.
+. "$(dirname "$0")/common.sh"
 
 # The process in the background that `set_up` ends with the script, or nothing.
 child=
-
-fail() {
-  echo "${0##*/}: $1" >&2
-  exit 1
-}
 
 # Makes the temporary folder `folder`. However the script ends from here on, also by a signal, `child` is killed and
 # awaited, then the command $1 runs, where one is given, and the folder goes. The exit status stays.

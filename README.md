@@ -57,6 +57,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/with-postgres-peers.sh`  | runs it beside servers of PostgreSQL in containers, which `scripts/check.sh` does         |
 | `scripts/check-autobahn.sh`       | holds `websocket_async` against the Autobahn test suite, the same on a machine and in CI  |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI    |
+| `scripts/common.sh`, `peer.sh`    | what the scripts beside them share                                                        |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
 | `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI               |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                     |

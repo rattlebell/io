@@ -11,10 +11,7 @@
 # Without both variables the command runs alone and POSTGRES_PEERS is not set. A container that is named and does not
 # answer is a failure.
 set -eu
-
-# Without the CDPATH of the caller, under which cd may find another folder and print it.
-root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-. "$root/scripts/peer.sh"
+. "$(dirname "$0")/peer.sh"
 
 [ "$#" -gt 0 ] || fail "usage: scripts/with-postgres-peers.sh <command> [<argument>...]"
 
