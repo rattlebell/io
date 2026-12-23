@@ -34,6 +34,7 @@ pub struct Link<S> {
 
 impl<S: Socket> Link<S> {
     /// A link that has read nothing yet.
+    #[unconfined]
     pub fn new(handle: &Handle, socket: S, protocol: Protocol) -> Link<S> {
         Link {
             handle: handle.clone(),
@@ -132,6 +133,7 @@ impl<S: Socket> Link<S> {
     }
 
     /// The socket and the protocol, for a socket of another kind over this one. Every byte has to be sent before.
+    #[unconfined]
     pub fn into_parts(self) -> (S, Protocol) {
         (self.socket, self.protocol)
     }

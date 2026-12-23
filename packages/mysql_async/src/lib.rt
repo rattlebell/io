@@ -26,6 +26,7 @@ pub use connection::Connection;
 pub use error::{ConnectError, Error, ScriptError, ServerError, ServerKeyError, SetupError, Warning, WarningLevel};
 pub use from_value::{FromValue, ReadError, ValueError};
 pub use rattlebell__mysql::{Column, Completion, Date, DateTime, Decimal, InvalidValue, ProtocolError, Time, Value};
+pub use rattlebell__net_async::{beasync_connector, beasync_sockets, Connector, Socket};
 pub use results::Results;
 pub use row::{ResultSet, Row};
 pub use session::Session;
