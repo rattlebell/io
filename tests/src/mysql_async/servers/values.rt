@@ -2,7 +2,7 @@
 
 use rattlebell__mysql_async::{Date, DateTime, Decimal, Error, Time, Value};
 
-use super::{Connection, Server, MODES};
+use super::{Connection, Server};
 
 const TABLE: &str = "CREATE TEMPORARY TABLE kinds (
     id INT, tiny TINYINT, tiny_unsigned TINYINT UNSIGNED, big BIGINT, big_unsigned BIGINT UNSIGNED, half DOUBLE,
@@ -11,8 +11,8 @@ const TABLE: &str = "CREATE TEMPORARY TABLE kinds (
 )";
 
 pub async fn run(server: Server) {
-    for mode in MODES {
-        there_and_back(&server, &mut server.connect(mode).await).await;
+    for mode in server.modes() {
+        there_and_back(&server, &mut server.connect(*mode).await).await;
     }
 }
 

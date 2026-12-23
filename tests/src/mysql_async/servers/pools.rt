@@ -1,0 +1,86 @@
+//! The pool over a real server: what the next caller finds of the one before, which is nothing.
+
+use std::mem::forget;
+use std::time::Duration;
+
+use beasync::{race, Either};
+use rattlebell__mysql_async::{Pool, PoolLimits, Value};
+
+use super::sessions::{kill, wait_for_state, SLEEPS};
+use super::{Connection, Server, Stream};
+use crate::runtime::within_patience;
+
+pub async fn run(server: Server) {
+    for mode in server.modes() {
+        let mut settings = server.settings(*mode);
+        // So each connection that lay idle is asked for a sign of life.
+        settings.ping_after = Duration::ZERO;
+        let limits = PoolLimits { connections: 1, ..PoolLimits::default() };
+        let pool = Pool::new(limits, server.client(settings));
+        let mut other = server.connect(*mode).await;
+        other.run_text("DROP TABLE IF EXISTS visits").await.unwrap();
+        other.run_text("CREATE TABLE visits (id INT)").await.unwrap();
+
+        everything_left_open(&pool, &mut other).await;
+        dropped_while_it_runs(&pool, &mut other).await;
+        ended_in_idle(&pool, &mut other).await;
+        other_database(&pool).await;
+        within_patience(&server.handle, "the end of the pool", pool.close()).await;
+    }
+}
+
+/// The next caller gets the same connection, and the row, the lock, and the variable are gone.
+async fn everything_left_open(pool: &Pool<Stream>, other: &mut Connection) {
+    let mut connection = pool.take().await.unwrap();
+    let id = connection.connection_id();
+    connection.run_text("SET @mine = 1, time_zone = '+09:00'").await.unwrap();
+    forget(connection.lock("visits", Duration::ZERO).await.unwrap().unwrap());
+    let mut transaction = connection.begin().await.unwrap();
+    transaction.execute("INSERT INTO visits VALUES (?)", &[Value::Int(1)]).await.unwrap();
+    forget(transaction);
+    assert!(other.lock("visits", Duration::ZERO).await.unwrap().is_none());
+    drop(connection);
+
+    let mut connection = pool.take().await.unwrap();
+    assert_eq!(connection.connection_id(), id);
+    let sql = "SELECT COUNT(*), @mine, @@time_zone FROM visits";
+    let row = connection.fetch_first(sql, &[]).await.unwrap().unwrap();
+    assert_eq!(row.values(), [Value::Int(0), Value::Null, Value::from("+00:00")]);
+    assert!(other.lock("visits", Duration::ZERO).await.unwrap().is_some());
+}
+
+/// The answer to a statement nobody waits for goes to nobody.
+async fn dropped_while_it_runs(pool: &Pool<Stream>, other: &mut Connection) {
+    let mut connection = pool.take().await.unwrap();
+    let id = connection.connection_id();
+    let running = connection.fetch_first("SELECT 'before' FROM (SELECT SLEEP(0.3)) AS late", &[]);
+    assert!(matches!(race(running, wait_for_state(other, id, SLEEPS)).await, Either::Second(())));
+    drop(connection);
+    let mut connection = pool.take().await.unwrap();
+    assert_eq!(connection.connection_id(), id);
+    let row = connection.fetch_first("SELECT 'next'", &[]).await.unwrap().unwrap();
+    assert_eq!(row.values(), [Value::from("next")]);
+}
+
+/// A connection the server ended is not lent out.
+async fn ended_in_idle(pool: &Pool<Stream>, other: &mut Connection) {
+    let id = pool.take().await.unwrap().connection_id();
+    // Its reset is through, so the server ends it in idle.
+    assert_eq!(pool.take().await.unwrap().connection_id(), id);
+    kill(id, other).await;
+    let mut connection = pool.take().await.unwrap();
+    assert!(connection.connection_id() != id);
+    connection.execute("DO 1", &[]).await.unwrap();
+}
+
+/// Nothing takes a `USE` back, so the next caller gets another connection, in the database of the settings.
+async fn other_database(pool: &Pool<Stream>) {
+    let mut connection = pool.take().await.unwrap();
+    let id = connection.connection_id();
+    connection.run_text("USE information_schema").await.unwrap();
+    drop(connection);
+    let mut connection = pool.take().await.unwrap();
+    assert!(connection.connection_id() != id);
+    let row = connection.fetch_first("SELECT DATABASE()", &[]).await.unwrap().unwrap();
+    assert_eq!(row.values(), [Value::from("test")]);
+}

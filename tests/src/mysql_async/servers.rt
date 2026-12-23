@@ -5,9 +5,11 @@
 //! the same time.
 
 mod logins;
+mod pools;
 mod results;
 mod sessions;
 mod statements;
+mod transactions;
 mod values;
 
 use std::future::Future;
@@ -29,9 +31,6 @@ const SERVERS: &str = "MYSQL_SERVERS";
 
 /// The password of the accounts that have one.
 const PASSWORD: &str = "open sesame";
-
-/// Every connection is protected or not, and nothing else differs between the two.
-const MODES: [SslMode; 2] = [SslMode::Verified, SslMode::Disabled];
 
 /// What the script starts. A server it names is one of these, and none of them may be missing.
 const KNOWN: [Known; 6] = [
@@ -64,6 +63,8 @@ pub fn run() {
     run_beside(&ports, values::run);
     run_beside(&ports, statements::run);
     run_beside(&ports, results::run);
+    run_beside(&ports, transactions::run);
+    run_beside(&ports, pools::run);
     println!("mysql_async: held against {}", named);
 }
 
@@ -75,17 +76,18 @@ fn read_ports(named: &str) -> Vec<u16> {
     servers.iter().map(|(_, port)| port.parse().unwrap()).collect()
 }
 
-/// Runs `list` against every server at the same time. A failed check ends the program with its line.
+/// Runs `list` against every server at the same time. A failed check ends the program with its line, and one that hangs
+/// with the line that ran the list.
+#[track_caller]
 fn run_beside<T, F>(ports: &[u16], list: T)
 where
     T: Fn(Server) -> F,
     F: Future<Output = ()> + Send + 'static,
 {
     run_on_runtime(|handle| async move {
-        let start = |(known, port): (&'static Known, &u16)| {
-            handle.spawn(list(Server { handle: handle.clone(), known, port: *port }))
-        };
-        let tasks: Vec<_> = KNOWN.iter().zip(ports).map(start).collect();
+        let start =
+            |(known, port): (Known, &u16)| handle.spawn(list(Server { handle: handle.clone(), known, port: *port }));
+        let tasks: Vec<_> = KNOWN.into_iter().zip(ports).map(start).collect();
         for task in tasks {
             assert!(task.await.is_ok());
         }
@@ -95,7 +97,7 @@ where
 /// A real server.
 struct Server {
     handle: Handle,
-    known: &'static Known,
+    known: Known,
     port: u16,
 }
 
@@ -118,6 +120,14 @@ impl Server {
         match self.client(self.settings(mode)).connect().await {
             Ok(connection) => connection,
             Err(error) => panic!("{} {:?}: {:?}", self.known.name, mode, error),
+        }
+    }
+
+    /// With TLS and without, between which nothing else differs. MySQL refuses the handshake, as `logins` holds.
+    fn modes(&self) -> &'static [SslMode] {
+        match self.is_mariadb() {
+            true => &[SslMode::Verified, SslMode::Disabled],
+            false => &[SslMode::Disabled],
         }
     }
 

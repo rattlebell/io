@@ -1,6 +1,6 @@
 //! The login by the public key of the server, over a connection without TLS.
 
-mod private_key;
+pub mod private_key;
 
 use std::fs;
 use std::path::PathBuf;
@@ -78,10 +78,11 @@ fn asked_key() {
     run_on_runtime(|handle| async move {
         for key in [&KEY_2048, &KEY_3072] {
             let server = Server::plain();
+            let pem = key.pem;
             server.takes_login(|before, _| {
                 vec![match before {
                     0 => FULL_PATH.to_vec(),
-                    1 => key_packet(key.pem),
+                    1 => key_packet(pem),
                     _ => ok(0),
                 }]
             });

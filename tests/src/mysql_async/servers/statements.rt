@@ -2,11 +2,11 @@
 
 use rattlebell__mysql_async::{Error, Value, WarningLevel};
 
-use super::{Connection, Server, MODES};
+use super::{Connection, Server};
 
 pub async fn run(server: Server) {
-    for mode in MODES {
-        let mut connection = server.connect(mode).await;
+    for mode in server.modes() {
+        let mut connection = server.connect(*mode).await;
         connection.run_text("DROP TABLE IF EXISTS books").await.unwrap();
         let table = "CREATE TABLE books (id INT AUTO_INCREMENT PRIMARY KEY, title VARCHAR(5) UNIQUE)";
         connection.run_text(table).await.unwrap();
@@ -78,19 +78,14 @@ async fn file_of_this_machine(server: &Server, connection: &mut Connection) {
     assert_eq!(count.values(), [Value::Int(0)]);
 }
 
-/// The server takes 1 MiB. It says why it takes no more, and ends the connection. Where it read the whole statement
-/// before, its error looks like any other one, and the next call meets the end.
+/// The server takes 1 MiB. It says why it takes no more, and ends the connection.
 async fn statement_too_long_for_the_server(server: &Server, mut connection: Connection) {
     let long = Value::from("x".repeat(3 * 1024 * 1024));
-    let result = connection.execute("DO LENGTH(?)", &[long]).await;
-    match &result {
-        Err(Error::EndedByServer(error) | Error::Server(error)) => {
+    match connection.execute("DO LENGTH(?)", &[long]).await {
+        Err(Error::EndedByServer(error)) => {
             assert_eq!((error.code, error.sql_state.as_str()), (1153, "08S01"));
         }
         other => panic!("{}: {:?}", server.known.name, other),
-    }
-    if let Err(Error::Server(_)) = result {
-        assert!(connection.ping().await.is_err(), "{}", server.known.name);
     }
     assert!(matches!(connection.ping().await, Err(Error::Closed)), "{}", server.known.name);
 }
