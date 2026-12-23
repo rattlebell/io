@@ -1,26 +1,22 @@
 #![dialect(Rust)]
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
-use beasync::sync::Semaphore;
 use beasync::time::sleep;
-use beasync::{race, Either, Handle};
+use beasync::{race, Either};
 
-use crate::manager::Manager;
+use crate::lifecycle::ConnectionLifecycle;
 use crate::shared::Shared;
 
-/// Closes idle connections when their time ends, also where nobody uses the pool, until `sooner` is closed.
+/// Closes idle connections when their time ends, also where nobody uses the pool, until `Shared::sooner` is closed.
 ///
-/// It holds the pool weakly, so that a pool nobody holds is gone at once. `Shared::retire` leaves no connection whose
-/// time has come, so each pause is longer than zero and the loop never spins.
+/// `Shared::retire` leaves no connection whose time has come, so each pause is longer than zero and the loop never
+/// spins.
 #[unconfined]
-pub(crate) async fn retire_idle<M: Manager>(pool: Weak<Shared<M>>, handle: Handle, sooner: Arc<Semaphore>) {
+pub(crate) async fn retire_idle<L: ConnectionLifecycle>(shared: Arc<Shared<L>>) {
     loop {
-        let pause = {
-            let Some(shared) = pool.upgrade() else { return };
-            shared.retire()
-        };
-        match race(sleep(&handle, pause), sooner.acquire()).await {
+        let pause = shared.retire();
+        match race(sleep(&shared.handle, pause), shared.sooner.acquire()).await {
             Either::First(()) => {}
             Either::Second(Ok(permit)) => permit.forget(),
             Either::Second(Err(_)) => return,

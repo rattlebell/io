@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use beasync::Handle;
 use rattlebell__net_async::{connect, is_quiet, write_all, ConnectError, Socket};
-use rattlebell__pool_async::{Limits, Manager, Pool, TakeError};
+use rattlebell__pool_async::{ConnectionLifecycle, Limits, Pool, TakeError};
 
 rattlebell__net_async::beasync_sockets!(Stream);
 rattlebell__net_async::beasync_connector!(Connecting, Stream);
@@ -44,14 +44,14 @@ impl Line {
     }
 }
 
-/// How the pool reaches the server.
+/// How the pool reaches the server and leaves it.
 struct Lines {
     handle: Handle,
     host: String,
     port: u16,
 }
 
-impl Manager for Lines {
+impl ConnectionLifecycle for Lines {
     type Connection = Line;
     type Error = ConnectError;
 
@@ -88,25 +88,21 @@ fn main() -> io::Result<()> {
 ```
 
 It reaches its server through [`rattlebell__net_async`][net_async], which the pool itself does not need. The program
-names `beasync` as a dependency of its own. While version 0.1.0 of it is younger than 72 hours, bell takes it only for a
-project whose root manifest lists it:
-
-```json
-"minimumReleaseAgeExclude": ["rattlebell__*", "beasync"]
-```
+names `beasync` as a dependency of its own; the README of the [repository][repository] says under "Using a version
+early" how a project takes a version younger than 72 hours.
 
 ## API
 
-- `Manager`, the trait a client implements for one server and one login:
+- `ConnectionLifecycle`, the trait a client implements for one server and one login:
   - `open(&self) -> Result<Connection, Error>`, async: opens a connection that is ready for use. A call may be dropped
     before it is ready, and then has to leave no connection behind.
   - `is_good(&self, connection: &mut Connection) -> bool`: whether the next caller can use the connection.
   - `close(&self, connection: Connection)`, async: ends the connection in the way the server expects.
-- `Pool<M>`, whose clones name the same pool. All of it is `#[unconfined]` but the clone:
-  - `Pool::new(handle: &Handle, limits: Limits, manager: M) -> Pool<M>`: opens nothing yet.
-  - `take(&self) -> Result<Pooled<M>, TakeError<M::Error>>`, async: lends out a connection.
+- `Pool<L>`, whose clones name the same pool. All of it is `#[unconfined]` but the clone:
+  - `Pool::new(handle: &Handle, limits: Limits, lifecycle: L) -> Pool<L>`: opens nothing yet.
+  - `take(&self) -> Result<Pooled<L>, TakeError<L::Error>>`, async: lends out a connection.
   - `close(&self)`, async: closes the pool, and returns once every connection is gone.
-- `Pooled<M>`, a connection that is lent out. It dereferences to the connection, and its drop gives it back.
+- `Pooled<L>`, a connection that is lent out. It dereferences to the connection, and its drop gives it back.
 - `Limits`, with `Default`. In each time, `Duration::MAX` means for ever:
 
   | Field         | Default    | What it bounds                                                                |
@@ -118,8 +114,8 @@ project whose root manifest lists it:
   | `idle_time`   | 10 minutes | how long a connection lies idle; with 0, each is lent once                    |
 
 - `TakeError<E>`, with `Debug`, and with `Display` where `E` has it: `TimedOut`, `Closed`, and `Open(E)` with the error
-  of the manager.
-- `ledger`, the rules of the pool as decisions over values, without a clock and without IO: `Ledger`, `Moves`, `Grant`,
+  of `ConnectionLifecycle::open`.
+- `ledger`, the rules of the pool as decisions over values, without a clock and without IO: `Ledger`, `Ticket`, `Moves`,
   and `Aged`. `Pool` drives it; you need it only to write a pool of another kind.
 
 `Limits`, `TakeError`, and the types of `ledger` have the lawful `Eq`, `Ord`, and `Hash`, the generic ones where the
@@ -146,8 +142,9 @@ types in them do. `Pool` and `Pooled` stand for connections, so they have none.
   is lent out is never taken from its holder: it is closed when it comes back too old.
 - **`close` is the orderly end.** It refuses at once who waits and who comes, closes the idle connections, and waits for
   each that is lent out, so give back your own first. It has no deadline; `beasync::time::timeout` sets one, and the
-  pool stays closed after it. Dropping the last `Pool` instead drops the idle connections without `Manager::close`,
-  since a drop cannot wait. A `Pooled` may outlive the pool, and its connection is closed when it drops.
+  pool stays closed after it. Dropping the last `Pool` instead drops the idle connections without
+  `ConnectionLifecycle::close`, since a drop cannot wait. A `Pooled` may outlive the pool, and its connection is closed
+  when it drops.
 
 ## Limits
 
@@ -163,3 +160,4 @@ Apache License 2.0, see [LICENSE](LICENSE).
 
 [beasync]: https://rattlebell.com/packages/beasync
 [net_async]: https://rattlebell.com/packages/rattlebell__net_async
+[repository]: https://github.com/rattlebell/io

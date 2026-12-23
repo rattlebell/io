@@ -3,14 +3,15 @@
 use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-/// Why `Pool::take` gave no connection. `E` is the error of the `Manager`.
+/// Why `Pool::take` gave no connection. `E` is the error of `ConnectionLifecycle::open`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TakeError<E> {
     /// `Limits::wait` passed, in the line or while a connection opened.
     TimedOut,
     /// The pool is closed, or the runtime it was made with has ended.
     Closed,
-    /// A connection was to be opened for this call, and `Manager::open` failed. Its place is free for the next caller.
+    /// A connection was to be opened for this call, and `ConnectionLifecycle::open` failed. Its place is free for the
+    /// next caller.
     Open(E),
 }
 

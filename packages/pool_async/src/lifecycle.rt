@@ -2,9 +2,9 @@
 
 use std::future::Future;
 
-/// How the connections of a pool are opened, judged, and closed. It stands for one server and one login: a pool lends
-/// any of its connections to any caller.
-pub trait Manager: Send + Sync + 'static {
+/// How the connections of a pool are opened, judged, and closed. A value of it stands for one server and one login: a
+/// pool lends any of its connections to any caller.
+pub trait ConnectionLifecycle: Send + Sync + 'static {
     /// What the pool lends out. Dropping one has to end it, since a pool that is dropped does no more than that.
     type Connection: Send + 'static;
     /// Why a connection was not opened.

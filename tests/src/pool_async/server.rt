@@ -1,17 +1,15 @@
-//! The server of the tests of the pool: a manager that opens and closes connections as the test tells it, and records
-//! what stands at every moment.
+//! The server of the tests of the pool: a lifecycle that opens and closes connections as the test tells it, and records
+//! what stands at every moment. Beside it stand the steps such a test is made of.
 
-use std::fmt;
-use std::future::{pending, poll_fn, Future};
+use std::future::{pending, ready, Future};
 use std::lang::rust::native;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 use std::time::Duration;
 
 use beasync::sync::Semaphore;
-use beasync::{yield_now, Handle};
-use rattlebell__pool_async::{Limits, Manager, Pool, Pooled};
+use beasync::{race, yield_now, Either, Handle};
+use rattlebell__pool_async::{ConnectionLifecycle, Limits, Pool, Pooled};
 
 use crate::runtime::within_patience;
 
@@ -28,7 +26,7 @@ pub enum Step {
     Fails,
 }
 
-/// What `Manager::open` of the server gives under `Step::Fails`.
+/// What `ConnectionLifecycle::open` of the server gives under `Step::Fails`.
 #[derive(Debug, Clone, Copy, native::PartialEq, native::Eq)]
 pub struct Refused;
 
@@ -41,9 +39,9 @@ pub struct Record {
     pub standing: usize,
     /// The most that stood at one time.
     pub most_standing: usize,
-    /// How many calls of `Manager::close` have begun.
+    /// How many calls of `ConnectionLifecycle::close` have begun.
     pub closing: usize,
-    /// The numbers of the connections whose `Manager::close` ran to its end, in that order.
+    /// The numbers of the connections whose `ConnectionLifecycle::close` ran to its end, in that order.
     pub closed: Vec<usize>,
     /// The connections below this number are broken.
     broken_below: usize,
@@ -94,15 +92,6 @@ impl Server {
         Arc::strong_count(&self.record) == 1
     }
 
-    pub async fn until(&self, handle: &Handle, awaited: &str, is_so: impl Fn(&Server) -> bool) {
-        let waiting = async {
-            while !is_so(self) {
-                yield_now().await;
-            }
-        };
-        within_patience(handle, awaited, waiting).await;
-    }
-
     async fn go_through(&self, step: Step) {
         match step {
             Step::AtOnce | Step::Fails => {}
@@ -117,7 +106,7 @@ impl Server {
     }
 }
 
-impl Manager for Server {
+impl ConnectionLifecycle for Server {
     type Connection = Connection;
     type Error = Refused;
 
@@ -167,15 +156,16 @@ impl Drop for Connection {
     }
 }
 
-impl fmt::Debug for Connection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "connection {}", self.number)
-    }
-}
-
 /// So many connections, all of which may lie idle, and no other limit.
 pub fn patient(connections: usize) -> Limits {
     Limits { connections, idle: connections, wait: Duration::MAX, life: Duration::MAX, idle_time: Duration::MAX }
+}
+
+/// A server that takes these steps, and a pool of its connections.
+pub fn open_pool(handle: &Handle, limits: Limits, open: Step, close: Step) -> (Server, Pool<Server>) {
+    let server = Server::new(open, close);
+    let pool = Pool::new(handle, limits, server.clone());
+    (server, pool)
 }
 
 /// A connection that has to come.
@@ -183,13 +173,17 @@ pub async fn take(handle: &Handle, pool: &Pool<Server>) -> Pooled<Server> {
     within_patience(handle, "a connection", pool.take()).await.unwrap()
 }
 
+/// Begins a call that has to wait, by its first poll, which is what puts a `take` into the line.
+pub async fn begin<F: Future>(call: F) -> Pin<Box<F>> {
+    let mut call = Box::pin(call);
+    assert!(poll_once(&mut call).await.is_none());
+    call
+}
+
 /// Polls `future` once, and gives its output where that made it ready.
 pub async fn poll_once<F: Future>(future: &mut Pin<Box<F>>) -> Option<F::Output> {
-    poll_fn(|context| {
-        Poll::Ready(match future.as_mut().poll(context) {
-            Poll::Ready(output) => Some(output),
-            Poll::Pending => None,
-        })
-    })
-    .await
+    match race(future, ready(())).await {
+        Either::First(output) => Some(output),
+        Either::Second(()) => None,
+    }
 }
