@@ -16,9 +16,8 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # The servers redis_async and postgres_async are held against, each image pinned by its digest.
-    # scripts/with-redis-peers.sh and scripts/with-postgres-peers.sh switch TLS on, and find the ports of this machine
-    # that the containers are published at.
+    # The servers redis_async is held against, each image pinned by its digest. scripts/with-redis-peers.sh switches TLS
+    # on at the port 6380, and finds the ports of this machine that both are published at.
     services:
       redis:
         image: redis@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71 # 8.12.2
@@ -28,25 +27,6 @@ jobs:
         image: valkey/valkey@sha256:4f4df4329a2987d49cc51196136f523cbba2f8bd331cca23a7d85ca058e2d28d # 9.2.2
         ports: [6379, 6380]
         options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 30
-      # The oldest and the newest major version PostgreSQL supports, each with and without TLS. Move them on once a
-      # year, when a version comes and one goes.
-      postgres-oldest: &postgres-oldest
-        image: postgres@sha256:dc4093953f104054d485ef4829eb20b7e72d7aec8851de75408333d4002f9dcd # 15.20
-        env: &postgres-login
-          POSTGRES_PASSWORD: secret
-        ports: [5432]
-        # The address keeps out the server that the image starts for its setup alone, which takes no connection over
-        # TCP. The user keeps the log free of a line each time about a role `root`.
-        options: &postgres-health >-
-          --health-cmd "pg_isready --host 127.0.0.1 --username postgres"
-          --health-interval 2s --health-timeout 2s --health-retries 30
-      postgres-oldest-tls: *postgres-oldest
-      postgres-newest: &postgres-newest
-        image: postgres@sha256:a3b48114862b375a73475637947e96ac529f8833eb805f85e9b3c7257e5f03e8 # 19.0
-        env: *postgres-login
-        ports: [5432]
-        options: *postgres-health
-      postgres-newest-tls: *postgres-newest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,9 +35,6 @@ jobs:
       - run: scripts/check.sh
         env:
           REDIS_PEER_CONTAINERS: ${{ job.services.redis.id }} ${{ job.services.valkey.id }}
-          POSTGRES_PEER_CONTAINERS: ${{ job.services.postgres-oldest.id }} ${{ job.services.postgres-newest.id }}
-          POSTGRES_TLS_PEER_CONTAINERS: >-
-            ${{ job.services.postgres-oldest-tls.id }} ${{ job.services.postgres-newest-tls.id }}
 
   # In a job of its own, so that a registry out of reach fails this one and says nothing of the packages.
   autobahn:
@@ -71,26 +48,28 @@ jobs:
       - run: scripts/check-autobahn.sh
 
   # --timeout bounds each of two runs of Bazel per program, the probe of the version of Bazel and the build, at 1800
-  # seconds, so an hour per program: three for the two test programs and one example. The build of io_tests is the long
-  # one, 20 minutes and more. The limit of the job leaves 15 minutes more for the pull of the image and the installs, so
-  # the job does not end before bell reports. Each further program needs an hour more, up to the six a job may have.
+  # seconds, so an hour per program: two for the test program and one example. The build of the test program is the long
+  # one, 20 minutes and more, and grows with the tests of each package. The limit of the job leaves 15 minutes more for
+  # the pull of the image and the installs, so the job does not end before bell reports. A second example needs an hour
+  # more.
   verified-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 195
+    timeout-minutes: 135
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The proof of io_tests is one step, which takes more than the 16 GB of the runner at its end. Without swap the
-      # kernel kills it, and bell calls the program undecided. The disk behind /mnt has the room.
+      # The proof of the test program is one step, which takes more than the 16 GB of the runner at its end and grows
+      # with the tests of each package. Without swap the kernel kills it, and bell calls the program undecided. The disk
+      # behind /mnt has the room.
       - run: |
           sudo fallocate --length 16G /mnt/swap-of-the-proof
           sudo chmod 600 /mnt/swap-of-the-proof
           sudo mkswap /mnt/swap-of-the-proof
           sudo swapon /mnt/swap-of-the-proof
       - run: scripts/check-verified-build.sh --timeout 1800
-      # From a checkout without the test programs the script has to fail, not to pass with nothing checked.
+      # From a checkout without the test program the script has to fail, not to pass with nothing checked.
       - run: |
           mkdir -p "$RUNNER_TEMP/empty/scripts"
-          cp scripts/check-verified-build.sh scripts/common.sh "$RUNNER_TEMP/empty/scripts/"
+          cp scripts/check-verified-build.sh "$RUNNER_TEMP/empty/scripts/"
           ! "$RUNNER_TEMP/empty/scripts/check-verified-build.sh"
