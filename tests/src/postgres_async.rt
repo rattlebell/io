@@ -1,0 +1,29 @@
+mod peers;
+mod protocol;
+mod server;
+
+use rattlebell__postgres_async::{
+    AdvisoryLock, Connection, CopyIn, CopyOut, Database, Pool, PooledConnection, RowStream, Subscription, Transaction,
+};
+
+/// A program may keep each of these in a struct of its own. The verified build refuses this one if a type of the package
+/// rests on an impl whose methods give futures.
+#[allow(dead_code)]
+struct Kept<'a> {
+    database: Database,
+    connection: Connection,
+    pool: Pool,
+    pooled: PooledConnection,
+    subscription: Subscription,
+    transaction: Transaction<'a>,
+    lock: AdvisoryLock<'a>,
+    stream: RowStream<'a>,
+    copy_in: CopyIn<'a>,
+    copy_out: CopyOut<'a>,
+}
+
+pub fn run() {
+    protocol::run();
+    server::run();
+    peers::run();
+}
