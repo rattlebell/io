@@ -1,0 +1,25 @@
+#![dialect(Rust)]
+
+use std::sync::Arc;
+
+use beasync::time::sleep;
+use beasync::{race, Either};
+
+use crate::lifecycle::ConnectionLifecycle;
+use crate::shared::Shared;
+
+/// Closes idle connections when their time ends, also where nobody uses the pool, until `Shared::sooner` is closed.
+///
+/// `Shared::retire` leaves no connection whose time has come, so each pause is longer than zero and the loop never
+/// spins.
+#[unconfined]
+pub(crate) async fn retire_idle<L: ConnectionLifecycle>(shared: Arc<Shared<L>>) {
+    loop {
+        let pause = shared.retire();
+        match race(sleep(&shared.handle, pause), shared.sooner.acquire()).await {
+            Either::First(()) => {}
+            Either::Second(Ok(permit)) => permit.forget(),
+            Either::Second(Err(_)) => return,
+        }
+    }
+}

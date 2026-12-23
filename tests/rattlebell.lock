@@ -42,6 +42,13 @@
         "beasync"
       ]
     },
+    "rattlebell__pool_async": {
+      "source": "path",
+      "path": "../packages/pool_async",
+      "dependencies": [
+        "beasync"
+      ]
+    },
     "rattlebell__rand": {
       "source": "registry",
       "version": "0.1.0",

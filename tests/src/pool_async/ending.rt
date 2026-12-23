@@ -1,0 +1,171 @@
+//! How connections end: with their time, with `close`, with the last handle of the pool, and with its runtime.
+
+use std::time::Duration;
+
+use beasync::{join, Handle, Runtime};
+use rattlebell__pool_async::{Limits, Pool, TakeError};
+
+use super::server::{begin, open_pool, patient, poll_once, take, Server, Step};
+use crate::runtime::{run_on_runtime, wait_until, within_patience};
+
+pub fn run() {
+    run_on_runtime(retiring_without_traffic);
+    run_on_runtime(close_of_an_unused_pool);
+    run_on_runtime(close_with_idle_connections);
+    run_on_runtime(close_with_every_kind_of_caller);
+    run_on_runtime(close_side_by_side);
+    run_on_runtime(close_dropped_halfway);
+    run_on_runtime(close_during_the_close_of_a_broken_one);
+    run_on_runtime(dropped_pool);
+    run_on_runtime(connection_that_outlives_the_pool);
+    ended_runtime();
+}
+
+async fn retiring_without_traffic(handle: Handle) {
+    let short = Duration::from_millis(50);
+    for limits in [Limits { idle_time: short, ..patient(2) }, Limits { life: short, ..patient(2) }] {
+        let (server, pool) = open_pool(&handle, limits, Step::AtOnce, Step::AtOnce);
+        let lent = take(&handle, &pool).await;
+        // Twice, since the task has to look again after it found nothing left.
+        for number in [1, 2] {
+            assert_eq!(take(&handle, &pool).await.number, number);
+            wait_until(&handle, "the end of its time", || server.closed().contains(&number)).await;
+        }
+        // Nobody takes one from its holder.
+        assert_eq!(server.closed(), [1, 2]);
+        assert_eq!(server.with(|record| record.standing), 1);
+        drop(lent);
+        wait_until(&handle, "the end of the last", || server.closed() == [1, 2, 0]).await;
+    }
+}
+
+async fn close_of_an_unused_pool(handle: Handle) {
+    let (server, pool) = open_pool(&handle, patient(1), Step::AtOnce, Step::AtOnce);
+    for _ in 0..2 {
+        within_patience(&handle, "the end of the pool", pool.close()).await;
+        let refused = within_patience(&handle, "an answer", pool.take()).await;
+        assert_eq!(refused.err(), Some(TakeError::Closed));
+    }
+    // The close alone ends the task of the pool, so nothing but the pool holds the server.
+    drop(pool);
+    wait_until(&handle, "the end of what the pool held", || server.is_alone()).await;
+}
+
+async fn close_with_idle_connections(handle: Handle) {
+    let (server, pool) = open_pool(&handle, patient(2), Step::AtOnce, Step::Held);
+    drop([take(&handle, &pool).await, take(&handle, &pool).await]);
+    let mut closing = begin(pool.close()).await;
+    wait_until(&handle, "both closes", || server.with(|record| record.closing) == 2).await;
+    server.release();
+    wait_until(&handle, "the first close", || server.with(|record| record.standing) == 1).await;
+    assert!(poll_once(&mut closing).await.is_none());
+    server.release();
+    within_patience(&handle, "the end of the pool", closing).await;
+    assert_eq!(server.with(|record| (record.standing, record.closed.len())), (0, 2));
+}
+
+async fn close_with_every_kind_of_caller(handle: Handle) {
+    let (server, pool) = open_pool(&handle, patient(2), Step::AtOnce, Step::AtOnce);
+    let lent = take(&handle, &pool).await;
+    server.with(|record| record.open = Step::Never);
+    let mut opening = begin(pool.take()).await;
+    let mut waiting = begin(pool.take()).await;
+
+    let mut closing = begin(pool.close()).await;
+    // Each of them is refused by its next poll, with no wait for the connection that is lent out.
+    assert_eq!(poll_once(&mut opening).await.unwrap().err(), Some(TakeError::Closed));
+    assert_eq!(poll_once(&mut waiting).await.unwrap().err(), Some(TakeError::Closed));
+    let mut coming = Box::pin(pool.take());
+    assert_eq!(poll_once(&mut coming).await.unwrap().err(), Some(TakeError::Closed));
+    assert!(poll_once(&mut closing).await.is_none());
+    assert_eq!((lent.number, server.closed()), (0, vec![]));
+
+    drop(lent);
+    within_patience(&handle, "the end of the pool", closing).await;
+    assert_eq!(server.closed(), [0]);
+    assert_eq!(server.with(|record| record.standing), 0);
+}
+
+async fn close_side_by_side(handle: Handle) {
+    let (server, pool) = open_pool(&handle, patient(2), Step::AtOnce, Step::Slow);
+    let lent = take(&handle, &pool).await;
+    drop(take(&handle, &pool).await);
+    let first = begin(pool.close()).await;
+    let second = begin(pool.close()).await;
+    drop(lent);
+    within_patience(&handle, "the end of both", join(first, second)).await;
+    assert_eq!(server.with(|record| (record.standing, record.closed.len())), (0, 2));
+}
+
+async fn close_dropped_halfway(handle: Handle) {
+    let (server, pool) = open_pool(&handle, patient(2), Step::AtOnce, Step::Slow);
+    let lent = take(&handle, &pool).await;
+    drop(take(&handle, &pool).await);
+    drop(begin(pool.close()).await);
+    assert_eq!(within_patience(&handle, "an answer", pool.take()).await.err(), Some(TakeError::Closed));
+    wait_until(&handle, "the close of the idle one", || server.closed() == [1]).await;
+    drop(lent);
+    within_patience(&handle, "the end of the pool", pool.close()).await;
+    assert_eq!(server.closed(), [1, 0]);
+}
+
+async fn close_during_the_close_of_a_broken_one(handle: Handle) {
+    let (server, pool) = open_pool(&handle, patient(1), Step::AtOnce, Step::Held);
+    drop(take(&handle, &pool).await);
+    server.restart();
+    let mut taking = begin(pool.take()).await;
+    let mut closing = begin(pool.close()).await;
+    assert_eq!(poll_once(&mut taking).await.unwrap().err(), Some(TakeError::Closed));
+    assert!(poll_once(&mut closing).await.is_none());
+    server.release();
+    within_patience(&handle, "the end of the pool", closing).await;
+    assert_eq!(server.with(|record| (record.opened, record.standing)), (1, 0));
+}
+
+async fn dropped_pool(handle: Handle) {
+    let (server, pool) = open_pool(&handle, patient(2), Step::AtOnce, Step::AtOnce);
+    let clone = pool.clone();
+    drop([take(&handle, &pool).await, take(&handle, &pool).await]);
+    drop(pool);
+    assert_eq!(server.with(|record| record.standing), 2);
+    drop(clone);
+    assert_eq!(server.with(|record| (record.standing, record.closing)), (0, 0));
+    wait_until(&handle, "the end of what the pool held", || server.is_alone()).await;
+}
+
+async fn connection_that_outlives_the_pool(handle: Handle) {
+    let (server, pool) = open_pool(&handle, patient(2), Step::AtOnce, Step::AtOnce);
+    let lent = take(&handle, &pool).await;
+    drop(take(&handle, &pool).await);
+    drop(pool);
+    // The idle one is gone at once, though the lent one still holds what the two share.
+    assert_eq!(server.with(|record| record.standing), 1);
+    assert_eq!(lent.number, 0);
+    drop(lent);
+    wait_until(&handle, "the close of the lent one", || server.closed() == [0]).await;
+    wait_until(&handle, "the end of what the pool held", || server.is_alone()).await;
+}
+
+/// A runtime that ended drops each task at once, so a connection that would be closed is dropped and its place is free.
+fn ended_runtime() {
+    let server = Server::new(Step::AtOnce, Step::AtOnce);
+    let runtime = Runtime::new().unwrap();
+    let pool = Pool::new(runtime.handle(), Limits { idle: 1, ..patient(2) }, server.clone());
+    beasync::block_on(async {
+        let mut broken = pool.take().await.unwrap();
+        let good = pool.take().await.unwrap();
+        drop(runtime);
+        broken.is_broken = true;
+        drop(broken);
+        drop(good);
+        assert_eq!(server.with(|record| record.standing), 1);
+        server.restart();
+        assert_eq!(pool.take().await.err(), Some(TakeError::Closed));
+        assert_eq!(server.with(|record| record.standing), 0);
+        pool.close().await;
+    });
+    assert_eq!(server.closed(), [0; 0]);
+    // The task of the pool went with the runtime.
+    drop(pool);
+    assert!(server.is_alone());
+}

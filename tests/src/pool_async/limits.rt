@@ -1,0 +1,20 @@
+use std::time::Duration;
+
+use rattlebell__pool_async::Limits;
+
+use crate::lawful;
+
+pub fn run() {
+    assert_eq!(
+        Limits::default(),
+        Limits {
+            connections: 10,
+            idle: 10,
+            wait: Duration::from_secs(30),
+            life: Duration::from_secs(1800),
+            idle_time: Duration::from_secs(600),
+        }
+    );
+    let limits = |connections| Limits { connections, ..Limits::default() };
+    assert!(lawful::holds_laws(&limits(1), &limits(1), &limits(2)));
+}

@@ -7,11 +7,13 @@ mod http_async;
 mod lawful;
 mod memory;
 mod net_async;
+mod pool_async;
 mod runtime;
 mod secure_random;
 
 fn main() {
     http_async::run();
     net_async::run();
+    pool_async::run();
     secure_random::run();
 }

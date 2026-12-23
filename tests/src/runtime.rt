@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use beasync::net::TcpListener;
 use beasync::time::timeout;
-use beasync::Handle;
+use beasync::{yield_now, Handle};
 use rattlebell__net_async::Socket;
 
 /// How long a test waits for anything before it counts as hung.
@@ -31,6 +31,16 @@ pub async fn within_patience<F: Future>(handle: &Handle, awaited: &str, future: 
         Ok(output) => output,
         Err(_) => panic!("{} did not come", awaited),
     }
+}
+
+/// Asks `is_so` again and again, and lets other tasks run in between, until it holds.
+pub async fn wait_until(handle: &Handle, awaited: &str, is_so: impl Fn() -> bool) {
+    let asking = async {
+        while !is_so() {
+            yield_now().await;
+        }
+    };
+    within_patience(handle, awaited, asking).await;
 }
 
 /// How long nothing has to happen before it counts as held back.
