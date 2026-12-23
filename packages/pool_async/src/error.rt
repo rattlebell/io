@@ -1,0 +1,25 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+/// Why `Pool::take` gave no connection. `E` is the error of the `Manager`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TakeError<E> {
+    /// `Limits::wait` passed, in the line or while a connection opened.
+    TimedOut,
+    /// The pool is closed, or the runtime it was made with has ended.
+    Closed,
+    /// A connection was to be opened for this call, and `Manager::open` failed. Its place is free for the next caller.
+    Open(E),
+}
+
+impl<E: fmt::Display> fmt::Display for TakeError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TakeError::TimedOut => write!(f, "no connection was free in time"),
+            TakeError::Closed => write!(f, "the pool is closed"),
+            TakeError::Open(error) => write!(f, "no connection could be opened: {}", error),
+        }
+    }
+}

@@ -1,0 +1,147 @@
+#![dialect(Rust)]
+
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+
+use beasync::sync::oneshot;
+use beasync::time::timeout;
+use beasync::{race, Either, Handle};
+
+use crate::error::TakeError;
+use crate::limits::Limits;
+use crate::manager::Manager;
+use crate::retiring::retire_idle;
+use crate::shared::{Lease, Shared};
+
+/// Connections to one server, lent out one caller at a time. A clone is cheap and names the same pool.
+///
+/// `close` is the orderly way to end a pool. When the last clone drops without it, the idle connections are dropped at
+/// once, without `Manager::close`, since a drop cannot wait. A connection that is still lent out then is closed when it
+/// comes back.
+pub struct Pool<M: Manager> {
+    owner: Arc<Owner<M>>,
+}
+
+impl<M: Manager> Clone for Pool<M> {
+    fn clone(&self) -> Pool<M> {
+        Pool { owner: self.owner.clone() }
+    }
+}
+
+impl<M: Manager> Pool<M> {
+    /// A pool without a connection yet: the first calls of `take` open them. It keeps one task on the runtime of
+    /// `handle`, which closes idle connections when their time ends and ends with the pool. That runtime has to outlive
+    /// the use of the pool, since every deadline runs on it.
+    #[unconfined]
+    pub fn new(handle: &Handle, limits: Limits, manager: M) -> Pool<M> {
+        let shared = Arc::new(Shared::new(handle, limits, manager));
+        handle.spawn(retire_idle(Arc::downgrade(&shared), handle.clone(), shared.sooner.clone()));
+        Pool { owner: Arc::new(Owner { shared }) }
+    }
+
+    /// Lends out a connection: the one that came back last, or a new one while `Limits::connections` leaves a place.
+    /// Else the caller waits in a line, which is served in the order of the first polls.
+    ///
+    /// `Limits::wait` holds all of it. A call that is dropped before it is ready leaves the line and loses nothing:
+    /// what it was granted goes to the next caller.
+    ///
+    /// An idle connection that is not good any more is closed, and a new one is opened in its place for the same
+    /// caller.
+    #[unconfined]
+    pub async fn take(&self) -> Result<Pooled<M>, TakeError<M::Error>> {
+        let shared = &self.owner.shared;
+        match timeout(&shared.handle, shared.limits.wait, self.take_in_turn()).await {
+            Ok(result) => result,
+            Err(_) => Err(TakeError::TimedOut),
+        }
+    }
+
+    /// Closes the pool, and returns once every connection is gone.
+    ///
+    /// From its first poll on, each call of `take` that has no connection yet gets `TakeError::Closed`, those that wait
+    /// among them. Idle connections are closed at once, and each one that is lent out when it comes back. Nothing takes
+    /// it from its holder, so a caller that holds one itself waits for ever, and `beasync::time::timeout` bounds the
+    /// wait for the others.
+    ///
+    /// Several calls may run side by side, and each returns. One that is dropped before it is ready leaves the pool
+    /// closed, and the connections close all the same.
+    #[unconfined]
+    pub async fn close(&self) {
+        let shared = &self.owner.shared;
+        shared.update(|ledger, now| ((), ledger.close(now)));
+        shared.signal_close();
+        // It never has a permit, so the wait ends when it is closed.
+        let _ = shared.gone.acquire().await;
+    }
+
+    #[unconfined]
+    async fn take_in_turn(&self) -> Result<Pooled<M>, TakeError<M::Error>> {
+        let lease = self.wait_in_line().await.ok_or(TakeError::Closed)?;
+        match race(lease.fill(), self.owner.shared.closed.acquire()).await {
+            Either::First(filled) => filled.map(|lease| Pooled { lease }),
+            Either::Second(_) => Err(TakeError::Closed),
+        }
+    }
+
+    /// Waits for a place, or gives `None` where the pool is closed.
+    #[unconfined]
+    async fn wait_in_line(&self) -> Option<Lease<M>> {
+        let shared = &self.owner.shared;
+        let (sender, receiver) = oneshot::channel();
+        let ticket = shared.update(|ledger, now| ledger.join(sender, now));
+        let _turn = Turn { shared, ticket };
+        receiver.await.ok()
+    }
+}
+
+/// What the clones of a pool hold together. Its drop is that of the last one, also while a lease or a task still holds
+/// what they share.
+struct Owner<M: Manager> {
+    shared: Arc<Shared<M>>,
+}
+
+impl<M: Manager> Drop for Owner<M> {
+    #[unconfined]
+    fn drop(&mut self) {
+        let idle = self.shared.update(|ledger, now| {
+            let mut moves = ledger.close(now);
+            (std::mem::take(&mut moves.closing), moves)
+        });
+        self.shared.signal_close();
+        drop(idle);
+    }
+}
+
+/// The place of a caller in the line, which it leaves with the drop, whether it was served or gave up.
+struct Turn<'a, M: Manager> {
+    shared: &'a Arc<Shared<M>>,
+    ticket: u64,
+}
+
+impl<M: Manager> Drop for Turn<'_, M> {
+    #[unconfined]
+    fn drop(&mut self) {
+        let waiter = self.shared.update(|ledger, now| (ledger.leave(self.ticket), ledger.settle(now)));
+        drop(waiter);
+    }
+}
+
+/// A connection of a pool, lent out until this drops, which gives it back. It may outlive the pool.
+pub struct Pooled<M: Manager> {
+    /// Filled, so its connection is there until the drop.
+    lease: Lease<M>,
+}
+
+impl<M: Manager> Deref for Pooled<M> {
+    type Target = M::Connection;
+
+    fn deref(&self) -> &M::Connection {
+        self.lease.connection().unwrap()
+    }
+}
+
+impl<M: Manager> DerefMut for Pooled<M> {
+    fn deref_mut(&mut self) -> &mut M::Connection {
+        self.lease.connection_mut().unwrap()
+    }
+}

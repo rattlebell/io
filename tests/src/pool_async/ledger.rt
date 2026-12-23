@@ -1,0 +1,230 @@
+//! The rules of the pool over values: a waiter is a name, a connection a number, and a time a count of seconds.
+
+use std::time::Duration;
+
+use rattlebell__pool_async::ledger::{Aged, Grant, Ledger, Moves};
+use rattlebell__pool_async::Limits;
+
+use crate::lawful;
+
+type Names = Ledger<&'static str, u32>;
+
+pub fn run() {
+    order_of_service();
+    waiter_that_leaves();
+    latest_first();
+    life();
+    idle_time();
+    idle_limit();
+    connection_that_comes_back_broken();
+    places();
+    close();
+    extreme_limits();
+    lawful_traits();
+}
+
+fn order_of_service() {
+    let mut ledger = Names::new(limits(1));
+    assert_eq!(ledger.join("a", at(0)).1, grants(&[("a", Grant::Place)]));
+    assert_eq!(ledger.join("b", at(0)).1, nothing());
+    assert_eq!(ledger.join("c", at(0)).1, nothing());
+    assert_eq!(ledger.give_back(opened(1, 0), true, at(1)), grants(&[("b", idle(1, 0))]));
+    // Who comes later stands behind who waits.
+    assert_eq!(ledger.join("d", at(1)).1, nothing());
+    assert_eq!(ledger.give_back(opened(1, 0), true, at(2)), grants(&[("c", idle(1, 0))]));
+    assert_eq!(ledger.free_place(at(3)), grants(&[("d", Grant::Place)]));
+}
+
+fn waiter_that_leaves() {
+    let mut ledger = Names::new(limits(1));
+    let (served, _) = ledger.join("a", at(0));
+    let (second, _) = ledger.join("b", at(0));
+    let (third, _) = ledger.join("c", at(0));
+    ledger.join("d", at(0));
+    assert_eq!(ledger.leave(served), None);
+    assert_eq!(ledger.leave(third), Some("c"));
+    assert_eq!(ledger.leave(third), None);
+    assert_eq!(ledger.leave(second), Some("b"));
+    assert_eq!(ledger.free_place(at(1)), grants(&[("d", Grant::Place)]));
+}
+
+fn latest_first() {
+    let mut ledger = with_idle(limits(3), &[(1, 0), (2, 0)]);
+    // An idle connection goes before a free place.
+    assert_eq!(ledger.join("a", at(0)).1, grants(&[("a", idle(2, 0))]));
+    assert_eq!(ledger.join("b", at(0)).1, grants(&[("b", idle(1, 0))]));
+    assert_eq!(ledger.join("c", at(0)).1, grants(&[("c", Grant::Place)]));
+}
+
+fn life() {
+    let limits = Limits { life: at(10), ..limits(2) };
+    let mut ledger = with_idle(limits, &[(1, 0), (2, 5)]);
+    assert_eq!(ledger.next_end(), Some(at(10)));
+    assert_eq!(ledger.settle(at(9)), nothing());
+    assert_eq!(ledger.settle(at(10)), closes(&[1]));
+    assert_eq!(ledger.next_end(), Some(at(15)));
+    // The age runs on while it is lent, and one too old does not go on to a waiter.
+    let mut ledger = with_idle(limits, &[(1, 0)]);
+    assert_eq!(ledger.join("a", at(9)).1, grants(&[("a", idle(1, 0))]));
+    ledger.join("b", at(9));
+    ledger.join("c", at(9));
+    assert_eq!(ledger.give_back(opened(1, 0), true, at(10)), closes(&[1]));
+    assert_eq!(ledger.free_place(at(11)), grants(&[("c", Grant::Place)]));
+    // Nor does one that is found too old as someone comes.
+    let mut ledger = with_idle(limits, &[(1, 0)]);
+    let moves = ledger.join("a", at(10)).1;
+    assert_eq!(moves, Moves { closing: vec![1], ..grants(&[("a", Grant::Place)]) });
+}
+
+fn idle_time() {
+    let limits = Limits { idle_time: at(10), ..limits(2) };
+    let mut ledger = with_idle(limits, &[(1, 0)]);
+    assert_eq!(ledger.next_end(), Some(at(10)));
+    // Each use starts it anew.
+    ledger.join("a", at(9));
+    assert_eq!(ledger.next_end(), None);
+    ledger.give_back(opened(1, 0), true, at(9));
+    assert_eq!(ledger.next_end(), Some(at(19)));
+    assert_eq!(ledger.settle(at(18)), nothing());
+    assert_eq!(ledger.settle(at(19)), closes(&[1]));
+    assert_eq!(ledger.next_end(), None);
+}
+
+fn idle_limit() {
+    let limits = Limits { idle: 2, ..limits(4) };
+    let mut ledger = with_idle(limits, &[(1, 0), (2, 0), (3, 0)]);
+    // The first went as the third came back, so the second is now the oldest.
+    ledger.join("a", at(0));
+    ledger.join("b", at(0));
+    ledger.join("c", at(0));
+    ledger.give_back(opened(2, 0), true, at(1));
+    ledger.give_back(opened(3, 0), true, at(2));
+    assert_eq!(ledger.give_back(opened(4, 0), true, at(3)), closes(&[2]));
+    // A waiter takes the connection before the limit does.
+    let mut ledger = Names::new(Limits { idle: 0, ..limits });
+    for name in ["a", "b", "c", "d", "e"] {
+        ledger.join(name, at(0));
+    }
+    assert_eq!(ledger.give_back(opened(1, 0), true, at(1)), grants(&[("e", idle(1, 0))]));
+    assert_eq!(ledger.give_back(opened(1, 0), true, at(1)), closes(&[1]));
+}
+
+fn connection_that_comes_back_broken() {
+    let mut ledger = Names::new(limits(1));
+    ledger.join("a", at(0));
+    ledger.join("b", at(0));
+    // It keeps its place until it is closed.
+    assert_eq!(ledger.give_back(opened(1, 0), false, at(1)), closes(&[1]));
+    assert_eq!(ledger.settle(at(2)), nothing());
+    assert_eq!(ledger.free_place(at(3)), grants(&[("b", Grant::Place)]));
+}
+
+fn places() {
+    let mut ledger = with_idle(limits(3), &[(1, 0)]);
+    // One lies idle, so two places are left.
+    let waiting: Vec<_> = ["a", "b", "c", "d"].into_iter().map(|name| ledger.join(name, at(0)).1).collect();
+    assert_eq!(
+        waiting,
+        [grants(&[("a", idle(1, 0))]), grants(&[("b", Grant::Place)]), grants(&[("c", Grant::Place)]), nothing()]
+    );
+}
+
+fn close() {
+    let mut ledger = with_idle(limits(3), &[(1, 0), (2, 0)]);
+    ledger.join("a", at(0));
+    ledger.join("b", at(0));
+    ledger.join("c", at(0));
+    ledger.join("d", at(0));
+    ledger.join("e", at(0));
+    assert_eq!(ledger.close(at(1)), Moves { refused: vec!["d", "e"], ..nothing() });
+    assert_eq!(ledger.join("f", at(1)).1, Moves { refused: vec!["f"], ..nothing() });
+    assert_eq!(ledger.give_back(opened(1, 0), true, at(1)), closes(&[1]));
+    assert_eq!(ledger.give_back(opened(2, 0), false, at(1)), closes(&[2]));
+    assert_eq!(ledger.next_end(), None);
+    for _ in 0..2 {
+        assert_eq!(ledger.free_place(at(2)), nothing());
+        assert!(!ledger.is_over());
+    }
+    assert_eq!(ledger.free_place(at(2)), nothing());
+    assert!(ledger.is_over());
+
+    let mut ledger = with_idle(limits(3), &[(1, 0), (2, 0)]);
+    assert_eq!(ledger.close(at(1)), closes(&[1, 2]));
+    assert_eq!(ledger.close(at(1)), nothing());
+    assert!(!ledger.is_over());
+
+    let mut ledger = Names::new(limits(1));
+    assert!(!ledger.is_over());
+    ledger.close(at(0));
+    assert!(ledger.is_over());
+}
+
+fn extreme_limits() {
+    let mut ledger = Names::new(limits(0));
+    assert_eq!(ledger.join("a", at(0)).1, nothing());
+    // Neither the limit nor a place that was never taken overflows a count.
+    let mut ledger = Names::new(limits(usize::MAX));
+    assert_eq!(ledger.free_place(Duration::MAX), nothing());
+    assert_eq!(ledger.join("a", Duration::MAX).1, grants(&[("a", Grant::Place)]));
+
+    let mut ledger = with_idle(limits(1), &[(1, 5)]);
+    assert_eq!(ledger.next_end(), Some(Duration::MAX));
+    assert_eq!(ledger.settle(at(u64::MAX)), nothing());
+    // One that is over at once goes on to nobody.
+    for limits in [Limits { life: at(0), ..limits(1) }, Limits { idle_time: at(0), ..limits(1) }] {
+        let mut ledger = Names::new(limits);
+        ledger.join("a", at(0));
+        ledger.join("b", at(0));
+        assert_eq!(ledger.give_back(opened(1, 0), true, at(0)), closes(&[1]));
+        assert_eq!(ledger.free_place(at(0)), grants(&[("b", Grant::Place)]));
+    }
+}
+
+fn lawful_traits() {
+    assert!(lawful::holds_laws(&opened(1, 0), &opened(1, 0), &opened(1, 1)));
+    assert!(lawful::holds_laws(&idle(1, 0), &idle(1, 0), &Grant::Place));
+    assert!(lawful::holds_laws(&closes(&[1]), &closes(&[1]), &closes(&[2])));
+    let ledger = |number| with_idle(limits(1), &[(number, 0)]);
+    assert!(lawful::holds_laws(&ledger(1), &ledger(1), &ledger(2)));
+}
+
+/// So many connections, all of which may lie idle, and no other limit.
+fn limits(connections: usize) -> Limits {
+    Limits { connections, idle: usize::MAX, wait: Duration::MAX, life: Duration::MAX, idle_time: Duration::MAX }
+}
+
+/// A ledger whose connections, each a number and the second it was opened at, came back at that second in this order.
+fn with_idle(limits: Limits, connections: &[(u32, u64)]) -> Names {
+    let mut ledger = Names::new(limits);
+    for _ in connections {
+        ledger.join("opener", at(0));
+    }
+    for (number, second) in connections {
+        ledger.give_back(opened(*number, *second), true, at(*second));
+    }
+    ledger
+}
+
+fn at(second: u64) -> Duration {
+    Duration::from_secs(second)
+}
+
+fn opened(connection: u32, second: u64) -> Aged<u32> {
+    Aged { connection, opened_at: at(second) }
+}
+
+fn idle(connection: u32, second: u64) -> Grant<u32> {
+    Grant::Idle(opened(connection, second))
+}
+
+fn nothing() -> Moves<&'static str, u32> {
+    Moves { grants: Vec::new(), closing: Vec::new(), refused: Vec::new() }
+}
+
+fn grants(grants: &[(&'static str, Grant<u32>)]) -> Moves<&'static str, u32> {
+    Moves { grants: grants.to_vec(), ..nothing() }
+}
+
+fn closes(connections: &[u32]) -> Moves<&'static str, u32> {
+    Moves { closing: connections.to_vec(), ..nothing() }
+}
