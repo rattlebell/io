@@ -19,20 +19,17 @@ pub struct Aged<C> {
     pub opened_at: Duration,
 }
 
-/// What a waiter gets, each with a place under `Limits::connections`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Grant<C> {
-    /// A connection that lay idle or just came back.
-    Idle(Aged<C>),
-    /// The leave to open one.
-    Place,
-}
+/// The place of one waiter in the line of the ledger that gave it. `Ledger::join` alone makes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ticket(u64);
 
 /// What follows from a change of the ledger. Whoever made the change carries it out.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Moves<W, C> {
-    /// Who is served, in the order of the line. Each owes the ledger one `give_back` or one `free_place`.
-    pub grants: Vec<(W, Grant<C>)>,
+    /// Who is served, in the order of the line, each with a place under `Limits::connections`: with the connection that
+    /// lay idle or just came back, or with `None`, the leave to open one. Each owes the ledger one `give_back` or one
+    /// `free_place`.
+    pub grants: Vec<(W, Option<Aged<C>>)>,
     /// What has to be closed. Each owes the ledger one `free_place` once it is closed.
     pub closing: Vec<C>,
     /// Who gets nothing, since the pool is closed.
@@ -51,7 +48,7 @@ pub struct Ledger<W, C> {
     /// In the order they came back, the latest at the end.
     idle: VecDeque<Idle<C>>,
     /// In the order they came, so sorted by the ticket.
-    line: VecDeque<(u64, W)>,
+    line: VecDeque<(Ticket, W)>,
     next_ticket: u64,
     is_closed: bool,
 }
@@ -76,15 +73,15 @@ impl<W, C> Ledger<W, C> {
     }
 
     /// Puts `waiter` at the end of the line, and gives the ticket it can leave with.
-    pub fn join(&mut self, waiter: W, now: Duration) -> (u64, Moves<W, C>) {
-        let ticket = self.next_ticket;
+    pub fn join(&mut self, waiter: W, now: Duration) -> (Ticket, Moves<W, C>) {
+        let ticket = Ticket(self.next_ticket);
         self.next_ticket += 1;
         self.line.push_back((ticket, waiter));
         (ticket, self.settle(now))
     }
 
     /// Takes the waiter with `ticket` out of the line, or gives `None` where it was served or refused before.
-    pub fn leave(&mut self, ticket: u64) -> Option<W> {
+    pub fn leave(&mut self, ticket: Ticket) -> Option<W> {
         let index = self.line.binary_search_by_key(&ticket, |(other, _)| *other).ok()?;
         self.line.remove(index).map(|(_, waiter)| waiter)
     }
@@ -126,8 +123,14 @@ impl<W, C> Ledger<W, C> {
             }
         }
         while !self.line.is_empty() {
-            let Some(grant) = self.next_grant() else { break };
-            moves.grants.extend(self.line.pop_front().map(|(_, waiter)| (waiter, grant)));
+            let connection = self.idle.pop_back().map(|idle| idle.aged);
+            if connection.is_none() {
+                if self.taken >= self.limits.connections {
+                    break;
+                }
+                self.taken += 1;
+            }
+            moves.grants.extend(self.line.pop_front().map(|(_, waiter)| (waiter, connection)));
         }
         while self.idle.len() > self.limits.idle {
             moves.closing.extend(self.idle.pop_front().map(|idle| idle.aged.connection));
@@ -141,26 +144,20 @@ impl<W, C> Ledger<W, C> {
         self.settle(now)
     }
 
+    /// Whether `close` was called.
+    pub fn is_closed(&self) -> bool {
+        self.is_closed
+    }
+
     /// Whether the ledger is closed and the last connection gone.
     pub fn is_over(&self) -> bool {
         self.is_closed && self.taken == 0
     }
 
-    /// When the next idle connection is to be closed, so when to call `settle` at the latest. `None` where none lies
-    /// idle, and `Duration::MAX` where none ever ends.
-    pub fn next_end(&self) -> Option<Duration> {
-        self.idle.iter().map(|idle| self.ends_at(idle)).min()
-    }
-
-    fn next_grant(&mut self) -> Option<Grant<C>> {
-        if let Some(idle) = self.idle.pop_back() {
-            return Some(Grant::Idle(idle.aged));
-        }
-        if self.taken >= self.limits.connections {
-            return None;
-        }
-        self.taken += 1;
-        Some(Grant::Place)
+    /// When the next idle connection is to be closed, so when to call `settle` at the latest, or `Duration::MAX` for
+    /// never.
+    pub fn next_end(&self) -> Duration {
+        self.idle.iter().map(|idle| self.ends_at(idle)).min().unwrap_or(Duration::MAX)
     }
 
     fn ends_at(&self, idle: &Idle<C>) -> Duration {
