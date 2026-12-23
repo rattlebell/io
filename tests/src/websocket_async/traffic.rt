@@ -3,8 +3,12 @@
 
 use std::lang::rust::native;
 
-use rattlebell__websocket_async::traffic::{Step, Traffic, Wait};
-use rattlebell__websocket_async::{CloseCode, CloseReason, Closed, Ending, Message, Offered, Overflow, SharedMessage};
+use rattlebell__websocket_async::traffic::{Farewell, Step, Traffic, Wait};
+use rattlebell__websocket_async::{
+    CloseCode, CloseReason, Closed, Ending, Message, Offered, Overflow, ReasonTooLong, SharedMessage,
+};
+
+use crate::lawful;
 
 /// Room for two messages of `OFFERED` bytes, or for one of them and one of `SENT` not any more.
 const QUEUE: usize = 160;
@@ -17,6 +21,7 @@ const FILLING: usize = 64 * 1024;
 const SEQUENCE_LENGTH: usize = 5;
 
 pub fn run() {
+    farewells();
     offer_with_room();
     offer_that_drops();
     offer_that_closes();
@@ -34,6 +39,8 @@ pub fn run() {
     message_after_the_end();
     peer_held_up();
     no_receiver();
+    cut_drops_what_waits();
+    cut_leaves_the_ending_open();
     every_short_sequence();
 }
 
@@ -43,8 +50,20 @@ enum Taken {
     Reply,
     Ping,
     Message(usize),
-    Close(Option<CloseReason>),
+    Close(Farewell),
     Done,
+}
+
+fn farewells() {
+    let saying = |text: &str| Some(CloseReason { code: CloseCode::GOING_AWAY, text: String::from(text) });
+    let farewell = |text: &str| Farewell::new(saying(text)).unwrap();
+    assert!(lawful::holds_laws(&farewell("a"), &farewell("a"), &farewell("b")));
+    assert_eq!(Farewell::new(None).unwrap().reason(), None);
+    assert_eq!(farewell("bye").reason(), saying("bye").as_ref());
+    assert_eq!(farewell(""), Farewell::with_code(CloseCode::GOING_AWAY));
+    assert_eq!(farewell(&"x".repeat(123)).reason().unwrap().text.len(), 123);
+    assert_eq!(Farewell::new(saying(&"x".repeat(124))), Err(ReasonTooLong { length: 124 }));
+    assert_eq!(format!("{:?}", farewell("bye")), "Farewell(1001, a text of 3 bytes)");
 }
 
 fn offer_with_room() {
@@ -68,7 +87,7 @@ fn offer_that_drops() {
 fn offer_that_closes() {
     let mut traffic = full();
     assert_eq!(traffic.offer(message(1), Overflow::Close), Err(Closed));
-    assert_eq!(steps(&traffic), [Taken::Close(reason(CloseCode::POLICY_VIOLATION))]);
+    assert_eq!(steps(&traffic), [Taken::Close(Farewell::with_code(CloseCode::POLICY_VIOLATION))]);
     assert_eq!(traffic.receive(), Some(Err(Ending::Closed)));
 }
 
@@ -120,10 +139,10 @@ fn line_at_the_end() {
     let mut traffic = full();
     assert_eq!(traffic.send(&message(1)), None);
     assert_eq!(traffic.send_in_turn(&message(1)), None);
-    traffic.close(None);
+    traffic.close(silent());
     assert!(traffic.may_go_on(Wait::Send));
     assert_eq!(traffic.send_in_turn(&message(1)), Some(Err(Closed)));
-    assert_eq!(steps(&traffic), [Taken::Message(QUEUE), Taken::Close(None)]);
+    assert_eq!(steps(&traffic), [Taken::Message(QUEUE), Taken::Close(silent())]);
 }
 
 fn order_of_the_steps() {
@@ -131,20 +150,20 @@ fn order_of_the_steps() {
     assert!(!traffic.may_go_on(Wait::Write));
     traffic.offer(message(1), Overflow::Drop).unwrap();
     traffic.offer(message(2), Overflow::Drop).unwrap();
-    traffic.close(None);
+    traffic.close(silent());
     traffic.owe_ping();
     traffic.owe_reply();
-    let expected = [Taken::Reply, Taken::Ping, Taken::Message(1), Taken::Message(2), Taken::Close(None)];
+    let expected = [Taken::Reply, Taken::Ping, Taken::Message(1), Taken::Message(2), Taken::Close(silent())];
     assert_eq!(steps(&traffic), expected);
 }
 
 fn close_after_what_waits() {
     let mut traffic = Traffic::new(QUEUE);
     traffic.offer(message(1), Overflow::Drop).unwrap();
-    let farewell = Some(CloseReason { code: CloseCode::GOING_AWAY, text: String::from("bye") });
+    let farewell = Farewell::with_code(CloseCode::GOING_AWAY);
     traffic.close(farewell.clone());
     // A second one changes nothing, and nothing new goes out.
-    traffic.close(None);
+    traffic.close(silent());
     assert_eq!(traffic.offer(message(2), Overflow::Drop), Err(Closed));
     assert_eq!(traffic.send(&message(2)), Some(Err(Closed)));
     assert_eq!(steps(&traffic), [Taken::Message(1), Taken::Close(farewell)]);
@@ -154,7 +173,7 @@ fn end_drops_what_waits() {
     let mut traffic = full();
     traffic.owe_reply();
     traffic.owe_ping();
-    traffic.close(None);
+    traffic.close(silent());
     traffic.end(Ending::Lost);
     assert!(!traffic.may_go_on(Wait::Write));
     assert_eq!(steps(&traffic), []);
@@ -162,7 +181,7 @@ fn end_drops_what_waits() {
 
 fn first_cause_counts() {
     let causes: [(fn(&mut Traffic), Ending); 4] = [
-        (|traffic| traffic.close(None), Ending::Closed),
+        (|traffic| traffic.close(silent()), Ending::Closed),
         (|traffic| traffic.end(Ending::TooSlow), Ending::TooSlow),
         (|traffic| traffic.end_by_peer(Ending::ByPeer(None)), Ending::ByPeer(None)),
         (|traffic| assert_eq!(traffic.offer(message(1), Overflow::Close), Err(Closed)), Ending::Closed),
@@ -189,7 +208,7 @@ fn end_by_the_peer() {
 
 fn end_by_the_peer_after_the_own_close() {
     let mut traffic = Traffic::new(QUEUE);
-    traffic.close(None);
+    traffic.close(silent());
     traffic.end_by_peer(Ending::ByPeer(None));
     assert_eq!(take(&mut traffic), Some(Taken::Reply));
     assert_eq!(take(&mut traffic), Some(Taken::Done));
@@ -213,7 +232,7 @@ fn messages_before_the_ending() {
 
 fn message_after_the_end() {
     let mut traffic = Traffic::new(QUEUE);
-    traffic.close(None);
+    traffic.close(silent());
     traffic.deliver(incoming(1));
     assert_eq!(traffic.receive(), Some(Err(Ending::Closed)));
 }
@@ -233,7 +252,7 @@ fn peer_held_up() {
     assert_eq!(traffic.receive(), Some(Ok(incoming(1))));
     // At the end it reads on, for the Close of the peer.
     traffic.deliver(incoming(FILLING));
-    traffic.close(None);
+    traffic.close(silent());
     assert!(traffic.may_go_on(Wait::Read));
 }
 
@@ -249,6 +268,39 @@ fn no_receiver() {
     assert_eq!(traffic.offer(message(1), Overflow::Drop), Ok(Offered::Queued));
 }
 
+fn cut_drops_what_waits() {
+    let mut traffic = full();
+    assert_eq!(traffic.send(&message(1)), None);
+    assert_eq!(traffic.send_in_turn(&message(1)), None);
+    traffic.owe_reply();
+    traffic.owe_ping();
+    traffic.cut();
+    traffic.owe_reply();
+    traffic.owe_ping();
+    assert_eq!(steps(&traffic), []);
+    assert!(traffic.may_go_on(Wait::Send));
+    assert_eq!(traffic.send_in_turn(&message(1)), Some(Err(Closed)));
+    assert_eq!(traffic.send(&message(1)), Some(Err(Closed)));
+    assert_eq!(traffic.offer(message(1), Overflow::Drop), Err(Closed));
+    assert!(traffic.may_go_on(Wait::End));
+}
+
+fn cut_leaves_the_ending_open() {
+    let mut traffic = Traffic::new(QUEUE);
+    traffic.deliver(incoming(FILLING));
+    traffic.cut();
+    // The application still holds the peer up.
+    assert!(!traffic.may_go_on(Wait::Read));
+    assert_eq!(traffic.receive(), Some(Ok(incoming(FILLING))));
+    traffic.deliver(incoming(1));
+    traffic.close(silent());
+    assert_eq!(traffic.receive(), Some(Ok(incoming(1))));
+    assert_eq!(traffic.receive(), None);
+    traffic.end_by_peer(Ending::ByPeer(None));
+    assert_eq!(steps(&traffic), [Taken::Done]);
+    assert_eq!(traffic.receive(), Some(Err(Ending::ByPeer(None))));
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Operation {
     Offer(Overflow),
@@ -256,6 +308,7 @@ enum Operation {
     SendInTurn,
     LeaveLine,
     Close,
+    Cut,
     End,
     EndByPeer,
     OweReply,
@@ -266,13 +319,14 @@ enum Operation {
     DropReceiver,
 }
 
-const OPERATIONS: [Operation; 14] = [
+const OPERATIONS: [Operation; 15] = [
     Operation::Offer(Overflow::Drop),
     Operation::Offer(Overflow::Close),
     Operation::Send,
     Operation::SendInTurn,
     Operation::LeaveLine,
     Operation::Close,
+    Operation::Cut,
     Operation::End,
     Operation::EndByPeer,
     Operation::OweReply,
@@ -296,6 +350,7 @@ struct Course {
     is_awaiting: bool,
     has_receiver: bool,
     cause: Option<Ending>,
+    is_cut: bool,
     is_peer_done: bool,
 }
 
@@ -308,6 +363,7 @@ fn every_short_sequence() {
         is_awaiting: false,
         has_receiver: true,
         cause: None,
+        is_cut: false,
         is_peer_done: false,
     };
     let messages = Messages { offered: message(OFFERED), sent: message(SENT), delivered: incoming(FILLING) };
@@ -340,8 +396,13 @@ fn go_on(course: &Course, messages: &Messages, path: &mut Vec<Operation>) {
 }
 
 impl Course {
+    /// Whether nothing more is taken to be sent.
+    fn is_over(&self) -> bool {
+        self.is_cut || self.cause.is_some()
+    }
+
     fn apply(&mut self, operation: Operation, messages: &Messages, path: &[Operation]) {
-        let was_over = self.cause.is_some();
+        let was_over = self.is_over();
         match operation {
             Operation::Offer(overflow) => match self.traffic.offer(messages.offered.clone(), overflow) {
                 Ok(Offered::Queued) => self.note_queued(OFFERED, path),
@@ -374,12 +435,20 @@ impl Course {
                 self.is_awaiting = false;
             }
             Operation::Close => {
-                self.traffic.close(None);
-                self.cause.get_or_insert(Ending::Closed);
+                self.traffic.close(silent());
+                if !was_over {
+                    self.cause = Some(Ending::Closed);
+                }
+            }
+            Operation::Cut => {
+                self.traffic.cut();
+                self.queued.clear();
+                self.is_cut = true;
             }
             Operation::End => {
                 self.traffic.end(Ending::Lost);
                 self.queued.clear();
+                self.is_cut = true;
                 self.cause.get_or_insert(Ending::Lost);
             }
             Operation::EndByPeer => {
@@ -397,7 +466,7 @@ impl Course {
             }
             Operation::Deliver => {
                 self.traffic.deliver(messages.delivered.clone());
-                self.undelivered += usize::from(self.has_receiver && !was_over);
+                self.undelivered += usize::from(self.has_receiver && self.cause.is_none());
             }
             Operation::Receive => {
                 if let Some(Ok(_)) = self.traffic.receive() {
@@ -414,14 +483,14 @@ impl Course {
     }
 
     fn note_queued(&mut self, length: usize, path: &[Operation]) {
-        assert!(self.cause.is_none(), "queued after the end: {:?}", path);
+        assert!(!self.is_over(), "queued after the end: {:?}", path);
         self.queued.push(length);
     }
 }
 
 fn check(course: &Course, messages: &Messages, path: &[Operation]) {
     let Course { traffic, cause, .. } = course;
-    assert_eq!(traffic.may_go_on(Wait::End), cause.is_some(), "{:?}", path);
+    assert_eq!(traffic.may_go_on(Wait::End), course.is_over(), "{:?}", path);
     assert_eq!(traffic.may_go_on(Wait::Write), traffic.clone().next_step().is_some(), "{:?}", path);
     assert_eq!(traffic.may_go_on(Wait::Receive), traffic.clone().receive().is_some(), "{:?}", path);
     if course.is_awaiting {
@@ -441,7 +510,10 @@ fn check(course: &Course, messages: &Messages, path: &[Operation]) {
     }
 
     let steps = steps(traffic);
-    if course.is_peer_done {
+    if course.is_cut {
+        let expected: &[Taken] = if course.is_peer_done { &[Taken::Done] } else { &[] };
+        assert_eq!(steps, expected, "{:?}", path);
+    } else if course.is_peer_done {
         let rest = if steps.first() == Some(&Taken::Reply) { &steps[1..] } else { &steps[..] };
         assert_eq!(rest, [Taken::Done], "{:?}", path);
     } else {
@@ -470,7 +542,7 @@ fn take(traffic: &mut Traffic) -> Option<Taken> {
         Step::Reply => Taken::Reply,
         Step::Ping => Taken::Ping,
         Step::Message(message) => Taken::Message(message.len()),
-        Step::Close(reason) => Taken::Close(reason),
+        Step::Close(farewell) => Taken::Close(farewell),
         Step::Done => Taken::Done,
     })
 }
@@ -490,6 +562,7 @@ fn incoming(length: usize) -> Message {
     Message::Binary(vec![0; length])
 }
 
-fn reason(code: CloseCode) -> Option<CloseReason> {
-    Some(CloseReason { code, text: String::new() })
+/// A Close without a reason.
+fn silent() -> Farewell {
+    Farewell::new(None).unwrap()
 }

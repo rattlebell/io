@@ -29,7 +29,7 @@ pub struct Heartbeat {
     ping: Duration,
     pong: Duration,
     next_ping: Duration,
-    /// Whether a Ping waits behind what is written before it.
+    /// Whether a Ping waits behind what is written before it. Until it went out no other one is asked for.
     is_ping_due: bool,
     /// When the oldest Ping without an answer went out.
     asked_at: Option<Duration>,
@@ -38,7 +38,7 @@ pub struct Heartbeat {
 }
 
 impl Heartbeat {
-    /// A Ping each `ping` from the start on, and `pong` for the answer.
+    /// A Ping `ping` after the start and after each one that went out, and `pong` for the answer.
     pub fn new(ping: Duration, pong: Duration) -> Heartbeat {
         let least = Duration::from_millis(LEAST_MILLIS);
         let (ping, pong) = (ping.max(least), pong.max(least));
@@ -58,17 +58,21 @@ impl Heartbeat {
         if left.is_zero() {
             return Beat::GiveUp;
         }
+        if self.is_ping_due {
+            // It goes out at `now` at the earliest, so the next one is due no sooner than `ping` from here.
+            return Beat::Wait(left.min(self.ping));
+        }
         if now >= self.next_ping {
-            self.next_ping = now.saturating_add(self.ping);
             self.is_ping_due = true;
             return Beat::Ping;
         }
         Beat::Wait(left.min(self.next_ping - now))
     }
 
-    /// Notes that the Ping went out.
+    /// Notes that the Ping went out, from which the time to the next one runs.
     pub fn sent(&mut self, now: Duration) {
         self.is_ping_due = false;
+        self.next_ping = now.saturating_add(self.ping);
         self.asked_at.get_or_insert(now);
     }
 

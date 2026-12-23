@@ -10,9 +10,10 @@ use beasync::{yield_now, Handle};
 use rattlebell__http_async::pace::decide_write_slice;
 use rattlebell__net_async::Socket;
 
-/// The reads after which a connection lets the others have a turn. beasync has no budget of its own, and a peer that
-/// always has bytes would hold a worker for ever.
-const READS_PER_TURN: usize = 16;
+/// The reads and the written portions, counted together, after which a connection lets the others have a turn. beasync
+/// has no budget of its own, and a peer that always has bytes, or a queue that never runs dry in front of a socket that
+/// takes everything, would hold a worker for ever.
+const CALLS_PER_TURN: usize = 16;
 
 /// The most bytes that go out under one deadline, the size of a TLS record. The bytes count as taken only behind a
 /// flush, since a socket may keep some back.
@@ -29,7 +30,8 @@ pub(super) struct Link<S> {
     write: Duration,
     /// The longest wait of one call for the peer to take bytes, by `decide_write_slice`.
     slice: Duration,
-    reads: AtomicUsize,
+    /// The reads and the written portions so far.
+    calls: AtomicUsize,
 }
 
 /// Why a write failed. The peer may have got a part, so nothing can follow.
@@ -43,7 +45,15 @@ pub(super) enum WriteFault {
 impl<S: Socket> Link<S> {
     #[unconfined]
     pub(super) fn new(handle: &Handle, write: Duration, socket: S) -> Link<S> {
-        Link { handle: handle.clone(), socket, write, slice: decide_write_slice(write), reads: AtomicUsize::new(0) }
+        Link { handle: handle.clone(), socket, write, slice: decide_write_slice(write), calls: AtomicUsize::new(0) }
+    }
+
+    /// Counts a call, and lets the others have a turn once in `CALLS_PER_TURN` of them.
+    #[unconfined]
+    async fn take_turn(&self) {
+        if self.calls.fetch_add(1, Ordering::Relaxed) % CALLS_PER_TURN == CALLS_PER_TURN - 1 {
+            yield_now().await;
+        }
     }
 
     /// Reads at least one byte, however long that takes. `None` says that the peer ended its side, or that the
@@ -51,22 +61,18 @@ impl<S: Socket> Link<S> {
     #[unconfined]
     pub(super) async fn read(&self, buffer: &mut [u8]) -> Option<usize> {
         // The turn comes before the read, since a call dropped after it would lose the bytes.
-        if self.reads.fetch_add(1, Ordering::Relaxed) % READS_PER_TURN == READS_PER_TURN - 1 {
-            yield_now().await;
-        }
+        self.take_turn().await;
         match self.socket.read(buffer).await {
             Ok(0) | Err(_) => None,
             Ok(count) => Some(count),
         }
     }
 
-    /// Writes `bytes`, and waits until they are on their way. The others have a turn between two portions.
+    /// Writes `bytes`, and waits until they are on their way.
     #[unconfined]
     pub(super) async fn write(&self, bytes: &[u8]) -> Result<(), WriteFault> {
-        for (index, portion) in bytes.chunks(PORTION_MAX).enumerate() {
-            if index > 0 {
-                yield_now().await;
-            }
+        for portion in bytes.chunks(PORTION_MAX) {
+            self.take_turn().await;
             self.write_portion(portion).await?;
         }
         Ok(())

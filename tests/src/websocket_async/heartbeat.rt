@@ -13,6 +13,7 @@ pub fn run() {
     interval_after_a_late_ping();
     silent_peer();
     ping_that_waits_to_be_written();
+    one_ping_due_at_most();
     answer();
     byte_before_the_ping_went_out();
     second_ping();
@@ -45,9 +46,10 @@ fn ping_at_each_interval() {
 fn interval_after_a_late_ping() {
     let mut beat = Heartbeat::new(at(10), at(1000));
     assert_eq!(beat.decide(at(35)), Beat::Ping);
-    // Those that were missed are not made up for.
-    assert_eq!(beat.decide(at(35)), wait(10));
-    assert_eq!(beat.decide(at(45)), Beat::Ping);
+    // Those that were missed are not made up for, and the interval begins once it went out.
+    beat.sent(at(38));
+    assert_eq!(beat.decide(at(38)), wait(10));
+    assert_eq!(beat.decide(at(48)), Beat::Ping);
 }
 
 fn silent_peer() {
@@ -64,6 +66,19 @@ fn ping_that_waits_to_be_written() {
     beat.sent(at(1500));
     assert_eq!(beat.decide(at(1529)), wait(1));
     assert_eq!(beat.decide(at(1530)), Beat::GiveUp);
+}
+
+/// The Ping stands behind a write for longer than the interval, and the peer falls silent after the next one.
+fn one_ping_due_at_most() {
+    let mut beat = pinged(30);
+    assert_eq!(beat.decide(at(2000)), wait(30));
+    beat.sent(at(2010));
+    beat.heard();
+    assert_eq!(beat.decide(at(2011)), wait(999));
+    assert_eq!(beat.decide(at(3010)), Beat::Ping);
+    beat.sent(at(3020));
+    assert_eq!(beat.decide(at(3049)), wait(1));
+    assert_eq!(beat.decide(at(3050)), Beat::GiveUp);
 }
 
 fn answer() {
@@ -102,7 +117,7 @@ fn answer_before_the_second_ping_went_out() {
     assert_eq!(beat.decide(at(20)), Beat::Ping);
     beat.heard();
     beat.sent(at(22));
-    for next in [30, 40] {
+    for next in [32, 42] {
         assert_eq!(beat.decide(at(next)), Beat::Ping);
         beat.sent(at(next));
     }
@@ -197,7 +212,9 @@ fn waits_that_miss_nothing() {
                 given_up += 1;
                 break;
             }
-            is_ping_queued |= beats.contains(&Beat::Ping);
+            let is_asked = beats.contains(&Beat::Ping);
+            assert!(!(is_asked && is_ping_queued), "run {} at {:?}: a second Ping is due", run, now);
+            is_ping_queued |= is_asked;
             if is_ping_queued && generator.in_range(0, 4).unwrap() == 0 {
                 is_ping_queued = false;
                 asked.sent(now);
