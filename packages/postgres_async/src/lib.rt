@@ -6,6 +6,7 @@
 //! of time leaves the connection in order, and its answer reaches no later call.
 
 mod advisory_lock;
+mod call_deadline;
 mod channel;
 mod connecting;
 mod connection;
@@ -35,14 +36,15 @@ pub use config::{Config, Deadlines, ResponseLimits, RootsSource, TlsMode};
 pub use connection::{Answer, CancelRequest, Connection};
 pub use copying::{CopyIn, CopyOut};
 pub use database::Database;
-pub use error::{ChannelError, ColumnError, ConnectError, Error, ServerError, UrlError};
+pub use error::{ChannelError, ColumnError, Error, OpenError, ServerError, UrlError};
 pub use pool::{Pool, PooledConnection, PoolSettings};
-pub use rattlebell__net_async::ConnectError as ReachError;
+pub use rattlebell__datetime::DateTime;
+pub use rattlebell__net_async::ConnectError;
 pub use rattlebell__pool_async::{Limits as PoolLimits, TakeError};
 pub use rattlebell__postgres::{
-    Array, ArrayError, Column, ConnectionError, DataType, Date, DateError, DecodeError, Diagnostic, Dimension,
-    MessageError, Numeric, NumericError, OptionsError, ProtocolErrorKind, Severity, SqlState, Timestamptz,
-    TlsAnswerError, Value,
+    Array, ArrayError, AuthenticationError, Column, ConnectionError, DataType, Date, DateError, DecodeError,
+    DecodeErrorKind, Diagnostic, Dimension, Format, MessageError, Numeric, NumericError, OptionsError, ProtocolError,
+    ProtocolErrorKind, Severity, SqlState, Timestamptz, TlsAnswerError, Value,
 };
 pub use rattlebell__secure_random::SourceError;
 pub use rattlebell__tls_async::{HandshakeError, RootsError, ServerNameError, TrustAnchor};

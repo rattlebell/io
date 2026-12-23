@@ -65,12 +65,12 @@ The program names `beasync` and `rattlebell__net_async` as dependencies of its o
 ## Before you use it
 
 - **Set `sslmode=require` for a server beyond your own network.** The default is `prefer`, as in libpq: TLS where the
-  server has it and its certificate holds, and else plain. Whoever is on the way decides that, so it protects against
-  nobody there. Where TLS stands, the certificate is always checked, the name of the host too, also with `require`,
-  which in libpq checks nothing.
+  server has it and its certificate holds, and else plain, also where the server refuses the login that came over TLS.
+  Whoever is on the way decides that, so it protects against nobody there. Where TLS stands, the certificate is
+  always checked, the name of the host too, also with `require`, which in libpq checks nothing.
 - **TLS needs PostgreSQL 18 or newer.** `rattlebell__tls` has TLS 1.3 with the key exchange X25519 alone, and
   PostgreSQL offers that from version 18 on. An older server refuses the handshake with the alert `HANDSHAKE_FAILURE`,
-  so `require` ends in `ConnectError::Tls`, and `prefer` goes on plain. A pooler or a proxy that speaks X25519 in front
+  so `require` ends in `OpenError::Tls`, and `prefer` goes on plain. A pooler or a proxy that speaks X25519 in front
   of an older server works.
 - **Never write a value into the text of a statement.** `query`, `execute`, `run`, and `stream` take the values beside
   it. `run_script`, `copy_in`, and `copy_out` take none, as the protocol has no place for them there.
@@ -83,9 +83,9 @@ Every call that waits is async and `#[unconfined]`, and so is each function that
   `Config::from_url(url) -> Result<Config, UrlError>`. "The URL" below lists what it reads.
 - `Database`, whose clones name the same:
   - `Database::new(handle: &Handle, connector: impl Connector, config: Config) -> Database`: connects to nothing yet.
-  - `connect() -> Result<Connection, ConnectError>`.
+  - `connect() -> Result<Connection, OpenError>`.
   - `pool(settings: PoolSettings) -> Pool`, and `subscribe(channels: Vec<Channel>) -> Subscription`.
-  - `cancel(request: &CancelRequest) -> Result<(), ConnectError>`: asks the server to cancel what the connection of
+  - `cancel(request: &CancelRequest) -> Result<(), OpenError>`: asks the server to cancel what the connection of
     `request` runs.
 - `Connection`, one session:
   - `query(sql, parameters: &[Value]) -> Result<Vec<Row>, Error>`, and `execute` alike, which gives the number of rows.
@@ -107,11 +107,12 @@ Every call that waits is async and `#[unconfined]`, and so is each function that
   `Array`, a `Vec` of these, an `Option` for a column that may be NULL, and `Value`. A type without a form of its own,
   such as an enum or an `inet`, comes as the `String` the server writes for it.
 - `Subscription`: `next() -> Result<Heard, Error>`, where `Heard` is `Listening` or `Notification`.
-- `Pool`, whose clones name the same: `take() -> Result<PooledConnection, TakeError<ConnectError>>`, and `close()`. A
+- `Pool`, whose clones name the same: `take() -> Result<PooledConnection, TakeError<OpenError>>`, and `close()`. A
   `PooledConnection` dereferences to the `Connection`, and its drop gives it back. `PoolSettings` holds the `PoolLimits`
   of `rattlebell__pool_async` and `check_after`.
-- `Error`, for a call on a connection, and `ConnectError`, for a login. `ServerError::diagnostic` holds what the server
-  said, field by field: `code` with the SQLSTATE, `constraint`, `table`, `column`, and `message`.
+- `Error`, for a call on a connection, and `OpenError`, for the way to one, from the lookup of the host to the login.
+  `ServerError::diagnostic` holds what the server said, field by field: `code` with the SQLSTATE, `constraint`, `table`,
+  `column`, and `message`.
 - `config`, `session`, `statements`, `copy_protocol`, and `listening`, the rules of the client as decisions over values
   and bytes, without IO. You need them only to write a client of another kind.
 
@@ -124,7 +125,8 @@ The values among the types have the lawful `Eq`, `Ord`, and `Hash`, and `Debug`.
   have no `Debug` and no comparison.
 - `Pool`, `PooledConnection`, `Transaction`, `AdvisoryLock`, `RowStream`, `CopyIn`, `CopyOut`, and `Subscription` stand
   for connections, so they have neither.
-- `Error` and `ConnectError` may hold an error of the kernel, which has no comparison, so they have `Debug` alone.
+- `Error` and `OpenError` may hold an error of the kernel, which has no comparison, so they have `Debug` alone.
+- `copy_protocol::CopyProtocol` holds data of an answer that waits for its reader, so it has neither.
 - `Statement`, `session::Sequence`, and `session::SessionEvent` only pass values on, and have neither.
 
 ### The URL
@@ -140,13 +142,15 @@ of its own there, such as `@` or `/` in a password, is written as a percent esca
 | `sslmode=verify-ca`, `sslmode=verify-full`   | the same as `require`, which checks the certificate and the name  |
 | `ssl=true`                                   | the same as `sslmode=require`                                     |
 | `sslrootcert`                                | a PEM file with the roots, or `system`, which is the default      |
+| `sslrootcert=system`                         | also `sslmode=require` where the URL names no mode                |
 | `connect_timeout`                            | `Deadlines::connect` in seconds, with 0 for ever                  |
 | `application_name`, `options`                | settings of the session                                           |
 | `channel_binding`                            | `disable` or `prefer`, which change nothing                       |
 
 Any other parameter is an error, and so is `channel_binding=require`, which some providers put into their URLs: take it
-out. A URL that names no user is one too, since this package reads neither the user of the system, nor the variables of
-libpq, nor its password file.
+out. `sslrootcert=system` beside `disable`, `allow`, or `prefer` is an error as in libpq, since these go on without a
+check of the certificate. A URL that names no user is one too, since this package reads neither the user of the system,
+nor the variables of libpq, nor its password file.
 
 ## How it behaves
 
@@ -159,10 +163,16 @@ libpq, nor its password file.
 - **A transaction dropped before its commit is rolled back**, a savepoint alike, before the connection runs anything
   else. Should the server refuse that, the connection ends. An `AdvisoryLock` that is dropped is given up in the same
   way; within a transaction that failed the server refuses that, so there the connection ends.
+- **A wait for an advisory lock that the server ends may have got it.** After a cancel, a `statement_timeout`, or a
+  `lock_timeout`, the SQLSTATEs `57014` and `55P03`, the server may have granted the lock just before, and says nothing
+  of it. So the connection gives it up before it runs anything else. Where an `AdvisoryLock` of the same key stands
+  around the call, that would give up its hold, so the connection ends in its place.
 - **Prepared statements are kept**, 100 per connection, the least used one closed first. Where the server forgot one, or
-  its columns changed by a migration, the statement is prepared again and runs once more, unless a transaction is open:
-  that has failed then, and the caller runs it again as a whole. The first use of a statement reads text, each later one
-  the binary form.
+  a migration changed its columns or the type behind a parameter, the statement is prepared again and runs once more,
+  unless a transaction is open: that has failed then, and the caller runs it again as a whole. Several statements in one
+  `run` go once more only where the first of them was refused; behind one that had started, the caller gets the error
+  and runs the call again. The first use of a statement reads text, each later one the binary form. A `FETCH`, an
+  `EXECUTE`, and whatever else may answer other columns each time is described at each use, and reads text.
 - **Behind a pooler in its transaction mode**, such as PgBouncer, set `Config::cached_statements` to 0, since two
   statements may meet two sessions there. Advisory locks of the session and `subscribe` do not work through one.
 - **A subscription loses messages, and says when.** `Heard::Listening` comes first, and again after each break; what was
@@ -177,7 +187,7 @@ libpq, nor its password file.
               Ok(Heard::Listening) => println!("read all that waits in the table"),
               Ok(Heard::Notification(heard)) => println!("read the order {}", heard.payload),
               // Such as a wrong password, which no further attempt changes.
-              Err(Error::Connect(ConnectError::Refused(error))) => return Error::Server(error),
+              Err(Error::Open(OpenError::Refused(error))) => return Error::Server(error),
               // The next call connects again, after a pause that grows from 100 milliseconds to 30 seconds.
               Err(error) => println!("{}", error),
           }

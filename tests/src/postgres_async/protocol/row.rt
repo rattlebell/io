@@ -1,15 +1,12 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use rattlebell__postgres::{DecodeErrorKind, Format};
 use rattlebell__postgres_async::{
-    Array, Column, ColumnError, DataType, Date, FromValue, Numeric, Row, Timestamptz, Value,
+    Array, Column, ColumnError, DataType, Date, DateTime, DecodeErrorKind, Format, FromValue, Numeric, Row,
+    Timestamptz, Value,
 };
 
-use super::samples::column;
-
-/// An enum of the database, whose number the server gave when it was created.
-const ENUM_OID: u32 = 70_000;
+use super::samples::{column, ENUM_OID};
 
 pub fn run() {
     names_and_numbers();
@@ -128,17 +125,13 @@ fn types_that_fit() {
     gives(DataType::TIMESTAMPTZ, "infinity", Timestamptz::INFINITY);
     assert!(text(DataType::FLOAT4, "NaN").get::<f64>("it").unwrap().is_nan());
 
-    // The type of the instant is one of a package this program does not name.
-    let instant = text(DataType::TIMESTAMPTZ, "2024-02-29 12:30:00.5+01");
-    let expected = instant.get::<Timestamptz>("it").unwrap().to_datetime().unwrap();
-    assert_eq!(get_like(&instant, &expected), Ok(expected));
+    let instant = "2024-02-29 12:30:00.5+01";
+    let read: Timestamptz = text(DataType::TIMESTAMPTZ, instant).get("it").unwrap();
+    gives::<DateTime>(DataType::TIMESTAMPTZ, instant, read.to_datetime().unwrap());
+    // A `DateTime` has no place for these.
     for beyond in ["infinity", "-infinity", "10000-01-01 00:00:00+00", "0002-01-01 00:00:00+00 BC"] {
-        assert_eq!(get_like(&text(DataType::TIMESTAMPTZ, beyond), &expected), wrong_type(DataType::TIMESTAMPTZ));
+        refuses::<DateTime>(DataType::TIMESTAMPTZ, beyond);
     }
-}
-
-fn get_like<T: FromValue>(row: &Row, _like: &T) -> Result<T, ColumnError> {
-    row.get("it")
 }
 
 fn wrong_type<T>(data_type: DataType) -> Result<T, ColumnError> {

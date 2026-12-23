@@ -155,6 +155,8 @@ async fn hear(
             Err(_) if connection.wire.take_waiting()? => listening.hear(began.elapsed()),
             Err(_) => match patience.then {
                 Silence::Ask => {
+                    // Every other request settles the connection first, which would drop the notifications that wait.
+                    // Nothing is open here but a question before this one, and nobody reads the answers apart.
                     connection.wire.session.run_script("")?;
                     listening.ask(began.elapsed());
                 }

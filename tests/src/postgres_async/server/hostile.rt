@@ -1,18 +1,22 @@
-//! A server that says too much, the wrong thing, or half of it, and one that ends in the middle of a session.
+//! A server that says too much, or half of it, or something nobody asked for, and one that ends in the middle of a
+//! session. Which message is wrong where is decided without IO, in `protocol/session`.
 
 use std::io;
 use std::time::Duration;
 
 use beasync::{join, Handle};
 use rattlebell__postgres_async::{
-    ConnectionError, Error, ProtocolErrorKind, Statement, TransactionOptions, Value,
+    ConnectionError, DataType, Error, ProtocolErrorKind, Statement, TransactionOptions, Value,
 };
 
-use super::messages::{
-    bound, columns, complete, copy_asks, described, done, failure, first_answer, message, notice, notification, parsed,
-    ready, row, row_and_end, script_answer, setting, started, IDLE, OPEN,
+use super::script::{answered, beside, connected, expect_own_answer, plain_config, Host, END};
+use crate::memory::ROOMY;
+use crate::postgres_async::harness::code_of;
+use crate::postgres_async::messages::{
+    bound, columns, complete, copy_asks, described, done, failure, first_answer, message, notice, notification, ready,
+    row, row_and_end, script_answer, setting, started, IDLE, OPEN,
 };
-use super::script::{connected, expect_own_answer, first_use, plain_config, Host, END, ROOMY};
+use crate::postgres_async::requests::{first_use, in_one_go};
 use crate::runtime::{poll_once, run_on_runtime};
 
 const SHUTDOWN: &str = "57P01";
@@ -20,7 +24,6 @@ const SHUTDOWN: &str = "57P01";
 pub fn run() {
     run_on_runtime(message_beyond_the_limit);
     run_on_runtime(more_rows_than_time);
-    run_on_runtime(wrong_messages);
     run_on_runtime(end_behind_each_byte);
     run_on_runtime(reason_of_the_end);
     run_on_runtime(talk_between_any_two_messages);
@@ -40,25 +43,13 @@ fn fault_of<T>(result: Result<T, Error>) -> ProtocolErrorKind {
     }
 }
 
-/// The SQLSTATE of the error the server gave.
-fn code_of<T>(result: Result<T, Error>) -> String {
-    match result {
-        Err(Error::Server(error)) => error.diagnostic.code.as_str().to_string(),
-        Err(error) => panic!("{}", error),
-        Ok(_) => panic!("the server took it"),
-    }
-}
-
 async fn message_beyond_the_limit(handle: Handle) {
     let mut config = plain_config();
     config.limits.message = 1000;
     let (mut connection, mut peer) = Host::new(&handle, ROOMY, config).connected().await;
-    let answering = async {
-        peer.hears(&first_use("SELECT 1")).await;
-        // The head alone, so nothing is read or kept for it.
-        peer.says(&[started(), vec![b'D', 0, 0, 0x10, 0]].concat()).await;
-    };
-    let (rows, ()) = join(connection.query("SELECT 1", &[]), answering).await;
+    // The head alone, so nothing is read or kept for it.
+    let answer = [started(), vec![b'D', 0, 0, 0x10, 0]].concat();
+    let rows = answered(&mut peer, connection.query("SELECT 1", &[]), &first_use("-", "SELECT 1"), &answer).await;
     assert_eq!(fault_of(rows), ProtocolErrorKind::TooLong);
     assert_eq!(fault_of(connection.ping().await), ProtocolErrorKind::TooLong);
     drop(connection);
@@ -69,22 +60,16 @@ async fn result_beyond_the_limit(handle: Handle) {
     let mut config = plain_config();
     config.limits.result = 1000;
     let (mut connection, mut peer) = Host::new(&handle, ROOMY, config).connected().await;
-    let many = [started(), row("x").repeat(100), complete("SELECT 100"), ready(IDLE)].concat();
-    let asking = async {
-        // The rows of a script go nowhere, so they count for nothing.
-        connection.run_script("SELECT").await.unwrap();
-        connection.query("SELECT 1", &[]).await
-    };
-    let answering = async {
-        peer.hears(&["Query SELECT"]).await;
-        peer.says(&[columns(), row("x").repeat(100), done("SELECT 100", IDLE)].concat()).await;
-        peer.hears(&first_use("SELECT 1")).await;
-        peer.says(&many).await;
-    };
-    assert!(matches!(join(asking, answering).await.0, Err(Error::ResultTooLarge)));
+    let many = [row("x").repeat(100), done("SELECT 100", IDLE)].concat();
+    // The rows of a script go nowhere, so they count for nothing.
+    let script = [columns(), many.clone()].concat();
+    answered(&mut peer, connection.run_script("SELECT"), &["Query SELECT"], &script).await.unwrap();
+    let query = connection.query("SELECT 1", &[]);
+    let rows = answered(&mut peer, query, &first_use("-", "SELECT 1"), &[started(), many].concat()).await;
+    assert!(matches!(rows, Err(Error::ResultTooLarge)));
     // It ends the connection, since the rest would take as long as the server likes.
     assert!(matches!(connection.ping().await, Err(Error::Ended(ConnectionError::Closed))));
-    join(connection.close(), peer.hears(&["Terminate", END])).await;
+    beside(connection.close(), peer.hears(&["Terminate", END])).await;
 }
 
 /// A server that always has one more row holds a call no longer than its deadline, nor the calls behind it. The rows
@@ -93,44 +78,14 @@ async fn more_rows_than_time(handle: Handle) {
     let mut config = plain_config();
     config.deadlines.call = Duration::from_millis(2);
     let (mut connection, mut peer) = Host::new(&handle, 1 << 23, config).connected().await;
-    let answering = async {
-        peer.hears(&["Query SELECT"]).await;
-        peer.says(&[columns(), row(&"x".repeat(1000)).repeat(4000), done("SELECT 4000", IDLE)].concat()).await;
-    };
-    assert!(matches!(join(connection.run_script("SELECT"), answering).await.0, Err(Error::TimedOut)));
+    let rows = [columns(), row(&"x".repeat(1000)).repeat(4000), done("SELECT 4000", IDLE)].concat();
+    let ran = answered(&mut peer, connection.run_script("SELECT"), &["Query SELECT"], &rows).await;
+    assert!(matches!(ran, Err(Error::TimedOut)));
     assert!(matches!(connection.query("SELECT 1", &[]).await, Err(Error::TimedOut)));
     assert!(matches!(connection.begin(TransactionOptions::default()).await, Err(Error::TimedOut)));
     // The rows were for nobody else, and what was not sent is not asked.
     connection.set_call_deadline(Duration::MAX);
     expect_own_answer(&mut connection, &mut peer).await;
-}
-
-async fn wrong_messages(handle: Handle) {
-    let answers = [
-        (message(b'?', b""), ProtocolErrorKind::Unknown),
-        (vec![b'1', 0, 0, 0, 3], ProtocolErrorKind::InvalidLength),
-        (vec![b'1', 0xff, 0xff, 0xff, 0xff], ProtocolErrorKind::InvalidLength),
-        (message(b'1', b"more"), ProtocolErrorKind::Malformed),
-        ([started(), message(b'D', &[0, 1, 0, 0])].concat(), ProtocolErrorKind::Malformed),
-        ([started(), message(b'Z', b"?")].concat(), ProtocolErrorKind::Malformed),
-        // Each of these has its place, and not here.
-        (bound(), ProtocolErrorKind::Unexpected),
-        ([parsed(), row("x")].concat(), ProtocolErrorKind::Unexpected),
-        ([started(), ready(IDLE)].concat(), ProtocolErrorKind::Unexpected),
-        ([started(), row("x"), complete("SELECT 1"), row("y")].concat(), ProtocolErrorKind::Unexpected),
-        ([started(), copy_asks()].concat(), ProtocolErrorKind::Copy),
-        (setting("client_encoding", "LATIN1"), ProtocolErrorKind::ClientEncoding),
-    ];
-    for (answer, fault) in answers {
-        let (mut connection, mut peer) = connected(&handle, ROOMY).await;
-        let answering = async {
-            peer.hears(&first_use("SELECT 1")).await;
-            peer.says(&answer).await;
-        };
-        let (rows, ()) = join(connection.query("SELECT 1", &[]), answering).await;
-        assert_eq!(fault_of(rows), fault, "{:?}", answer);
-        assert_eq!(fault_of(connection.ping().await), fault);
-    }
 }
 
 /// A server that is gone without a word, wherever that is in the answer.
@@ -139,10 +94,9 @@ async fn end_behind_each_byte(handle: Handle) {
     for cut in 0..answer.len() {
         let (mut connection, mut peer) = connected(&handle, ROOMY).await;
         let ending = async move {
-            peer.hears(&first_use("SELECT 1")).await;
-            peer.says(&first_answer("own")[..cut]).await;
+            peer.answers(&first_use("-", "SELECT 1"), &first_answer("own")[..cut]).await;
         };
-        match join(connection.query("SELECT 1", &[]), ending).await.0 {
+        match beside(connection.query("SELECT 1", &[]), ending).await {
             Err(Error::Socket(error)) => assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof),
             other => panic!("the end behind {} bytes: {:?}", cut, other),
         }
@@ -154,10 +108,10 @@ async fn end_behind_each_byte(handle: Handle) {
 async fn reason_of_the_end(handle: Handle) {
     let (mut connection, mut peer) = connected(&handle, ROOMY).await;
     let ending = async move {
-        peer.hears(&first_use("SELECT 1")).await;
-        peer.says(&[started(), row("x"), failure("FATAL", SHUTDOWN)].concat()).await;
+        let answer = [started(), row("x"), failure("FATAL", SHUTDOWN)].concat();
+        peer.answers(&first_use("-", "SELECT 1"), &answer).await;
     };
-    assert_eq!(code_of(join(connection.query("SELECT 1", &[]), ending).await.0), SHUTDOWN);
+    assert_eq!(code_of(beside(connection.query("SELECT 1", &[]), ending).await), SHUTDOWN);
     assert!(matches!(connection.ping().await, Err(Error::Ended(ConnectionError::Closed))));
 
     // The socket takes nothing any more, and the reason still lies there.
@@ -170,7 +124,7 @@ async fn reason_of_the_end(handle: Handle) {
     let (mut connection, mut peer) = connected(&handle, 256).await;
     let ending = async move { peer.says(&failure("FATAL", SHUTDOWN)).await };
     let long = [Value::from(vec![7u8; 10_000])];
-    assert_eq!(code_of(join(connection.query("SELECT $1", &long), ending).await.0), SHUTDOWN);
+    assert_eq!(code_of(beside(connection.query("SELECT $1", &long), ending).await), SHUTDOWN);
 
     // A server that is gone without a reason is no more than that.
     let (mut connection, peer) = connected(&handle, ROOMY).await;
@@ -193,19 +147,16 @@ async fn talk_between_any_two_messages(handle: Handle) {
         ready(IDLE),
     ];
     let answering = async {
-        let mut asked = first_use("SELECT 1");
-        asked.pop();
-        asked.extend(first_use("SELECT 2"));
-        peer.hears(&asked).await;
+        peer.hears(&in_one_go(&[], &[first_use("-", "SELECT 1"), first_use("-", "SELECT 2")])).await;
         for message in messages {
             peer.says(&[&talk[..], &message].concat()).await;
         }
     };
     let statements =
         [Statement { sql: "SELECT 1", parameters: &[] }, Statement { sql: "SELECT 2", parameters: &[] }];
-    let (answers, ()) = join(connection.run(&statements), answering).await;
+    let answers = beside(connection.run(&statements), answering).await.unwrap();
     let mut values: Vec<Vec<String>> = Vec::new();
-    for answer in answers.unwrap() {
+    for answer in answers {
         assert_eq!(answer.changed as usize, answer.rows.len());
         values.push(answer.rows.iter().map(|row| row.get("it").unwrap()).collect());
     }
@@ -217,14 +168,14 @@ async fn talk_between_any_two_messages(handle: Handle) {
 /// that only writes would wait for it for ever.
 async fn answers_before_the_request_is_read(handle: Handle) {
     let (mut connection, mut peer) = connected(&handle, 64).await;
-    let long = [Value::from(vec![7u8; 50_000])];
+    let long = vec![7u8; 50_000];
+    let bind = format!("Bind - with binary {:?}", long);
     let answering = async {
-        peer.hears(&["Parse - SELECT $1", "Describe -"]).await;
-        peer.says(&[described(), notice().repeat(200)].concat()).await;
-        peer.hears(&["Bind -", "Execute 0", "Sync"]).await;
-        peer.says(&[bound(), row_and_end("long", IDLE)].concat()).await;
+        let parse = format!("Parse - SELECT $1 of [{}]", DataType::BYTEA.oid());
+        peer.answers(&[parse.as_str(), "Describe -"], &[described(), notice().repeat(200)].concat()).await;
+        peer.answers(&[bind.as_str(), "Execute 0", "Sync"], &[bound(), row_and_end("long", IDLE)].concat()).await;
     };
-    let (rows, ()) = join(connection.query("SELECT $1", &long), answering).await;
+    let rows = beside(connection.query("SELECT $1", &[Value::from(long)]), answering).await;
     assert_eq!(rows.unwrap()[0].get_at::<String>(0).unwrap(), "long");
 }
 
@@ -245,11 +196,7 @@ async fn close_behind_a_cut_request(handle: Handle) {
 async fn answer_nobody_asked_for(handle: Handle) {
     for unasked in [done("SELECT 1", IDLE), script_answer("old"), first_answer("old"), ready(OPEN), copy_asks()] {
         let (mut connection, mut peer) = connected(&handle, ROOMY).await;
-        let answering = async {
-            peer.hears(&["Query "]).await;
-            peer.says(&[ready(IDLE), unasked].concat()).await;
-        };
-        join(connection.ping(), answering).await.0.unwrap();
+        answered(&mut peer, connection.ping(), &["Query "], &[ready(IDLE), unasked].concat()).await.unwrap();
         assert!(matches!(connection.run_script("SELECT 'next'").await, Err(Error::Ended(_))));
         assert!(matches!(connection.ping().await, Err(Error::Ended(_))));
         drop(connection);
@@ -263,19 +210,13 @@ async fn talk_behind_an_answer(handle: Handle) {
     let (mut connection, mut peer) = connected(&handle, ROOMY).await;
     for talk in [notice(), setting("TimeZone", "UTC"), notification("channel", "payload")] {
         for cut in [1, 7, talk.len()] {
-            let answering = async {
-                peer.hears(&["Query "]).await;
-                peer.says(&[&ready(IDLE), &talk[..cut]].concat()).await;
-            };
-            join(connection.ping(), answering).await.0.unwrap();
+            let answer = [&ready(IDLE), &talk[..cut]].concat();
+            answered(&mut peer, connection.ping(), &["Query "], &answer).await.unwrap();
             peer.says(&talk[cut..]).await;
             expect_own_answer(&mut connection, &mut peer).await;
         }
     }
-    let answering = async {
-        peer.hears(&["Query "]).await;
-        peer.says(&[ready(IDLE), failure("FATAL", SHUTDOWN)].concat()).await;
-    };
-    join(connection.ping(), answering).await.0.unwrap();
+    let answer = [ready(IDLE), failure("FATAL", SHUTDOWN)].concat();
+    answered(&mut peer, connection.ping(), &["Query "], &answer).await.unwrap();
     assert_eq!(code_of(connection.ping().await), SHUTDOWN);
 }

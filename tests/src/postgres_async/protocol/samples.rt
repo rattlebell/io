@@ -1,6 +1,13 @@
-//! What a server says, as the tests write it.
+//! Values that several of these tests need.
 
-use rattlebell__postgres_async::{Column, DataType, Diagnostic, ServerError, Severity, SqlState};
+use rattlebell__postgres::Options;
+use rattlebell__postgres_async::session::{Session, SessionEvent};
+use rattlebell__postgres_async::{Column, DataType, ServerError};
+
+use crate::postgres_async::messages::error;
+
+/// The number of an enum of the database, which the server gave when it was created.
+pub const ENUM_OID: u32 = 70_000;
 
 /// A column whose format nobody has chosen.
 pub fn column(name: &str, data_type: DataType) -> Column {
@@ -15,36 +22,12 @@ pub fn column(name: &str, data_type: DataType) -> Column {
     }
 }
 
-/// An error that says nothing but its SQLSTATE and a message.
+/// An error that says nothing but its SQLSTATE and a message, as a session reads it.
 pub fn server_error(code: &str) -> ServerError {
-    let diagnostic = Diagnostic {
-        severity: Severity::Error,
-        code: SqlState::new(code).unwrap(),
-        message: String::from("no"),
-        detail: None,
-        hint: None,
-        position: None,
-        internal_position: None,
-        internal_query: None,
-        context: None,
-        schema: None,
-        table: None,
-        column: None,
-        data_type: None,
-        constraint: None,
-        file: None,
-        line: None,
-        routine: None,
-    };
-    ServerError { diagnostic: Box::new(diagnostic) }
-}
-
-/// A message of either side with its tag and its length.
-pub fn message(tag: u8, body: &[u8]) -> Vec<u8> {
-    message_claiming(tag, body.len() as u32 + 4, body)
-}
-
-/// A message that says its length is `length`, whatever follows.
-pub fn message_claiming(tag: u8, length: u32, body: &[u8]) -> Vec<u8> {
-    [&[tag], length.to_be_bytes().as_slice(), body].concat()
+    let mut session = Session::new(Options::new("app"), [7; 15], 0).unwrap();
+    session.receive(&error(code)).unwrap();
+    match session.next_event() {
+        Ok(Some(SessionEvent::Failed { error, .. })) => error,
+        _ => panic!("no error came of {}", code),
+    }
 }

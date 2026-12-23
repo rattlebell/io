@@ -6,16 +6,14 @@ use std::future::{ready, Future};
 use std::io;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
-use beasync::time::timeout;
-use beasync::{race, yield_now, Either, Handle};
+use beasync::{race, yield_now, Either};
 use rattlebell__net_async::{is_quiet, Socket};
 use rattlebell__tls_async::MaybeTls;
 
 use crate::dialing::Dialed;
 use crate::error::Error;
-use crate::session::{Completion, Owed, Sequence, Session, SessionEvent};
+use crate::session::{AfterError, Completion, Owed, Sequence, Session, SessionEvent};
 
 /// How many bytes one read of the socket takes at most.
 const READ_MAX: usize = 16 * 1024;
@@ -25,7 +23,6 @@ const READ_MAX: usize = 16 * 1024;
 const CALLS_PER_TURN: usize = 16;
 
 pub(crate) struct Wire {
-    handle: Handle,
     socket: MaybeTls<Dialed>,
     pub(crate) session: Session,
     /// Where a read puts its bytes.
@@ -37,22 +34,18 @@ pub(crate) struct Wire {
     refusal: Option<io::Error>,
 }
 
+/// What one call of the socket on the way out did.
+enum Sent {
+    /// It took so many bytes.
+    Wrote(usize),
+    /// It has kept none back.
+    Flushed,
+}
+
 impl Wire {
     #[unconfined]
-    pub(crate) fn new(handle: &Handle, socket: MaybeTls<Dialed>, session: Session) -> Wire {
-        Wire {
-            handle: handle.clone(),
-            socket,
-            session,
-            received: vec![0; READ_MAX],
-            calls: 0,
-            is_flush_due: false,
-            refusal: None,
-        }
-    }
-
-    pub(crate) fn handle(&self) -> &Handle {
-        &self.handle
+    pub(crate) fn new(socket: MaybeTls<Dialed>, session: Session) -> Wire {
+        Wire { socket, session, received: vec![0; READ_MAX], calls: 0, is_flush_due: false, refusal: None }
     }
 
     pub(crate) fn is_encrypted(&self) -> bool {
@@ -89,6 +82,17 @@ impl Wire {
         }
     }
 
+    /// Waits for the next event of the answer to what is open, or gives `None` at its end. An error of the server
+    /// comes back as the `Err`, settled.
+    #[unconfined]
+    pub(crate) async fn next_answer(&mut self) -> Result<Option<SessionEvent>, Error> {
+        match self.next_event().await? {
+            SessionEvent::Ready => Ok(None),
+            SessionEvent::Failed { error, .. } => Err(self.settle_after(Error::Server(error)).await),
+            event => Ok(Some(event)),
+        }
+    }
+
     /// Brings to its end what an earlier use left open, so that the next request gets the next answer.
     ///
     /// The answers it passes over were for a caller that is gone. Only an error that ended the session with them is one
@@ -105,7 +109,7 @@ impl Wire {
             } else {
                 return Ok(());
             };
-            if let SessionEvent::Failed { error, is_final: true, .. } = event {
+            if let SessionEvent::Failed { error, then: AfterError::HasEnded } = event {
                 return Err(Error::Server(error));
             }
         }
@@ -129,31 +133,46 @@ impl Wire {
         loop {
             match self.next_event().await? {
                 SessionEvent::Bound => return Ok(()),
-                SessionEvent::Failed { error, is_repeatable, .. } => {
-                    let error = self.settle_after(Error::Server(error)).await;
-                    if is_second_run || !is_repeatable {
-                        return Err(error);
+                SessionEvent::Failed { error, then } => {
+                    let is_settled = self.settle().await.is_ok();
+                    match then {
+                        // A session that ended meanwhile runs nothing, and what the server said tells the caller more.
+                        AfterError::MayRunAgain if is_settled && !is_second_run => {
+                            is_second_run = true;
+                            self.session.run(sequence)?;
+                        }
+                        _ => return Err(Error::Server(error)),
                     }
-                    is_second_run = true;
-                    self.session.run(sequence)?;
                 }
                 _ => {}
             }
         }
     }
 
+    /// Settles, and queues `sql`, one statement or several, by the simple protocol.
+    #[unconfined]
+    pub(crate) async fn start_script(&mut self, sql: &str) -> Result<(), Error> {
+        self.settle().await?;
+        self.session.run_script(sql)
+    }
+
+    /// Settles, and queues the COPY `sql`.
+    #[unconfined]
+    pub(crate) async fn start_copy(&mut self, sql: &str) -> Result<(), Error> {
+        self.settle().await?;
+        self.session.copy(sql)
+    }
+
     /// Reads to the end of what was queued, for a caller that needs no row, and gives how its last statement ended.
     #[unconfined]
     pub(crate) async fn finish(&mut self) -> Result<Completion, Error> {
         let mut last = Completion::default();
-        loop {
-            match self.next_event().await? {
-                SessionEvent::Complete(completion) => last = completion,
-                SessionEvent::Failed { error, .. } => return Err(self.settle_after(Error::Server(error)).await),
-                SessionEvent::Ready => return Ok(last),
-                _ => {}
+        while let Some(event) = self.next_answer().await? {
+            if let SessionEvent::Complete(completion) = event {
+                last = completion;
             }
         }
+        Ok(last)
     }
 
     /// Hands the socket what waits, and gives the first event that comes meanwhile, or `None` once the socket has all.
@@ -194,14 +213,15 @@ impl Wire {
     /// Sends all that waits, without a look at what the server says.
     #[unconfined]
     async fn send(&mut self) {
-        while self.refusal.is_none() && (self.is_flush_due || !self.session.unsent().is_empty()) {
-            let sent = if self.session.unsent().is_empty() {
-                self.socket.flush().await.map(|_| 0)
-            } else {
-                self.socket.write(self.session.unsent()).await
-            };
+        while self.refusal.is_none() && self.has_to_send() {
+            let sent = send_next(&self.socket, self.session.unsent()).await;
             self.count_sent(sent);
         }
+    }
+
+    /// Whether the socket has yet to take bytes, or to pass on what it took.
+    fn has_to_send(&self) -> bool {
+        self.is_flush_due || !self.session.unsent().is_empty()
     }
 
     /// One call of the socket: some bytes go out, or some come in.
@@ -222,19 +242,11 @@ impl Wire {
                 }
                 _ => Err(refusal),
             }
-        } else if !self.session.unsent().is_empty() {
-            let writing = self.socket.write(self.session.unsent());
-            match race(writing, self.socket.read(&mut self.received)).await {
+        } else if self.has_to_send() {
+            let sending = send_next(&self.socket, self.session.unsent());
+            match race(sending, self.socket.read(&mut self.received)).await {
                 Either::First(sent) => {
                     self.count_sent(sent);
-                    return Ok(());
-                }
-                Either::Second(read) => read,
-            }
-        } else if self.is_flush_due {
-            match race(self.socket.flush(), self.socket.read(&mut self.received)).await {
-                Either::First(flushed) => {
-                    self.count_sent(flushed.map(|_| 0));
                     return Ok(());
                 }
                 Either::Second(read) => read,
@@ -254,15 +266,15 @@ impl Wire {
         }
     }
 
-    /// Counts what a write or a flush gave. A write gives the count of its bytes, a flush 0.
+    /// Counts what `send_next` gave.
     ///
     /// The bytes of a socket that takes none stay unsent, and the reason of the server may still be there to read, such
     /// as that it shuts down.
-    fn count_sent(&mut self, sent: io::Result<usize>) {
+    fn count_sent(&mut self, sent: io::Result<Sent>) {
         match sent {
-            Ok(0) if self.session.unsent().is_empty() => self.is_flush_due = false,
-            Ok(0) => self.refusal = Some(io::Error::from(io::ErrorKind::WriteZero)),
-            Ok(count) => {
+            Ok(Sent::Flushed) => self.is_flush_due = false,
+            Ok(Sent::Wrote(0)) => self.refusal = Some(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(Sent::Wrote(count)) => {
                 self.session.mark_sent(count);
                 self.is_flush_due = true;
             }
@@ -276,15 +288,12 @@ impl Wire {
     }
 }
 
-/// Awaits a call on a connection for at most `most`. A dropped call leaves its requests open in the session, and
-/// the next one settles them.
+/// Hands the socket some of the bytes in `unsent`, or has it pass on what it kept back where there are none.
 #[unconfined]
-pub(crate) async fn within<T, F>(handle: &Handle, most: Duration, call: F) -> Result<T, Error>
-where
-    F: Future<Output = Result<T, Error>>,
-{
-    match timeout(handle, most, call).await {
-        Ok(result) => result,
-        Err(_) => Err(Error::TimedOut),
+async fn send_next(socket: &MaybeTls<Dialed>, unsent: &[u8]) -> io::Result<Sent> {
+    if unsent.is_empty() {
+        socket.flush().await.map(|_| Sent::Flushed)
+    } else {
+        socket.write(unsent).await.map(Sent::Wrote)
     }
 }

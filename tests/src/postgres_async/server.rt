@@ -5,7 +5,6 @@ mod copies;
 mod dropping;
 mod hostile;
 mod login;
-mod messages;
 mod pooling;
 mod repeating;
 mod script;

@@ -11,8 +11,8 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 
 use rattlebell__postgres::{
-    Column, Connection, DataType, Diagnostic, Event, Format, MessageError, Options, OptionsError, Severity, SqlState,
-    TransactionStatus, Value,
+    Column, Connection as Machine, DataType, Diagnostic, Event, Format, MessageError, Options, OptionsError, Severity,
+    SqlState, TransactionStatus, Value,
 };
 
 use crate::channel::Notification;
@@ -26,6 +26,14 @@ const FORGOTTEN_STATEMENT: &str = "26000";
 
 /// `feature_not_supported`, by which a server refuses a prepared statement whose answer has other columns now.
 const CHANGED_PLAN: &str = "0A000";
+
+/// The class of the SQLSTATEs for a statement that breaks a rule of SQL or of access, such as `42804` and `42883` for
+/// types that do not fit.
+///
+/// The server keeps the types it once inferred for the parameters of a prepared statement. After a migration of a
+/// column it analyzes the statement anew with those types, and refuses it with such a code, though the same text would
+/// be right if it were prepared again.
+const BROKEN_RULE: &str = "42";
 
 /// The most parameters of a statement.
 const PARAMETERS_MAX: usize = 65_535;
@@ -115,11 +123,8 @@ pub enum SessionEvent {
     Failed {
         /// What it said.
         error: ServerError,
-        /// Whether the sequence may run once more: a prepared statement did not hold any more, no transaction is open,
-        /// and no statement had started before.
-        is_repeatable: bool,
-        /// Whether the session ended with it.
-        is_final: bool,
+        /// What becomes of the session.
+        then: AfterError,
     },
     /// The server waits for the next statement.
     Ready,
@@ -127,6 +132,18 @@ pub enum SessionEvent {
     Copy(CopyMessage),
     /// A message of NOTIFY.
     Notification(Notification),
+}
+
+/// What follows from an error of the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AfterError {
+    /// The session goes on.
+    GoesOn,
+    /// The session goes on, and the sequence may run once more: a prepared statement did not hold any more, no
+    /// transaction is open, and no statement had started before.
+    MayRunAgain,
+    /// The session ended with it.
+    HasEnded,
 }
 
 /// What the server says at the end of a statement.
@@ -152,7 +169,7 @@ enum Request {
 
 /// The way of the data of a COPY to the server.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CopyIn {
+enum CopyInput {
     /// No data goes there, and a server that asks for some is told so.
     Closed,
     /// The statement is sent, and the server has not said yet which way its data goes.
@@ -166,9 +183,9 @@ enum CopyIn {
 /// The state of one session. It holds the password during the login, the key of its cancel request, and the parameters
 /// on their way out, so it has no `Debug`, no comparison, and no `Hash`.
 pub struct Session {
-    machine: Connection,
+    machine: Machine,
     copy: CopyProtocol,
-    copy_in: CopyIn,
+    copy_input: CopyInput,
     statements: StatementCache,
     /// The requests the machine has open, the oldest first.
     requests: VecDeque<Request>,
@@ -178,6 +195,8 @@ pub struct Session {
     status: TransactionStatus,
     /// Whether a statement started since the last `Ready`.
     has_started: bool,
+    /// The statements the server prepared since the last `Ready`.
+    parsed: Vec<String>,
     /// The columns of the rows that come next.
     columns: Arc<Vec<Column>>,
     unsent: Vec<u8>,
@@ -191,17 +210,18 @@ impl Session {
     /// A session at its start, with the message that begins the login to send. `nonce` is new random bytes for each
     /// session, and `cached_statements` the most prepared statements it keeps.
     pub fn new(options: Options, nonce: [u8; 15], cached_statements: usize) -> Result<Session, OptionsError> {
-        let mut machine = Connection::new(options, nonce)?;
+        let mut machine = Machine::new(options, nonce)?;
         let unsent = machine.take_output();
         Ok(Session {
             machine,
             copy: CopyProtocol::new(),
-            copy_in: CopyIn::Closed,
+            copy_input: CopyInput::Closed,
             statements: StatementCache::new(cached_statements),
             requests: VecDeque::new(),
             is_sequence_open: false,
             status: TransactionStatus::Idle,
             has_started: false,
+            parsed: Vec::new(),
             columns: Arc::new(Vec::new()),
             unsent,
             sent: 0,
@@ -236,7 +256,7 @@ impl Session {
             if let Some(message) = self.copy.next_message() {
                 match message {
                     CopyMessage::AsksForData => self.answer_copy(),
-                    CopyMessage::SendsData => self.copy_in = CopyIn::Closed,
+                    CopyMessage::SendsData => self.copy_input = CopyInput::Closed,
                     CopyMessage::Data(_) | CopyMessage::Done => {}
                 }
                 return Ok(Some(SessionEvent::Copy(message)));
@@ -271,11 +291,11 @@ impl Session {
     /// does: a statement in that place would end the connection. A server that never asks passes over the word, as the
     /// protocol has it.
     pub fn wind_up(&mut self) -> Result<(), Error> {
-        if matches!(self.copy_in, CopyIn::Expected | CopyIn::Open) {
+        if matches!(self.copy_input, CopyInput::Expected | CopyInput::Open) {
             if self.machine.pending() > 0 {
                 copy_protocol::write_failure(&mut self.unsent);
             }
-            self.copy_in = if self.copy_in == CopyIn::Open { CopyIn::Closed } else { CopyIn::Refused };
+            self.copy_input = if self.copy_input == CopyInput::Open { CopyInput::Closed } else { CopyInput::Refused };
         }
         if self.is_sequence_open {
             self.sync()?;
@@ -296,7 +316,7 @@ impl Session {
         match sequence {
             Sequence::Whole(statements) => {
                 for statement in statements {
-                    check(statement).map_err(Error::Request)?;
+                    validate_statement(statement).map_err(Error::Request)?;
                 }
                 for statement in statements {
                     self.queue(statement, 0)?;
@@ -304,7 +324,7 @@ impl Session {
                 self.sync()
             }
             Sequence::Portion { statement, max_rows } => {
-                check(&statement).map_err(Error::Request)?;
+                validate_statement(&statement).map_err(Error::Request)?;
                 self.queue(&statement, max_rows)?;
                 self.flush()
             }
@@ -340,7 +360,7 @@ impl Session {
     pub fn copy(&mut self, sql: &str) -> Result<(), Error> {
         self.run_script(sql)?;
         self.copy.expect();
-        self.copy_in = CopyIn::Expected;
+        self.copy_input = CopyInput::Expected;
         Ok(())
     }
 
@@ -356,12 +376,12 @@ impl Session {
         if self.is_data_wanted() {
             copy_protocol::write_done(&mut self.unsent);
         }
-        self.copy_in = CopyIn::Closed;
+        self.copy_input = CopyInput::Closed;
     }
 
     /// Whether the server waits for data. The machine has no request open once the session has ended.
     fn is_data_wanted(&self) -> bool {
-        self.copy_in == CopyIn::Open && self.machine.pending() > 0
+        self.copy_input == CopyInput::Open && self.machine.pending() > 0
     }
 
     /// Ends the session, with nothing but the word of it to send. Each later call gives an `Err`.
@@ -388,9 +408,9 @@ impl Session {
         self.machine.cancel_request()
     }
 
-    /// Queues a statement that `check` took. The machine refuses it only where the session ended or a message is longer
-    /// than the protocol can say, and then a part of a sequence stands here, so the session ends before any of it is
-    /// sent.
+    /// Queues a statement that `validate_statement` took. The machine refuses it only where the session ended or a
+    /// message is longer than the protocol can say, and then a part of a sequence stands here, so the session ends
+    /// before any of it is sent.
     fn queue(&mut self, statement: &Statement<'_>, max_rows: u32) -> Result<(), Error> {
         let queued = self.queue_requests(statement, max_rows);
         if queued.is_err() {
@@ -409,11 +429,12 @@ impl Session {
         if !plan.is_prepared {
             self.machine.parse(&plan.name, statement.sql, &plan.types)?;
             self.requests.push_back(Request::Parse { name: plan.name.clone() });
-        }
-        if plan.columns.is_none() {
             self.machine.describe_statement(&plan.name)?;
             self.requests.push_back(Request::Describe { name: plan.name.clone() });
         }
+        // Of a `FETCH` that is prepared, the server describes the columns its cursor had at the Parse. What the bound
+        // statement answers now is only known of the portal.
+        let is_portal_unknown = plan.is_prepared && plan.columns.is_none();
         let mut parameters = Vec::with_capacity(statement.parameters.len());
         for (value, declared) in statement.parameters.iter().zip(&plan.types) {
             // The server reads the text of each type, and binary bytes only as the type it holds the parameter for.
@@ -425,7 +446,11 @@ impl Session {
             formats.push(column.format.unwrap_or(Format::Text));
         }
         self.machine.bind("", &plan.name, &parameters, &formats)?;
-        self.requests.push_back(Request::Bind { name: plan.name, columns: plan.columns });
+        self.requests.push_back(Request::Bind { name: plan.name.clone(), columns: plan.columns });
+        if is_portal_unknown {
+            self.machine.describe_portal("")?;
+            self.requests.push_back(Request::Describe { name: plan.name });
+        }
         self.machine.execute("", max_rows)?;
         self.requests.push_back(Request::Execute);
         self.collect_output();
@@ -445,10 +470,10 @@ impl Session {
 
     /// The server asks for the data of a COPY.
     fn answer_copy(&mut self) {
-        match self.copy_in {
-            CopyIn::Expected => self.copy_in = CopyIn::Open,
-            CopyIn::Refused => self.copy_in = CopyIn::Closed,
-            CopyIn::Open | CopyIn::Closed => copy_protocol::write_failure(&mut self.unsent),
+        match self.copy_input {
+            CopyInput::Expected => self.copy_input = CopyInput::Open,
+            CopyInput::Refused => self.copy_input = CopyInput::Closed,
+            CopyInput::Open | CopyInput::Closed => copy_protocol::write_failure(&mut self.unsent),
         }
     }
 
@@ -458,8 +483,13 @@ impl Session {
             (Event::Ready(status), _) => {
                 self.status = status;
                 self.has_started = false;
-                self.copy_in = CopyIn::Closed;
+                self.parsed.clear();
+                self.copy_input = CopyInput::Closed;
                 Some(SessionEvent::Ready)
+            }
+            (Event::ParseComplete, Some(Request::Parse { name })) => {
+                self.parsed.push(name);
+                None
             }
             (Event::Columns(columns), Some(Request::Describe { name })) => {
                 self.describe(&name, &columns);
@@ -505,7 +535,7 @@ impl Session {
         }
     }
 
-    /// The first use of a statement was bound before its columns were known, so its values come as text.
+    /// A statement that is described was bound before its columns were known, so its values come as text.
     fn describe(&mut self, name: &str, columns: &[Column]) {
         self.statements.describe(name, columns);
         self.columns = Arc::new(with_formats(columns, |_| Format::Text));
@@ -513,7 +543,7 @@ impl Session {
 
     /// Follows an error, which closed `closed`, or belongs to the oldest request, whose `Ready` still follows.
     fn take_error(&mut self, diagnostic: Diagnostic, closed: Option<Request>) -> SessionEvent {
-        let mut is_final = diagnostic.severity >= Severity::Fatal;
+        let mut has_ended = diagnostic.severity >= Severity::Fatal;
         let mut is_stale = false;
         match closed {
             Some(Request::Parse { name }) => self.statements.forget(&name),
@@ -522,17 +552,20 @@ impl Session {
             }
             None if matches!(self.requests.front(), Some(Request::Debt)) => {
                 self.end();
-                is_final = true;
+                has_ended = true;
             }
             // It is the login that failed, and the server ends a session it does not start.
-            None if self.requests.is_empty() => is_final = true,
+            None if self.requests.is_empty() => has_ended = true,
             _ => {}
         }
-        SessionEvent::Failed {
-            error: ServerError { diagnostic: Box::new(diagnostic) },
-            is_repeatable: is_stale && self.status == TransactionStatus::Idle && !self.has_started,
-            is_final,
-        }
+        let then = if has_ended {
+            AfterError::HasEnded
+        } else if is_stale && self.status == TransactionStatus::Idle && !self.has_started {
+            AfterError::MayRunAgain
+        } else {
+            AfterError::GoesOn
+        };
+        SessionEvent::Failed { error: ServerError { diagnostic: Box::new(diagnostic) }, then }
     }
 
     /// Whether the error with `code` says that the prepared statement `name` does not hold any more, which the next use
@@ -544,13 +577,18 @@ impl Session {
                 true
             }
             CHANGED_PLAN => self.statements.discard(name),
+            // The server has just taken a statement of this sequence with the types of today, so to prepare it again
+            // would change nothing.
+            _ if code.class() == BROKEN_RULE && !self.parsed.iter().any(|parsed| parsed == name) => {
+                self.statements.discard(name)
+            }
             _ => false,
         }
     }
 }
 
 /// Whether the statement fits into the messages of the protocol, but for their length.
-fn check(statement: &Statement<'_>) -> Result<(), MessageError> {
+fn validate_statement(statement: &Statement<'_>) -> Result<(), MessageError> {
     if statement.sql.contains('\0') {
         return Err(MessageError::ZeroByte);
     }

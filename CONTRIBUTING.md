@@ -112,6 +112,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes:
 - **A `dyn` whose boxed future is the future of a trait method itself**, such as `Box::pin(Socket::read(self, buffer))`.
   The log says "no proof can be generated yet for a `dyn` that hides a generic associated type with a lifetime". Box an
   `async` block that awaits it.
+- **A `join` of `beasync` around a call whose output borrows**, such as one that gives a `Transaction<'_>`. The log says
+  that "the proof generated for" the function "doesn't check". `timeout` and `race` around the same call pass, and so
+  does a `join` within a function of your own whose output is a type parameter: `T` with `F: Future<Output = T>`.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.

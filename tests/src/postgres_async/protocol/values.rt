@@ -4,11 +4,12 @@ use std::time::Duration;
 use rattlebell__postgres_async::config::Way;
 use rattlebell__postgres_async::copy_protocol::CopyMessage;
 use rattlebell__postgres_async::listening::{Listening, Patience, Silence};
-use rattlebell__postgres_async::session::{Completion, Owed};
+use rattlebell__postgres_async::session::{AfterError, Completion, Owed};
+use rattlebell__postgres_async::statements::{Plan, StatementCache};
 use rattlebell__postgres_async::{
-    Answer, Channel, ChannelError, ColumnError, ConnectError, DataType, Deadlines, Error, Heard, IsolationLevel,
-    Notification, PoolLimits, PoolSettings, ResponseLimits, RootsSource, Row, ServerError, TlsMode, TransactionOptions,
-    UrlError,
+    Answer, Channel, ChannelError, ColumnError, DataType, Deadlines, Error, Heard, IsolationLevel, Notification,
+    OpenError, PoolLimits, PoolSettings, ResponseLimits, RootsSource, Row, ServerError, TlsMode, TransactionOptions,
+    UrlError, Value,
 };
 
 use super::samples::{column, server_error};
@@ -17,7 +18,9 @@ use crate::lawful::holds_laws;
 pub fn run() {
     lawful_settings();
     lawful_events();
+    lawful_statements();
     lawful_errors();
+    debug_without_data();
     channels();
     beginnings();
     errors_of_the_server();
@@ -65,7 +68,36 @@ fn lawful_events() {
     assert!(holds_laws(&Silence::Ask, &Silence::Ask, &Silence::GiveUp));
 }
 
+fn lawful_statements() {
+    let plan = |is_prepared| Plan { name: String::from("s1"), types: Vec::new(), is_prepared, columns: None };
+    assert!(holds_laws(&plan(false), &plan(false), &plan(true)));
+    let cache = |sql: &str| {
+        let mut cache = StatementCache::new(1);
+        cache.plan(sql, &[]);
+        cache
+    };
+    assert!(holds_laws(&cache("a"), &cache("a"), &cache("b")));
+}
+
+/// The text of a statement and the data of a COPY may hold values, so no `Debug` shows them.
+fn debug_without_data() {
+    let data = CopyMessage::Data(b"marker\t1\n".to_vec());
+    assert_eq!(format!("{:?}", data), "Data(9 bytes)");
+    let others = [CopyMessage::AsksForData, CopyMessage::SendsData, CopyMessage::Done];
+    assert_eq!(format!("{:?}", others), "[AsksForData, SendsData, Done]");
+
+    let mut cache = StatementCache::new(2);
+    let sql = "SELECT 'marker'";
+    let name = cache.plan(sql, &[Value::from("marker")]).name;
+    cache.describe(&name, &[column("it", DataType::TEXT)]);
+    for shown in [format!("{:?} {:#?}", cache, cache), format!("{:?}", cache.plan(sql, &[Value::from("marker")]))] {
+        assert!(shown.contains("s1") && !shown.contains("marker"), "{}", shown);
+    }
+}
+
 fn lawful_errors() {
+    assert!(holds_laws(&AfterError::GoesOn, &AfterError::GoesOn, &AfterError::MayRunAgain));
+    assert!(holds_laws(&AfterError::MayRunAgain, &AfterError::MayRunAgain, &AfterError::HasEnded));
     assert!(holds_laws(&ColumnError::Missing, &ColumnError::Missing, &ColumnError::Null { column: 0 }));
     assert!(holds_laws(&UrlError::Scheme, &UrlError::Scheme, &UrlError::NoUser));
     assert!(holds_laws(&ChannelError::Empty, &ChannelError::Empty, &ChannelError::ZeroByte));
@@ -130,8 +162,8 @@ fn errors_of_the_server() {
     assert_eq!(server_error("42601").to_string(), "the server answered ERROR with the SQLSTATE 42601");
 
     let error = Error::Server(telling_error());
-    let refused = ConnectError::Refused(telling_error());
-    let nested = Error::from(ConnectError::Refused(telling_error()));
+    let refused = OpenError::Refused(telling_error());
+    let nested = Error::from(OpenError::Refused(telling_error()));
     for text in [
         format!("{} {:?} {:#?}", error, error, error),
         format!("{} {:?} {:#?}", refused, refused, refused),

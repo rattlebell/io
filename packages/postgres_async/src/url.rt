@@ -16,6 +16,27 @@ const DEFAULT_HOST: &str = "localhost";
 /// The value of `sslrootcert` that names no file but the store of the machine.
 const SYSTEM_ROOTS: &str = "system";
 
+/// What the parameters of a URL say about TLS, which holds together only once all of them are read.
+#[derive(Default)]
+struct TlsParameters {
+    /// The mode that `sslmode` or `ssl` names.
+    mode: Option<TlsMode>,
+    /// Where the value `system` of `sslrootcert` stands.
+    system_roots: Option<usize>,
+}
+
+impl TlsParameters {
+    /// The mode they come to. As in libpq, whoever names the store of the machine wants the certificate checked against
+    /// it, so a mode that goes on without that is a contradiction.
+    fn decide_mode(&self) -> Result<TlsMode, UrlError> {
+        match (self.mode, self.system_roots) {
+            (None | Some(TlsMode::Require), Some(_)) => Ok(TlsMode::Require),
+            (Some(_), Some(offset)) => Err(UrlError::Value { offset }),
+            (mode, None) => Ok(mode.unwrap_or_default()),
+        }
+    }
+}
+
 /// A piece of the URL with its escapes undone, and where it stands.
 struct Piece {
     bytes: Vec<u8>,
@@ -52,6 +73,9 @@ impl Config {
     /// `port`, `dbname`, `user`, `password`, `connect_timeout` in seconds (0 for ever), `application_name`, `options`,
     /// `sslmode`, `ssl=true` for `sslmode=require`, `sslrootcert` with a path or `system`, and `channel_binding` with
     /// `disable` or `prefer`, since this package binds no channel. Any other is an error, as in libpq.
+    ///
+    /// `sslrootcert=system` without a mode sets `TlsMode::Require`, and is an error beside a weaker one, wherever it
+    /// stands.
     ///
     /// Where the URL names no host, it is `localhost`. The user has to stand there: neither the environment nor the
     /// password file of libpq is read.
@@ -104,18 +128,20 @@ impl Config {
 
     fn read_query(&mut self, query: &str, start: usize) -> Result<(), UrlError> {
         let mut offset = start;
+        let mut tls = TlsParameters::default();
         for pair in query.split('&') {
             if !pair.is_empty() {
                 let (name, value) = pair.split_once('=').ok_or(UrlError::Syntax { offset })?;
                 let value = Piece::read(value, offset + name.len() + 1)?;
-                self.read_parameter(Piece::read(name, offset)?, value)?;
+                self.read_parameter(Piece::read(name, offset)?, value, &mut tls)?;
             }
             offset += pair.len() + 1;
         }
+        self.tls_mode = tls.decide_mode()?;
         Ok(())
     }
 
-    fn read_parameter(&mut self, name: Piece, value: Piece) -> Result<(), UrlError> {
+    fn read_parameter(&mut self, name: Piece, value: Piece, tls: &mut TlsParameters) -> Result<(), UrlError> {
         let offset = value.offset;
         let unsupported = UrlError::Value { offset };
         match name.bytes.as_slice() {
@@ -131,18 +157,18 @@ impl Config {
                     seconds => Duration::from_secs(u64::from(seconds)),
                 };
             }
-            b"application_name" => self.set_parameter("application_name", value)?,
-            b"options" => self.set_parameter("options", value)?,
+            // The server takes these under the names they have here.
+            b"application_name" | b"options" => self.parameters.push((name.into_text()?, value.into_text()?)),
             b"sslmode" => {
-                self.tls_mode = match value.bytes.as_slice() {
+                tls.mode = Some(match value.bytes.as_slice() {
                     b"disable" => TlsMode::Disable,
                     b"allow" => TlsMode::Allow,
                     b"prefer" => TlsMode::Prefer,
                     b"require" | b"verify-ca" | b"verify-full" => TlsMode::Require,
                     _ => return Err(unsupported),
-                };
+                });
             }
-            b"ssl" if value.bytes == b"true" => self.tls_mode = TlsMode::Require,
+            b"ssl" if value.bytes == b"true" => tls.mode = Some(TlsMode::Require),
             b"ssl" => return Err(unsupported),
             b"sslrootcert" => {
                 self.roots = match value.into_text()? {
@@ -150,6 +176,7 @@ impl Config {
                     path if path == SYSTEM_ROOTS => RootsSource::System,
                     path => RootsSource::File(path),
                 };
+                tls.system_roots = (self.roots == RootsSource::System).then_some(offset);
             }
             b"channel_binding" if matches!(value.bytes.as_slice(), b"disable" | b"prefer") => {}
             b"channel_binding" => return Err(unsupported),
@@ -161,11 +188,6 @@ impl Config {
     /// An empty password is none, as in libpq.
     fn set_password(&mut self, password: Piece) {
         self.password = Some(password.bytes).filter(|bytes| !bytes.is_empty());
-    }
-
-    fn set_parameter(&mut self, name: &str, value: Piece) -> Result<(), UrlError> {
-        self.parameters.push((name.to_string(), value.into_text()?));
-        Ok(())
     }
 }
 

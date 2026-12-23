@@ -3,15 +3,16 @@
 
 use std::time::{Duration, Instant};
 
-use beasync::{join, join_all, race, Either, Handle};
+use beasync::{join, join_all, Handle};
 use rattlebell__postgres_async::{
-    Config, ConnectError, Connection, ConnectionError, Error, RootsSource, TlsAnswerError, TlsMode,
+    Config, Connection, ConnectionError, Error, OpenError, TlsAnswerError, TlsMode,
 };
-use rattlebell__tls_async::pem::parse_roots;
 
-use super::messages::{authentication, cancel_key, failure_saying, notice, ready, setting, IDLE};
-use super::script::{expect_own_answer, plain_config, Host, Peer, Reach, END, ROOMY};
-use crate::runtime::{poll_once, run_on_runtime};
+use super::script::{beside, expect_own_answer, plain_config, Host, Peer, Reach, END};
+use crate::memory::ROOMY;
+use crate::postgres_async::harness::trusting;
+use crate::postgres_async::messages::{authentication, cancel_key, failure_saying, notice, ready, setting, IDLE};
+use crate::runtime::{poll_once, run_on_runtime, short_deadline, until_ready};
 use crate::tls_async::certificates::ROOT;
 use crate::tls_async::server::Script;
 
@@ -29,6 +30,7 @@ pub fn run() {
     run_on_runtime(no_tls_at_the_server);
     run_on_runtime(answer_injected_before_tls);
     run_on_runtime(broken_tls);
+    run_on_runtime(login_refused_within_tls);
     run_on_runtime(both_ways_refused);
     run_on_runtime(no_answer_to_the_request_for_tls);
     run_on_runtime(password_in_clear_text);
@@ -45,26 +47,26 @@ pub fn run() {
 pub fn config(tls_mode: TlsMode) -> Config {
     let mut config = plain_config();
     config.tls_mode = tls_mode;
-    config.roots = RootsSource::Anchors(parse_roots(ROOT.as_bytes()).anchors);
+    config.roots = trusting(ROOT);
     config
 }
 
 /// Why `result` is no connection. Neither form of the error shows the password.
-fn failure_of(result: Result<Connection, ConnectError>) -> ConnectError {
+fn failure_of(result: Result<Connection, OpenError>) -> OpenError {
     let Err(failure) = result else { panic!("the login held") };
     assert!(!format!("{} {:?}", failure, failure).contains(PASSWORD));
-    let failure = Error::Connect(failure);
+    let failure = Error::Open(failure);
     assert!(!format!("{} {:?}", failure, failure).contains(PASSWORD));
     match failure {
-        Error::Connect(failure) => failure,
+        Error::Open(failure) => failure,
         other => panic!("{}", other),
     }
 }
 
 /// The SQLSTATE by which the server refused the login.
-fn code_of(failure: ConnectError) -> String {
+fn code_of(failure: OpenError) -> String {
     match failure {
-        ConnectError::Refused(error) => error.diagnostic.code.as_str().to_string(),
+        OpenError::Refused(error) => error.diagnostic.code.as_str().to_string(),
         other => panic!("{}", other),
     }
 }
@@ -81,32 +83,37 @@ pub async fn within_tls(host: &Host) -> Peer {
     asked_for_tls(host).await.turn_on_tls(Script::default()).await.ok().unwrap()
 }
 
+/// The next dial, logged in by trust within TLS.
+pub async fn greeted_within_tls(host: &Host) -> Peer {
+    let mut peer = within_tls(host).await;
+    peer.greet().await;
+    peer
+}
+
 /// The next dial, whose handshake fails.
 async fn break_tls(host: &Host) {
     assert!(asked_for_tls(host).await.turn_on_tls(BROKEN).await.is_err());
 }
 
-/// The next dial, whose login the server refuses with `code`, and with the password in the text of it.
+/// Refuses the login of `peer` with `code`, and with the password in the text of it.
+async fn refuse(peer: &mut Peer, code: &str) {
+    peer.answers(&["Startup tester"], &failure_saying("FATAL", code, PASSWORD)).await;
+}
+
+/// The next dial, whose login the server refuses with `code`.
 async fn refuse_login(host: &Host, code: &str) {
-    let mut peer = host.dialled().await;
-    peer.hears(&["Startup tester"]).await;
-    peer.says(&failure_saying("FATAL", code, PASSWORD)).await;
+    refuse(&mut host.dialled().await, code).await;
 }
 
 async fn session_within_tls(handle: Handle) {
     for tls_mode in [TlsMode::Prefer, TlsMode::Require] {
         for capacity in [1, ROOMY] {
             let host = Host::new(&handle, capacity, config(tls_mode));
-            let greeting = async {
-                let mut peer = within_tls(&host).await;
-                peer.greet().await;
-                peer
-            };
-            let (connection, mut peer) = join(host.database.connect(), greeting).await;
+            let (connection, mut peer) = join(host.database.connect(), greeted_within_tls(&host)).await;
             let mut connection = connection.unwrap();
             assert!(connection.is_encrypted());
             expect_own_answer(&mut connection, &mut peer).await;
-            join(connection.close(), peer.hears(&["Terminate", END])).await;
+            beside(connection.close(), peer.hears(&["Terminate", END])).await;
         }
     }
 }
@@ -131,8 +138,8 @@ async fn no_tls_at_the_server(handle: Handle) {
         peer.says(b"N").await;
         peer.hears(&[END]).await;
     };
-    let (connection, ()) = join(host.database.connect(), refusing).await;
-    assert!(matches!(failure_of(connection), ConnectError::NoTls));
+    let connection = beside(host.database.connect(), refusing).await;
+    assert!(matches!(failure_of(connection), OpenError::NoTls));
     assert!(host.is_left_alone());
 }
 
@@ -147,8 +154,8 @@ async fn answer_injected_before_tls(handle: Handle) {
                 peer.says(&[&answer[..], &injected].concat()).await;
                 assert_eq!(peer.hear_rest().await, b"");
             };
-            let (connection, ()) = join(host.database.connect(), injecting).await;
-            assert!(matches!(failure_of(connection), ConnectError::TlsAnswer(TlsAnswerError::ExtraBytes)));
+            let connection = beside(host.database.connect(), injecting).await;
+            assert!(matches!(failure_of(connection), OpenError::TlsAnswer(TlsAnswerError::ExtraBytes)));
             assert!(host.is_left_alone());
         }
     }
@@ -161,8 +168,8 @@ async fn answer_injected_before_tls(handle: Handle) {
         peer.says(&injected).await;
         peer.hear_rest().await;
     };
-    let (connection, ()) = join(host.database.connect(), injecting).await;
-    assert!(matches!(failure_of(connection), ConnectError::Tls(_)));
+    let connection = beside(host.database.connect(), injecting).await;
+    assert!(matches!(failure_of(connection), OpenError::Tls(_)));
 }
 
 async fn broken_tls(handle: Handle) {
@@ -177,8 +184,35 @@ async fn broken_tls(handle: Handle) {
     expect_own_answer(&mut connection, &mut peer).await;
 
     let host = Host::new(&handle, ROOMY, config(TlsMode::Require));
-    let (connection, ()) = join(host.database.connect(), break_tls(&host)).await;
-    assert!(matches!(failure_of(connection), ConnectError::Tls(_)));
+    let connection = beside(host.database.connect(), break_tls(&host)).await;
+    assert!(matches!(failure_of(connection), OpenError::Tls(_)));
+    assert!(host.is_left_alone());
+}
+
+/// `Prefer` goes the other way where the server refuses the way of the login, and only where it has not gone it yet.
+async fn login_refused_within_tls(handle: Handle) {
+    let host = Host::new(&handle, ROOMY, config(TlsMode::Prefer));
+    let refusing = async {
+        refuse(&mut within_tls(&host).await, "28000").await;
+        host.greeted().await
+    };
+    let (connection, mut peer) = join(host.database.connect(), refusing).await;
+    let mut connection = connection.unwrap();
+    assert!(!connection.is_encrypted());
+    expect_own_answer(&mut connection, &mut peer).await;
+
+    // No other way makes a wrong password right.
+    let refusing = async { refuse(&mut within_tls(&host).await, "28P01").await };
+    assert_eq!(code_of(failure_of(beside(host.database.connect(), refusing).await)), "28P01");
+    assert!(host.is_left_alone());
+
+    // This login was a plain one already, since the server has no TLS.
+    let refusing = async {
+        let mut peer = asked_for_tls(&host).await;
+        peer.says(b"N").await;
+        refuse(&mut peer, "28000").await;
+    };
+    assert_eq!(code_of(failure_of(beside(host.database.connect(), refusing).await)), "28000");
     assert!(host.is_left_alone());
 }
 
@@ -191,9 +225,8 @@ async fn both_ways_refused(handle: Handle) {
             break_tls(&host).await;
             refuse_login(&host, code).await;
         };
-        let (connection, ()) = join(host.database.connect(), refusing).await;
-        match failure_of(connection) {
-            ConnectError::Tls(_) => assert!(is_first_told),
+        match failure_of(beside(host.database.connect(), refusing).await) {
+            OpenError::Tls(_) => assert!(is_first_told),
             failure => assert_eq!((code_of(failure).as_str(), is_first_told), (code, false)),
         }
         assert!(host.is_left_alone());
@@ -205,9 +238,9 @@ async fn both_ways_refused(handle: Handle) {
         refuse_login(&host, "28000").await;
         asked_for_tls(&host).await.says(b"N").await;
     };
-    let (connection, ()) = join(host.database.connect(), refusing).await;
+    let connection = beside(host.database.connect(), refusing).await;
     assert_eq!(code_of(failure_of(connection)), "28000");
-    let (connection, ()) = join(host.database.connect(), refuse_login(&host, "28P01")).await;
+    let connection = beside(host.database.connect(), refuse_login(&host, "28P01")).await;
     assert_eq!(code_of(failure_of(connection)), "28P01");
     assert!(host.is_left_alone());
 }
@@ -223,9 +256,8 @@ async fn no_answer_to_the_request_for_tls(handle: Handle) {
             peer.says(answer).await;
             peer.hears(&[END]).await;
         };
-        let (connection, ()) = join(host.database.connect(), answering).await;
-        match failure_of(connection) {
-            ConnectError::TlsAnswer(error) => assert_eq!(error, expected),
+        match failure_of(beside(host.database.connect(), answering).await) {
+            OpenError::TlsAnswer(error) => assert_eq!(error, expected),
             other => panic!("{}", other),
         }
         assert!(host.is_left_alone());
@@ -245,21 +277,20 @@ async fn password_in_clear_text(handle: Handle) {
         let asking = async {
             let mut peer =
                 if tls_mode == TlsMode::Require { within_tls(&host).await } else { host.dialled().await };
-            peer.hears(&["Startup tester"]).await;
-            peer.says(&authentication(CLEAR_TEXT)).await;
+            peer.answers(&["Startup tester"], &authentication(CLEAR_TEXT)).await;
             if is_sent {
-                peer.hears(&[format!("Password {}", PASSWORD)]).await;
-                peer.says(&[authentication(0), ready(IDLE)].concat()).await;
+                let welcome = [authentication(0), ready(IDLE)].concat();
+                peer.answers(&[format!("Password {}", PASSWORD)], &welcome).await;
             } else {
                 assert_eq!(peer.hear_rest().await, b"");
             }
         };
-        let (connection, ()) = join(host.database.connect(), asking).await;
+        let connection = beside(host.database.connect(), asking).await;
         if is_sent {
             // A server that gives no key can not be asked to cancel.
             assert!(connection.unwrap().cancel_request().is_none());
         } else {
-            assert!(matches!(failure_of(connection), ConnectError::Ended(ConnectionError::Authentication(_))));
+            assert!(matches!(failure_of(connection), OpenError::Ended(ConnectionError::Authentication(_))));
         }
     }
 }
@@ -270,7 +301,7 @@ async fn login_without_a_proof(handle: Handle) {
     config.password = Some(PASSWORD.as_bytes().to_vec());
     let host = Host::new(&handle, ROOMY, config);
     let (connection, _) = join(host.database.connect(), host.greeted()).await;
-    assert!(matches!(failure_of(connection), ConnectError::Ended(ConnectionError::Authentication(_))));
+    assert!(matches!(failure_of(connection), OpenError::Ended(ConnectionError::Authentication(_))));
 }
 
 /// How many steps `go_along` knows.
@@ -291,7 +322,7 @@ async fn go_along(host: &Host, step: usize) -> Peer {
 
 fn impatient(tls_mode: TlsMode) -> Config {
     let mut config = config(tls_mode);
-    config.deadlines.connect = Duration::from_millis(150);
+    config.deadlines.connect = short_deadline();
     config
 }
 
@@ -302,8 +333,8 @@ async fn silence_at_each_step(handle: Handle) {
         async move {
             let start = Instant::now();
             let (connection, mut peer) = join(host.database.connect(), go_along(&host, step)).await;
-            assert!(matches!(failure_of(connection), ConnectError::TimedOut), "at the step {}", step);
-            assert!(start.elapsed() >= Duration::from_millis(150));
+            assert!(matches!(failure_of(connection), OpenError::TimedOut), "at the step {}", step);
+            assert!(start.elapsed() >= short_deadline());
             // Nothing of the attempt is left behind.
             peer.hear_rest().await;
             assert!(host.is_left_alone());
@@ -328,13 +359,13 @@ async fn silence_below_the_login(handle: Handle) {
                 peer.says(b"S").await;
                 peer.hear_rest().await;
             };
-            join(host.database.connect(), accepting).await.0
+            beside(host.database.connect(), accepting).await
         }
     });
     let ended = join(join_all(in_the_dial.collect()), join_all(in_the_handshake.collect())).await;
     for connection in ended.0.into_iter().chain(ended.1) {
         match failure_of(connection) {
-            ConnectError::TimedOut => {}
+            OpenError::TimedOut => {}
             other => panic!("{:?}", other),
         }
     }
@@ -344,8 +375,8 @@ async fn end_at_each_step(handle: Handle) {
     let host = Host::new(&handle, ROOMY, config(TlsMode::Prefer));
     for step in 0..STEPS {
         let ending = async { drop(go_along(&host, step).await) };
-        let (connection, ()) = join(host.database.connect(), ending).await;
-        assert!(matches!(failure_of(connection), ConnectError::Socket(_)), "at the step {}", step);
+        let connection = beside(host.database.connect(), ending).await;
+        assert!(matches!(failure_of(connection), OpenError::Socket(_)), "at the step {}", step);
         assert!(host.is_left_alone());
     }
 }
@@ -364,8 +395,8 @@ async fn login_without_an_end(handle: Handle) {
             // On a thread of its own, so that there is always more.
             handle.spawn(async move { peer.says_without_end(&endless).await }).await.unwrap();
         };
-        let (connection, ()) = join(host.database.connect(), talking).await;
-        assert!(matches!(failure_of(connection), ConnectError::TimedOut));
+        let connection = beside(host.database.connect(), talking).await;
+        assert!(matches!(failure_of(connection), OpenError::TimedOut));
     }
     // A message that is longer than the limit is refused by its head.
     let talking = async {
@@ -374,16 +405,16 @@ async fn login_without_an_end(handle: Handle) {
         peer
     };
     let (connection, _peer) = join(host.database.connect(), talking).await;
-    assert!(matches!(failure_of(connection), ConnectError::Ended(ConnectionError::Protocol(_))));
+    assert!(matches!(failure_of(connection), OpenError::Ended(ConnectionError::Protocol(_))));
 }
 
 async fn login_with_talk_in_between(handle: Handle) {
     let host = Host::new(&handle, 1, plain_config());
+    let version = setting("server_version", "17.0");
+    let welcome = [notice(), authentication(0), version, cancel_key(), notice(), ready(IDLE)].concat();
     let greeting = async {
         let mut peer = host.dialled().await;
-        peer.hears(&["Startup tester"]).await;
-        let version = setting("server_version", "17.0");
-        peer.says(&[notice(), authentication(0), version, cancel_key(), notice(), ready(IDLE)].concat()).await;
+        peer.answers(&["Startup tester"], &welcome).await;
         peer
     };
     let (connection, mut peer) = join(host.database.connect(), greeting).await;
@@ -395,10 +426,7 @@ async fn dropped_at_each_step(handle: Handle) {
     let host = Host::new(&handle, ROOMY, config(TlsMode::Prefer));
     for step in 0..STEPS {
         let mut connecting = Box::pin(host.database.connect());
-        let mut peer = match race(&mut connecting, go_along(&host, step)).await {
-            Either::First(_) => panic!("the login ended early"),
-            Either::Second(peer) => peer,
-        };
+        let mut peer = until_ready(&mut connecting, go_along(&host, step)).await;
         assert!(poll_once(&mut connecting).await.is_none());
         drop(connecting);
         peer.hear_rest().await;

@@ -9,25 +9,19 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 
 use beasync::sync::channel::{channel, Receiver, Sender};
-use beasync::{join, race, Either, Handle};
-use rattlebell__net_async::{write_all, Connector, Socket};
+use beasync::{join, Handle};
+use rattlebell__net_async::{write_all, Connector};
 use rattlebell__postgres_async::{Config, Connection, Database, TlsMode};
 
-use super::messages::{authentication, cancel_key, first_answer, ready, IDLE};
 use crate::memory::{pair, MemorySocket};
-use crate::runtime::{poll_once, within_patience};
+use crate::postgres_async::harness::ask;
+use crate::postgres_async::messages::{authentication, cancel_key, first_answer, ready, IDLE};
+use crate::postgres_async::requests::{describe_message, first_use, take_message, take_opening};
+use crate::runtime::{poll_once, read_more, until_ready};
 use crate::tls_async::server::{Refusal, Script, Server, APPLICATION_DATA};
-
-/// Room for all that a test says, so that no side waits for the other to read.
-pub const ROOMY: usize = 1 << 16;
 
 /// What the client hears no more of: the line for the end of the connection.
 pub const END: &str = "End";
-
-/// The version 3.0 of the protocol, and the numbers that stand in its place for the two other first messages.
-const PROTOCOL_VERSION: u32 = 3 << 16;
-const TLS_REQUEST: u32 = 80_877_103;
-const CANCEL_REQUEST: u32 = 80_877_102;
 
 /// A login by trust without TLS, at a server that keeps no prepared statement, so each statement goes by the unnamed
 /// one and all its messages.
@@ -98,7 +92,7 @@ impl Host {
 
     /// The server side of the next connection.
     pub async fn dialled(&self) -> Peer {
-        let (address, socket) = within_patience(&self.handle, "a dial", self.dials.recv()).await.unwrap();
+        let (address, socket) = self.dials.recv().await.unwrap();
         Peer { address, handle: self.handle.clone(), line: Line::Plain(socket), unread: Vec::new(), is_greeted: false }
     }
 
@@ -130,6 +124,7 @@ pub async fn connected(handle: &Handle, capacity: usize) -> (Connection, Peer) {
 pub struct Peer {
     /// Where the client dialled.
     pub address: SocketAddr,
+    /// For `read_more`.
     handle: Handle,
     line: Line,
     /// What came of the next message.
@@ -143,41 +138,32 @@ enum Line {
     Tls(Server),
 }
 
-impl Line {
-    /// Appends what comes next to `unread`, and gives whether anything came before the end. A call that is dropped
-    /// loses nothing.
-    async fn read(&mut self, unread: &mut Vec<u8>) -> bool {
-        match self {
-            Line::Plain(socket) => {
-                let mut buffer = [0; 4096];
-                let count = socket.read(&mut buffer).await.unwrap();
-                unread.extend_from_slice(&buffer[..count]);
-                count > 0
-            }
-            Line::Tls(server) => match server.reader.next().await {
-                Some((APPLICATION_DATA, data)) => {
-                    unread.extend(data);
-                    true
-                }
-                _ => false,
-            },
-        }
-    }
-}
-
 impl Peer {
     /// Takes the startup message and lets the client in by trust.
     pub async fn greet(&mut self) {
-        self.hears(&["Startup tester"]).await;
-        self.says(&[authentication(0), cancel_key(), ready(IDLE)].concat()).await;
+        self.answers(&["Startup tester"], &[authentication(0), cancel_key(), ready(IDLE)].concat()).await;
     }
 
     /// Accepts the TLS request it has heard, and shakes hands as `script` says.
     pub async fn turn_on_tls(self, script: Script) -> Result<Peer, Refusal> {
         self.says_raw(b"S").await;
         let Line::Plain(socket) = self.line else { panic!("TLS within TLS") };
-        let server = within_patience(&self.handle, "the end of a handshake", Server::accept(socket, script)).await?;
-        Ok(Peer { line: Line::Tls(server), ..self })
+        Ok(Peer { line: Line::Tls(Server::accept(socket, script).await?), ..self })
+    }
+
+    /// Appends what comes next to `unread`, and gives whether anything came before the end. A call that is dropped
+    /// loses nothing.
+    async fn read(&mut self) -> bool {
+        match &mut self.line {
+            Line::Plain(socket) => read_more(&self.handle, socket, &mut self.unread).await.unwrap() > 0,
+            Line::Tls(server) => match server.reader.next().await {
+                Some((APPLICATION_DATA, data)) => {
+                    self.unread.extend(data);
+                    true
+                }
+                _ => false,
+            },
+        }
     }
 
     /// The next message of the client as a line, or `END`. A call that is dropped loses nothing.
@@ -186,8 +172,7 @@ impl Peer {
             if let Some(line) = self.take_line() {
                 return line;
             }
-            let reading = self.line.read(&mut self.unread);
-            if !within_patience(&self.handle, "a message or the end", reading).await {
+            if !self.read().await {
                 return END.to_string();
             }
         }
@@ -207,6 +192,20 @@ impl Peer {
         }
     }
 
+    /// Hears `asked` next, and says `answer` to it.
+    pub async fn answers<L: AsRef<str>>(&mut self, asked: &[L], answer: &[u8]) {
+        self.hears(asked).await;
+        self.says(answer).await;
+    }
+
+    /// Says the rest of an answer, and where the client owes something for it, hears that and says the receipt.
+    pub async fn is_paid(&mut self, rest: &[u8], owed: Option<(&str, Vec<u8>)>) {
+        self.says(rest).await;
+        if let Some((debt, receipt)) = owed {
+            self.answers(&[debt], &receipt).await;
+        }
+    }
+
     async fn says_raw(&self, bytes: &[u8]) {
         assert!(self.tries_to_say(bytes).await, "the client is gone");
     }
@@ -214,7 +213,7 @@ impl Peer {
     /// Says `bytes` without TLS, and gives whether the client still stands.
     pub async fn tries_to_say(&self, bytes: &[u8]) -> bool {
         let Line::Plain(socket) = &self.line else { panic!("only for a plain connection") };
-        within_patience(&self.handle, "room to say something", write_all(socket, bytes)).await.is_ok()
+        write_all(socket, bytes).await.is_ok()
     }
 
     /// Says `bytes` again and again until the client is gone.
@@ -224,107 +223,86 @@ impl Peer {
 
     /// Waits until the client sends something that is no message, such as its part of a handshake.
     pub async fn pass_over_some(&mut self) {
-        assert!(within_patience(&self.handle, "some bytes", self.line.read(&mut self.unread)).await);
+        assert!(self.read().await);
         self.unread.clear();
     }
 
     /// All that the client still sends, up to its end, as bytes.
     pub async fn hear_rest(&mut self) -> Vec<u8> {
-        while within_patience(&self.handle, "the end", self.line.read(&mut self.unread)).await {}
+        while self.read().await {}
         std::mem::take(&mut self.unread)
     }
 
     fn take_line(&mut self) -> Option<String> {
-        let tag_length = usize::from(self.is_greeted);
-        let length = self.unread.get(tag_length..tag_length + 4)?;
-        let whole = tag_length + u32::from_be_bytes(length.try_into().unwrap()) as usize;
-        if self.unread.len() < whole {
-            return None;
-        }
-        let read: Vec<u8> = self.unread.drain(..whole).collect();
-        let body = &read[tag_length + 4..];
         if self.is_greeted {
-            return Some(describe_message(read[0], body));
+            return take_message(&mut self.unread).map(|(tag, body)| describe_message(tag, &body));
         }
-        let (kind, rest) = body.split_at(4);
-        Some(match u32::from_be_bytes(kind.try_into().unwrap()) {
-            PROTOCOL_VERSION => {
-                self.is_greeted = true;
-                format!("Startup {}", texts(rest)[1])
-            }
-            TLS_REQUEST => String::from("TlsRequest"),
-            CANCEL_REQUEST => format!("Cancel {:?}", rest),
-            other => panic!("a first message of the kind {}", other),
-        })
+        let line = take_opening(&mut self.unread)?;
+        self.is_greeted = line.starts_with("Startup ");
+        Some(line)
     }
 }
 
-/// The texts of a body, each of which a zero byte ends.
-fn texts(body: &[u8]) -> Vec<String> {
-    body.split(|byte| *byte == 0).map(|text| String::from_utf8_lossy(text).into_owned()).collect()
+/// Runs `call` beside `answering`, and gives what it gave.
+///
+/// The output is a parameter of its own, here and in what rests on it, since the verified build does not take a `join`
+/// around a call whose output borrows, such as a transaction.
+pub async fn beside<T, F: Future<Output = T>, G: Future<Output = ()>>(call: F, answering: G) -> T {
+    join(call, answering).await.0
 }
 
-/// A message as a line. The unnamed statement is `-`.
-fn describe_message(tag: u8, body: &[u8]) -> String {
-    let texts = texts(body);
-    let named = |name: &str| if name.is_empty() { String::from("-") } else { name.to_string() };
-    match tag {
-        b'P' => format!("Parse {} {}", named(&texts[0]), texts[1]),
-        // The name of the portal comes first.
-        b'B' => format!("Bind {}", named(&texts[1])),
-        // The byte that says that a statement is meant stands before its name.
-        b'D' => format!("Describe {}", named(&texts[0][1..])),
-        b'C' => format!("Close {}", named(&texts[0][1..])),
-        // The portal is the unnamed one, and the most rows follow.
-        b'E' => format!("Execute {}", u32::from_be_bytes(body[1..].try_into().unwrap())),
-        b'S' => String::from("Sync"),
-        b'H' => String::from("Flush"),
-        b'Q' => format!("Query {}", texts[0]),
-        b'd' => format!("CopyData {}", String::from_utf8_lossy(body)),
-        b'c' => String::from("CopyDone"),
-        b'f' => String::from("CopyFail"),
-        b'p' => format!("Password {}", texts[0]),
-        b'X' => String::from("Terminate"),
-        other => panic!("a message with the tag {:?}", other as char),
-    }
-}
-
-/// The messages of `sql` where it is prepared and runs to its last row.
-pub fn first_use(sql: &str) -> Vec<String> {
-    let parse = format!("Parse - {}", sql);
-    vec![parse, "Describe -".into(), "Bind -".into(), "Execute 0".into(), "Sync".into()]
-}
-
-/// Asks a question that has nothing to do with what was before, and checks that its answer comes, and that the server
-/// heard nothing before it but what the test has taken.
-pub async fn expect_own_answer(connection: &mut Connection, peer: &mut Peer) {
-    let answering = async {
-        peer.hears(&first_use("SELECT 'own'")).await;
-        peer.says(&first_answer("own")).await;
-    };
-    let (answer, ()) = join(ask(connection, "SELECT 'own'"), answering).await;
-    assert_eq!(answer, "own");
-}
-
-/// The one value of the one row that `sql` answers.
-pub async fn ask(connection: &mut Connection, sql: &str) -> String {
-    let rows = connection.query(sql, &[]).await.unwrap();
-    assert_eq!(rows.len(), 1);
-    rows[0].get_at(0).unwrap()
+/// What `call` gives where the server hears it as `asked` and says `answer`.
+pub async fn answered<T, F: Future<Output = T>, L: AsRef<str>>(
+    peer: &mut Peer,
+    call: F,
+    asked: &[L],
+    answer: &[u8],
+) -> T {
+    beside(call, peer.answers(asked, answer)).await
 }
 
 /// Makes `call` until the server has heard it as `asked`, says `answer`, which may be a part of one, lets the call take
 /// it, and drops the call, or what it gave.
-pub async fn cut_off<F: Future, L: AsRef<str>>(peer: &mut Peer, call: F, asked: &[L], answer: &[u8]) {
+pub async fn cut_off<T, F: Future<Output = T>, L: AsRef<str>>(peer: &mut Peer, call: F, asked: &[L], answer: &[u8]) {
     let mut call = pin!(call);
-    match race(&mut call, peer.hears(asked)).await {
-        Either::First(_) => panic!("the call ended without an answer"),
-        Either::Second(()) => peer.says(answer).await,
-    }
+    until_ready(&mut call, peer.hears(asked)).await;
+    peer.says(answer).await;
     // Twice, since a call may let other tasks go first.
     for _ in 0..2 {
         if poll_once(&mut call).await.is_some() {
             break;
         }
     }
+}
+
+/// Says `bytes` one by one, and gives what came of `try_next` behind them, which makes a call, polls it a single time,
+/// and drops it.
+///
+/// It is a closure over `poll_now`, since the language has none whose future borrows from it.
+pub async fn drip<T>(peer: &mut Peer, bytes: &[u8], mut try_next: impl FnMut() -> Option<T>) -> Vec<T> {
+    let mut came = Vec::new();
+    for byte in bytes {
+        peer.says(&[*byte]).await;
+        // One poll more than a byte needs, since a call may let other tasks go first.
+        for _ in 0..2 {
+            came.extend(try_next());
+        }
+    }
+    came
+}
+
+/// Lets the server say the rest of the answer to a call that was dropped, checks that it hears what is owed, and that
+/// the next call gets its own answer.
+pub async fn recover(connection: &mut Connection, peer: &mut Peer, rest: &[u8], owed: Option<(&str, Vec<u8>)>) {
+    let paying = async {
+        peer.is_paid(rest, owed).await;
+        peer.answers(&first_use("-", "SELECT 'own'"), &first_answer("own")).await;
+    };
+    assert_eq!(beside(ask(connection, "SELECT 'own'"), paying).await, "own");
+}
+
+/// Asks a question that has nothing to do with what was before, and checks that its answer comes, and that the server
+/// heard nothing before it but what the test has taken.
+pub async fn expect_own_answer(connection: &mut Connection, peer: &mut Peer) {
+    recover(connection, peer, &[], None).await;
 }

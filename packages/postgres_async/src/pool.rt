@@ -6,13 +6,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use beasync::time::timeout;
-use rattlebell__pool_async::{self as pool_async, ConnectionLifecycle, Limits, Pooled, TakeError};
+use rattlebell__pool_async::{self as pool_async, ConnectionLifecycle, Limits, TakeError};
 use rattlebell__postgres::TransactionStatus;
 
 use crate::connection::Connection;
 use crate::database::Database;
 use crate::dialing::Hidden;
-use crate::error::{ConnectError, Error};
+use crate::error::{Error, OpenError};
 use crate::session::Owed;
 
 /// Takes back what a caller may have changed in the session. The prepared statements stay, which is why this is no
@@ -69,7 +69,7 @@ impl Pool {
     ///
     /// The connection is as new: no transaction is open, and nothing of an earlier caller is left in its session.
     #[unconfined]
-    pub async fn take(&self) -> Result<PooledConnection, TakeError<ConnectError>> {
+    pub async fn take(&self) -> Result<PooledConnection, TakeError<OpenError>> {
         match timeout(self.database.handle(), self.settings.limits.wait, self.take_live()).await {
             Ok(result) => result,
             Err(_) => Err(TakeError::TimedOut),
@@ -84,11 +84,11 @@ impl Pool {
     }
 
     #[unconfined]
-    async fn take_live(&self) -> Result<PooledConnection, TakeError<ConnectError>> {
+    async fn take_live(&self) -> Result<PooledConnection, TakeError<OpenError>> {
         let check_max = Duration::from_secs(CHECK_SECONDS);
         loop {
             let mut lent = self.connections.lend().await?;
-            let kept = lent.kept_mut();
+            let kept = DerefMut::deref_mut(&mut *lent);
             // Until its reset, and for good if this call is dropped here, it goes to no other caller.
             kept.is_clean = false;
             let is_live = kept.idle_since.elapsed() < self.settings.check_after
@@ -108,20 +108,20 @@ impl Pool {
 pub struct PooledConnection {
     database: Database,
     /// Filled until the drop.
-    lent: Option<Box<dyn Lent>>,
+    lent: Option<Lent>,
 }
 
 impl Deref for PooledConnection {
     type Target = Connection;
 
     fn deref(&self) -> &Connection {
-        &self.lent.as_ref().unwrap().kept().connection
+        &Deref::deref(self.lent.as_deref().unwrap()).connection
     }
 }
 
 impl DerefMut for PooledConnection {
     fn deref_mut(&mut self) -> &mut Connection {
-        &mut self.lent.as_mut().unwrap().kept_mut().connection
+        &mut DerefMut::deref_mut(self.lent.as_deref_mut().unwrap()).connection
     }
 }
 
@@ -137,8 +137,8 @@ impl Drop for PooledConnection {
 
 /// Resets the connection, and gives it back with the drop.
 #[unconfined]
-async fn give_back(database: Database, mut lent: Box<dyn Lent>) {
-    let kept = lent.kept_mut();
+async fn give_back(database: Database, mut lent: Lent) {
+    let kept = DerefMut::deref_mut(&mut *lent);
     let resetting = reset(&database, &mut kept.connection);
     let outcome = timeout(database.handle(), Duration::from_secs(RESET_SECONDS), resetting).await;
     kept.is_clean = matches!(outcome, Ok(Ok(())));
@@ -149,6 +149,8 @@ async fn give_back(database: Database, mut lent: Box<dyn Lent>) {
 #[unconfined]
 async fn reset(database: &Database, connection: &mut Connection) -> Result<(), Error> {
     connection.set_call_deadline(database.config().deadlines.call);
+    // A guard that was leaked never took its debt back. What it stood for ends below.
+    connection.debts.clear();
     let grace = Duration::from_millis(GRACE_MILLIS);
     match timeout(database.handle(), grace, connection.wire.settle()).await {
         Ok(settled) => settled?,
@@ -181,10 +183,10 @@ struct Kept {
 
 impl ConnectionLifecycle for Sessions {
     type Connection = Kept;
-    type Error = ConnectError;
+    type Error = OpenError;
 
     #[unconfined]
-    async fn open(&self) -> Result<Kept, ConnectError> {
+    async fn open(&self) -> Result<Kept, OpenError> {
         Ok(Kept { connection: self.database.connect().await?, is_clean: true, idle_since: Instant::now() })
     }
 
@@ -199,28 +201,23 @@ impl ConnectionLifecycle for Sessions {
     }
 }
 
+/// What a pool lends, a `Pooled<Sessions>`, which goes back with the drop. It is hidden for the reason `Lending` names.
+/// The compiler reads no field through such a `dyn`, so its users call `Deref::deref` by name.
+type Lent = Box<dyn DerefMut<Target = Kept> + Send>;
+
 /// The pool of `rattlebell__pool_async`, in a form a `dyn` takes. The verified build takes no type that names it with
 /// its lifecycle, since that has methods that give futures.
 trait Lending: Send + Sync {
     #[unconfined]
-    fn lend(&self) -> Hidden<'_, Result<Box<dyn Lent>, TakeError<ConnectError>>>;
+    fn lend(&self) -> Hidden<'_, Result<Lent, TakeError<OpenError>>>;
 
     #[unconfined]
     fn close(&self) -> Hidden<'_, ()>;
 }
 
-/// What it lends, which goes back with the drop.
-trait Lent: Send {
-    #[unconfined]
-    fn kept(&self) -> &Kept;
-
-    #[unconfined]
-    fn kept_mut(&mut self) -> &mut Kept;
-}
-
 impl Lending for pool_async::Pool<Sessions> {
     #[unconfined]
-    fn lend(&self) -> Hidden<'_, Result<Box<dyn Lent>, TakeError<ConnectError>>> {
+    fn lend(&self) -> Hidden<'_, Result<Lent, TakeError<OpenError>>> {
         Box::pin(lend(self))
     }
 
@@ -231,18 +228,6 @@ impl Lending for pool_async::Pool<Sessions> {
 }
 
 #[unconfined]
-async fn lend(connections: &pool_async::Pool<Sessions>) -> Result<Box<dyn Lent>, TakeError<ConnectError>> {
+async fn lend(connections: &pool_async::Pool<Sessions>) -> Result<Lent, TakeError<OpenError>> {
     Ok(Box::new(connections.take().await?))
-}
-
-impl Lent for Pooled<Sessions> {
-    #[unconfined]
-    fn kept(&self) -> &Kept {
-        self
-    }
-
-    #[unconfined]
-    fn kept_mut(&mut self) -> &mut Kept {
-        self
-    }
 }

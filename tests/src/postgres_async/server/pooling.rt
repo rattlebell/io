@@ -1,15 +1,18 @@
 //! A connection on its way from one caller of a pool to the next: the next one meets nothing of the one before, or gets
 //! another connection.
 
+use std::future::Future;
 use std::time::{Duration, Instant};
 
-use beasync::{join, race, Either, Handle};
+use beasync::{join, Handle};
 use rattlebell__postgres_async::{Config, Pool, PoolLimits, PoolSettings, PooledConnection, TakeError};
 
 use super::dropping::CALLS;
-use super::messages::{done, failure, notification, ready, refused, script_answer, IDLE, KEY, OPEN};
-use super::script::{cut_off, expect_own_answer, first_use, plain_config, Host, Peer, Reach, END, ROOMY};
-use crate::runtime::{poll_once, run_on_runtime, within_patience};
+use super::script::{answered, beside, cut_off, expect_own_answer, plain_config, Host, Peer, Reach, END};
+use crate::memory::ROOMY;
+use crate::postgres_async::messages::{done, failure, notification, ready, refused, script_answer, IDLE, KEY, OPEN};
+use crate::postgres_async::requests::first_use;
+use crate::runtime::{poll_once, run_on_runtime, short_deadline, until_ready};
 
 const RESET: &str = "Query CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; \
     SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES";
@@ -37,38 +40,42 @@ fn pool_of(handle: &Handle, config: Config, check_after: Duration) -> (Host, Poo
     (host, pool)
 }
 
-async fn take(handle: &Handle, pool: &Pool) -> PooledConnection {
-    within_patience(handle, "a connection of the pool", pool.take()).await.unwrap()
+/// What the pool lends while the server does its part, whose output is the peer of that connection.
+async fn take_beside(pool: &Pool, serving: impl Future<Output = Peer>) -> (PooledConnection, Peer) {
+    let (lent, peer) = join(pool.take(), serving).await;
+    (lent.unwrap(), peer)
 }
 
 /// A connection the pool has to open.
-async fn take_new(handle: &Handle, host: &Host, pool: &Pool) -> (PooledConnection, Peer) {
-    join(take(handle, pool), host.greeted()).await
+async fn take_new(host: &Host, pool: &Pool) -> (PooledConnection, Peer) {
+    take_beside(pool, host.greeted()).await
 }
 
 async fn let_reset(peer: &mut Peer) {
-    peer.hears(&[RESET]).await;
-    peer.says(&done("DISCARD SEQUENCES", IDLE)).await;
+    peer.answers(&[RESET], &done("DISCARD SEQUENCES", IDLE)).await;
+}
+
+/// The next connection, which the pool asks once whether it stands before it lends it out.
+async fn checked(host: &Host) -> Peer {
+    let mut peer = host.greeted().await;
+    peer.answers(&["Query "], &ready(IDLE)).await;
+    peer
 }
 
 /// Whatever the caller left open is wound up and paid for, then comes the reset, and then the next caller.
 async fn dropped_with_an_open_call(handle: Handle) {
     let (host, pool) = pool_of(&handle, plain_config(), Duration::MAX);
-    let (mut lent, mut peer) = take_new(&handle, &host, &pool).await;
+    let (mut lent, mut peer) = take_new(&host, &pool).await;
     for call in CALLS {
         let answer = call.answer();
         for cut in [0, 1, answer.len() / 2, answer.len() - 1, answer.len()] {
             cut_off(&mut peer, call.make(&mut lent), &call.asked(), &answer[..cut]).await;
             drop(lent);
             let resetting = async {
-                peer.says(&answer[cut..]).await;
-                if let Some((debt, receipt)) = call.owed(cut) {
-                    peer.hears(&[debt]).await;
-                    peer.says(&receipt).await;
-                }
+                peer.is_paid(&answer[cut..], call.owed(cut)).await;
                 let_reset(&mut peer).await;
             };
-            lent = join(take(&handle, &pool), resetting).await.0;
+            lent = beside(pool.take(), resetting).await.unwrap();
             expect_own_answer(&mut lent, &mut peer).await;
         }
     }
@@ -78,49 +85,43 @@ async fn dropped_with_an_open_call(handle: Handle) {
 /// The server is asked to cancel it, and the answer it still gives reaches nobody.
 async fn statement_that_runs_on(handle: Handle) {
     let (host, pool) = pool_of(&handle, plain_config(), Duration::MAX);
-    let (mut lent, mut peer) = take_new(&handle, &host, &pool).await;
-    cut_off(&mut peer, lent.query("SELECT 'old'", &[]), &first_use("SELECT 'old'"), &[]).await;
+    let (mut lent, mut peer) = take_new(&host, &pool).await;
+    cut_off(&mut peer, lent.query("SELECT 'old'", &[]), &first_use("-", "SELECT 'old'"), &[]).await;
     drop(lent);
     let resetting = async {
         host.dialled().await.hears(&[format!("Cancel {:?}", KEY)]).await;
         peer.says(&refused("57014", IDLE)).await;
         let_reset(&mut peer).await;
     };
-    let (mut lent, ()) = join(take(&handle, &pool), resetting).await;
+    let mut lent = beside(pool.take(), resetting).await.unwrap();
     expect_own_answer(&mut lent, &mut peer).await;
 }
 
 /// The statement runs on for who knows how long, so its connection ends and gives its place to a new one.
 async fn cancel_that_fails(handle: Handle) {
     let (host, pool) = pool_of(&handle, plain_config(), Duration::MAX);
-    let (mut lent, mut peer) = take_new(&handle, &host, &pool).await;
-    cut_off(&mut peer, lent.query("SELECT 'old'", &[]), &first_use("SELECT 'old'"), &[]).await;
+    let (mut lent, mut peer) = take_new(&host, &pool).await;
+    cut_off(&mut peer, lent.query("SELECT 'old'", &[]), &first_use("-", "SELECT 'old'"), &[]).await;
     host.set_reach(Reach::Refused);
     drop(lent);
     peer.hears(&["Terminate", END]).await;
     host.set_reach(Reach::Open);
-    let (mut lent, mut peer) = take_new(&handle, &host, &pool).await;
+    let (mut lent, mut peer) = take_new(&host, &pool).await;
     expect_own_answer(&mut lent, &mut peer).await;
 }
 
 async fn reset_that_fails(handle: Handle) {
-    let (host, pool) = pool_of(&handle, plain_config(), Duration::MAX);
     for refusal in [refused("42501", IDLE), failure("FATAL", "57P01")] {
-        let (lent, mut peer) = take_new(&handle, &host, &pool).await;
+        let (host, pool) = pool_of(&handle, plain_config(), Duration::MAX);
+        let (lent, mut peer) = take_new(&host, &pool).await;
         drop(lent);
         let refusing = async {
-            peer.hears(&[RESET]).await;
-            peer.says(&refusal).await;
+            peer.answers(&[RESET], &refusal).await;
             peer.hear_rest().await;
             host.greeted().await
         };
-        let (mut lent, mut peer) = join(take(&handle, &pool), refusing).await;
+        let (mut lent, mut peer) = take_beside(&pool, refusing).await;
         expect_own_answer(&mut lent, &mut peer).await;
-        drop(lent);
-        // The next round begins with a connection of its own.
-        peer.hears(&[RESET]).await;
-        peer.says(&refused("42501", IDLE)).await;
-        peer.hears(&["Terminate", END]).await;
     }
 }
 
@@ -128,7 +129,7 @@ async fn reset_without_an_answer(handle: Handle) {
     let mut config = plain_config();
     config.deadlines.call = Duration::from_millis(60);
     let (host, pool) = pool_of(&handle, config, Duration::MAX);
-    let (mut lent, mut peer) = take_new(&handle, &host, &pool).await;
+    let (mut lent, mut peer) = take_new(&host, &pool).await;
     // The deadline that the caller chose does not hold for the reset.
     lent.set_call_deadline(Duration::MAX);
     drop(lent);
@@ -137,7 +138,7 @@ async fn reset_without_an_answer(handle: Handle) {
         peer.hears(&[RESET, "Terminate", END]).await;
         host.greeted().await
     };
-    let (mut lent, mut peer) = join(take(&handle, &pool), falling_silent).await;
+    let (mut lent, mut peer) = take_beside(&pool, falling_silent).await;
     // Well below the 5 seconds that a reset has at the most.
     assert!(start.elapsed() < Duration::from_secs(4));
     expect_own_answer(&mut lent, &mut peer).await;
@@ -145,34 +146,29 @@ async fn reset_without_an_answer(handle: Handle) {
 
 async fn transaction_opened_by_hand(handle: Handle) {
     let (host, pool) = pool_of(&handle, plain_config(), Duration::MAX);
-    let (mut lent, mut peer) = take_new(&handle, &host, &pool).await;
+    let (mut lent, mut peer) = take_new(&host, &pool).await;
     for is_rollback_taken in [true, false] {
-        let answering = async {
-            peer.hears(&["Query BEGIN"]).await;
-            peer.says(&done("BEGIN", OPEN)).await;
-        };
-        join(lent.run_script("BEGIN"), answering).await.0.unwrap();
+        answered(&mut peer, lent.run_script("BEGIN"), &["Query BEGIN"], &done("BEGIN", OPEN)).await.unwrap();
         drop(lent);
         peer.hears(&["Query ROLLBACK"]).await;
         if is_rollback_taken {
             peer.says(&done("ROLLBACK", IDLE)).await;
-            lent = join(take(&handle, &pool), let_reset(&mut peer)).await.0;
-            expect_own_answer(&mut lent, &mut peer).await;
+            lent = beside(pool.take(), let_reset(&mut peer)).await.unwrap();
         } else {
             peer.says(&refused("42501", OPEN)).await;
             // No reset and no other caller comes into the transaction.
             assert!(!String::from_utf8_lossy(&peer.hear_rest().await).contains("RESET"));
-            (lent, peer) = take_new(&handle, &host, &pool).await;
-            expect_own_answer(&mut lent, &mut peer).await;
+            (lent, peer) = take_new(&host, &pool).await;
         }
+        expect_own_answer(&mut lent, &mut peer).await;
     }
 }
 
 /// The server says something while the connection lies idle, or ends it. The next caller does not have to learn of it.
 async fn idle_and_not_quiet(handle: Handle) {
-    let (host, pool) = pool_of(&handle, plain_config(), Duration::MAX);
     for said in [Some(failure("FATAL", "57P01")), Some(script_answer("old")), None] {
-        let (lent, mut peer) = take_new(&handle, &host, &pool).await;
+        let (host, pool) = pool_of(&handle, plain_config(), Duration::MAX);
+        let (lent, mut peer) = take_new(&host, &pool).await;
         drop(lent);
         let_reset(&mut peer).await;
         let replacing = async {
@@ -186,28 +182,23 @@ async fn idle_and_not_quiet(handle: Handle) {
             host.greeted().await
         };
         // The server side goes first, so what it does stands when the caller comes.
-        let (mut peer, mut lent) = join(replacing, take(&handle, &pool)).await;
-        expect_own_answer(&mut lent, &mut peer).await;
-        drop(lent);
-        peer.hears(&[RESET]).await;
-        peer.says(&refused("42501", IDLE)).await;
-        peer.hears(&["Terminate", END]).await;
+        let (mut peer, lent) = join(replacing, pool.take()).await;
+        expect_own_answer(&mut lent.unwrap(), &mut peer).await;
     }
 }
 
 /// It comes in the same bytes as the answer to the reset, so the socket is quiet and the session is not.
 async fn talk_behind_the_reset(handle: Handle) {
     let (host, pool) = pool_of(&handle, plain_config(), Duration::MAX);
-    let (mut lent, mut peer) = take_new(&handle, &host, &pool).await;
+    let (mut lent, mut peer) = take_new(&host, &pool).await;
     for said in [failure("FATAL", "57P01"), script_answer("old"), ready(OPEN), notification("channel", "old")] {
         drop(lent);
         let replacing = async {
-            peer.hears(&[RESET]).await;
-            peer.says(&[done("DISCARD SEQUENCES", IDLE), said].concat()).await;
+            peer.answers(&[RESET], &[done("DISCARD SEQUENCES", IDLE), said].concat()).await;
             peer.hear_rest().await;
             host.greeted().await
         };
-        (lent, peer) = join(take(&handle, &pool), replacing).await;
+        (lent, peer) = take_beside(&pool, replacing).await;
         expect_own_answer(&mut lent, &mut peer).await;
     }
 }
@@ -215,34 +206,24 @@ async fn talk_behind_the_reset(handle: Handle) {
 /// With `check_after` past, the pool asks the server before it lends a connection out.
 async fn check_of_an_idle_one(handle: Handle) {
     let mut config = plain_config();
-    config.deadlines.call = Duration::from_millis(60);
+    config.deadlines.call = short_deadline();
     let (host, pool) = pool_of(&handle, config, Duration::ZERO);
-    let greeting = async {
-        let mut peer = host.greeted().await;
-        peer.hears(&["Query "]).await;
-        peer.says(&ready(IDLE)).await;
-        peer
-    };
-    let (lent, mut peer) = join(take(&handle, &pool), greeting).await;
+    let (lent, mut peer) = take_beside(&pool, checked(&host)).await;
     drop(lent);
     let answering = async {
         let_reset(&mut peer).await;
-        peer.hears(&["Query "]).await;
-        peer.says(&ready(IDLE)).await;
+        peer.answers(&["Query "], &ready(IDLE)).await;
     };
-    let (mut lent, ()) = join(take(&handle, &pool), answering).await;
+    let mut lent = beside(pool.take(), answering).await.unwrap();
     expect_own_answer(&mut lent, &mut peer).await;
     drop(lent);
     // One that is gone without a word gives its place to a new one, for the same caller.
     let replacing = async {
         let_reset(&mut peer).await;
         peer.hears(&["Query ", "Terminate", END]).await;
-        let mut peer = host.greeted().await;
-        peer.hears(&["Query "]).await;
-        peer.says(&ready(IDLE)).await;
-        peer
+        checked(&host).await
     };
-    let (mut lent, mut peer) = join(take(&handle, &pool), replacing).await;
+    let (mut lent, mut peer) = take_beside(&pool, replacing).await;
     expect_own_answer(&mut lent, &mut peer).await;
 }
 
@@ -256,13 +237,9 @@ async fn take_dropped_while_it_connects(handle: Handle) {
             }
             peer
         };
-        let mut peer = match race(pool.take(), dialling).await {
-            Either::First(_) => panic!("a connection without a login"),
-            Either::Second(peer) => peer,
-        };
-        peer.hear_rest().await;
+        until_ready(pool.take(), dialling).await.hear_rest().await;
     }
-    let (mut lent, mut peer) = take_new(&handle, &host, &pool).await;
+    let (mut lent, mut peer) = take_new(&host, &pool).await;
     expect_own_answer(&mut lent, &mut peer).await;
 }
 
@@ -274,24 +251,14 @@ async fn take_dropped_during_the_check(handle: Handle) {
         peer.hears(&["Query "]).await;
         peer
     };
-    let mut peer = match race(pool.take(), asking).await {
-        Either::First(_) => panic!("a connection without an answer"),
-        Either::Second(peer) => peer,
-    };
-    peer.hears(&["Terminate", END]).await;
-    let greeting = async {
-        let mut peer = host.greeted().await;
-        peer.hears(&["Query "]).await;
-        peer.says(&ready(IDLE)).await;
-        peer
-    };
-    let (mut lent, mut peer) = join(take(&handle, &pool), greeting).await;
+    until_ready(pool.take(), asking).await.hears(&["Terminate", END]).await;
+    let (mut lent, mut peer) = take_beside(&pool, checked(&host)).await;
     expect_own_answer(&mut lent, &mut peer).await;
 }
 
 async fn close_with_one_lent_out(handle: Handle) {
     let (host, pool) = pool_of(&handle, plain_config(), Duration::MAX);
-    let (mut lent, mut peer) = take_new(&handle, &host, &pool).await;
+    let (mut lent, mut peer) = take_new(&host, &pool).await;
     let mut closing = Box::pin(pool.close());
     assert!(poll_once(&mut closing).await.is_none());
     assert!(matches!(pool.take().await, Err(TakeError::Closed)));
@@ -302,5 +269,5 @@ async fn close_with_one_lent_out(handle: Handle) {
         let_reset(&mut peer).await;
         peer.hears(&["Terminate", END]).await;
     };
-    within_patience(&handle, "the end of the pool", join(closing, ending)).await;
+    beside(closing, ending).await;
 }

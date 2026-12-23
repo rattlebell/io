@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use rattlebell__postgres_async::config::{choose_failure, Way};
 use rattlebell__postgres_async::{
-    Config, ConnectError, ConnectionError, Deadlines, HandshakeError, MessageError, OptionsError, ReachError,
+    Config, ConnectError, ConnectionError, Deadlines, HandshakeError, MessageError, OpenError, OptionsError,
     ResponseLimits, RootsError, RootsSource, ServerNameError, TlsMode,
 };
 
@@ -40,8 +40,8 @@ fn first_ways() {
 }
 
 /// The server refused the login with the SQLSTATE `code`.
-fn refused(code: &str) -> ConnectError {
-    ConnectError::Refused(server_error(code))
+fn refused(code: &str) -> OpenError {
+    OpenError::Refused(server_error(code))
 }
 
 fn broken_socket() -> io::Error {
@@ -49,30 +49,37 @@ fn broken_socket() -> io::Error {
 }
 
 fn second_ways() {
-    // A failure, and the second way of `Allow` and of `Prefer` behind it.
+    let (plain, tls) = (Some(Way::Plain), Some(Way::Tls));
+    // A failure, the second way of `Allow` where plain failed, and the one of `Prefer` where TLS did.
     for (failure, of_allow, of_prefer) in [
-        (refused("28000"), Some(Way::Tls), None),
+        // The server refuses the way the login came, by its rules for hosts.
+        (refused("28000"), tls, plain),
         // No other way makes a wrong password right.
         (refused("28P01"), None, None),
         // The server refuses for another reason, such as a missing database or too many clients.
         (refused("3D000"), None, None),
         (refused("53300"), None, None),
-        (ConnectError::NoTls, None, Some(Way::Plain)),
-        (ConnectError::ServerName(ServerNameError::InvalidCharacter), None, Some(Way::Plain)),
-        (ConnectError::Roots(RootsError::NoStore), None, Some(Way::Plain)),
-        (ConnectError::Tls(HandshakeError::TimedOut), None, Some(Way::Plain)),
-        (ConnectError::Tls(HandshakeError::Socket(broken_socket())), None, Some(Way::Plain)),
-        (ConnectError::TimedOut, None, None),
-        (ConnectError::Unreachable(ReachError::TimedOut), None, None),
-        (ConnectError::Socket(broken_socket()), None, None),
-        (ConnectError::Ended(ConnectionError::Closed), None, None),
-        (ConnectError::Options(OptionsError::Message(MessageError::ZeroByte)), None, None),
+        (OpenError::NoTls, None, plain),
+        (OpenError::ServerName(ServerNameError::InvalidCharacter), None, plain),
+        (OpenError::Roots(RootsError::NoStore), None, plain),
+        (OpenError::Tls(HandshakeError::TimedOut), None, plain),
+        (OpenError::Tls(HandshakeError::Socket(broken_socket())), None, plain),
+        (OpenError::TimedOut, None, None),
+        (OpenError::Unreachable(ConnectError::TimedOut), None, None),
+        (OpenError::Socket(broken_socket()), None, None),
+        (OpenError::Ended(ConnectionError::Closed), None, None),
+        (OpenError::Options(OptionsError::Message(MessageError::ZeroByte)), None, None),
     ] {
-        assert_eq!(TlsMode::Allow.second_way(&failure), of_allow, "{}", failure);
-        assert_eq!(TlsMode::Prefer.second_way(&failure), of_prefer, "{}", failure);
-        // The one never takes TLS, and the other never goes without it.
-        assert_eq!(TlsMode::Disable.second_way(&failure), None, "{}", failure);
-        assert_eq!(TlsMode::Require.second_way(&failure), None, "{}", failure);
+        assert_eq!(TlsMode::Allow.second_way(Way::Plain, &failure), of_allow, "{}", failure);
+        assert_eq!(TlsMode::Prefer.second_way(Way::Tls, &failure), of_prefer, "{}", failure);
+        // Each has tried the other way by then: `Prefer` goes on plain where the server has no TLS.
+        assert_eq!(TlsMode::Allow.second_way(Way::Tls, &failure), None, "{}", failure);
+        assert_eq!(TlsMode::Prefer.second_way(Way::Plain, &failure), None, "{}", failure);
+        for failed in [Way::Plain, Way::Tls] {
+            // The one never takes TLS, and the other never goes without it.
+            assert_eq!(TlsMode::Disable.second_way(failed, &failure), None, "{}", failure);
+            assert_eq!(TlsMode::Require.second_way(failed, &failure), None, "{}", failure);
+        }
     }
 }
 
@@ -80,15 +87,15 @@ fn failures_to_tell() {
     let no_tls = "the server speaks no TLS";
     for (first, second, told) in [
         // The second way got further.
-        (ConnectError::NoTls, refused("28P01"), "28P01"),
-        (ConnectError::NoTls, refused("3D000"), "3D000"),
-        (ConnectError::NoTls, ConnectError::TimedOut, "the server was not reached in time"),
+        (OpenError::NoTls, refused("28P01"), "28P01"),
+        (OpenError::NoTls, refused("3D000"), "3D000"),
+        (OpenError::NoTls, OpenError::TimedOut, "the server was not reached in time"),
         (refused("28000"), refused("28P01"), "28P01"),
         // The server takes no login by the second way, so the first one is what has to work.
-        (ConnectError::NoTls, refused("28000"), no_tls),
-        (ConnectError::Tls(HandshakeError::TimedOut), refused("28000"), "handshake did not end in time"),
+        (OpenError::NoTls, refused("28000"), no_tls),
+        (OpenError::Tls(HandshakeError::TimedOut), refused("28000"), "handshake did not end in time"),
         // The server wants another login, and has no TLS that would change it.
-        (refused("28000"), ConnectError::NoTls, "28000"),
+        (refused("28000"), OpenError::NoTls, "28000"),
     ] {
         let chosen = choose_failure(first, second).to_string();
         assert!(chosen.contains(told), "{:?} in the place of {:?}", chosen, told);

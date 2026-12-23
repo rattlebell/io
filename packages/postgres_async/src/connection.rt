@@ -4,14 +4,14 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use beasync::Handle;
 use rattlebell__postgres::Value;
 
+use crate::call_deadline::CallDeadline;
 use crate::channel::Channel;
 use crate::error::Error;
 use crate::row::Row;
-use crate::session::{Sequence, SessionEvent, Statement};
-use crate::wire::{within, Wire};
+use crate::session::{Owed, Sequence, SessionEvent, Statement};
+use crate::wire::Wire;
 
 /// What the server answered to one statement.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -37,20 +37,23 @@ pub struct Answer {
 /// It holds a socket and secrets, so it has no `Debug`, no comparison, and no `Hash`.
 pub struct Connection {
     pub(crate) wire: Wire,
+    /// What each `Debtor` on this connection owes, the outermost first.
+    pub(crate) debts: Vec<Owed>,
     /// The address of the server that was reached.
     address: SocketAddr,
-    call_deadline: Duration,
+    call_deadline: CallDeadline,
     result_max: usize,
 }
 
 impl Connection {
+    #[unconfined]
     pub(crate) fn new(
         wire: Wire,
         address: SocketAddr,
-        call_deadline: Duration,
+        call_deadline: CallDeadline,
         result_max: usize,
     ) -> Connection {
-        Connection { wire, address, call_deadline, result_max }
+        Connection { wire, debts: Vec::new(), address, call_deadline, result_max }
     }
 
     /// Runs one statement and gives its rows, at most as many as `ResponseLimits::result` allows. `stream` reads more.
@@ -73,13 +76,16 @@ impl Connection {
     ///
     /// The server stops at the first one that fails, whose error comes back in the place of all answers. Unless a
     /// transaction is open it runs them all in one of their own, so nothing of them stays then.
+    ///
+    /// Where a prepared statement does not hold any more, such as after a migration, all of them run once more by
+    /// themselves only if it is the first one, and no transaction is open. Behind one that had started, the error of
+    /// the server comes back, and the caller runs them again, which prepares that statement anew.
     #[unconfined]
     pub async fn run(&mut self, statements: &[Statement<'_>]) -> Result<Vec<Answer>, Error> {
         if statements.is_empty() {
             return Ok(Vec::new());
         }
-        let (handle, most) = self.patience();
-        within(&handle, most, self.collect_answers(statements)).await
+        self.call_deadline().hold(self.collect_answers(statements)).await
     }
 
     /// Runs `sql`, one statement or several with a semicolon between them, such as a migration. It takes no parameters,
@@ -88,8 +94,7 @@ impl Connection {
     /// Never write a value of a user into `sql`: that is what the parameters of the other calls are for.
     #[unconfined]
     pub async fn run_script(&mut self, sql: &str) -> Result<(), Error> {
-        let (handle, most) = self.patience();
-        within(&handle, most, self.finish_script(sql)).await
+        self.call_deadline().hold(self.finish_script(sql)).await
     }
 
     /// Sends `payload`, of less than 8000 bytes, to whoever listens to `channel`. Within a transaction it goes out with
@@ -114,7 +119,7 @@ impl Connection {
     /// Gives each later call `most` in place of `Deadlines::call`, such as for a migration. `Duration::MAX` means for
     /// ever.
     pub fn set_call_deadline(&mut self, most: Duration) {
-        self.call_deadline = most;
+        self.call_deadline.most = most;
     }
 
     /// What asks the server to cancel what runs here, for `Database::cancel` in another task. Take it before
@@ -130,15 +135,14 @@ impl Connection {
     /// Ends the connection in the way the server expects.
     #[unconfined]
     pub async fn close(mut self) {
-        let (handle, most) = self.patience();
         // The connection is over either way, since the socket drops with `self`.
-        let _ = within(&handle, most, self.wire.close()).await;
+        let _ = self.call_deadline().hold(self.wire.close()).await;
     }
 
-    /// What `within` needs for a call.
+    /// The deadline of the call that starts now.
     #[unconfined]
-    pub(crate) fn patience(&self) -> (Handle, Duration) {
-        (self.wire.handle().clone(), self.call_deadline)
+    pub(crate) fn call_deadline(&self) -> CallDeadline {
+        self.call_deadline.clone()
     }
 
     #[unconfined]
@@ -153,8 +157,8 @@ impl Connection {
         let mut answers = Vec::with_capacity(statements.len());
         let mut rows = Vec::new();
         let mut size = 0usize;
-        loop {
-            match self.wire.next_event().await? {
+        while let Some(event) = self.wire.next_answer().await? {
+            match event {
                 SessionEvent::Row(row) => {
                     size = size.saturating_add(row.size());
                     if size > self.result_max {
@@ -167,19 +171,15 @@ impl Connection {
                 SessionEvent::Complete(completion) => {
                     answers.push(Answer { rows: std::mem::take(&mut rows), changed: completion.changed });
                 }
-                SessionEvent::Failed { error, .. } => {
-                    return Err(self.wire.settle_after(Error::Server(error)).await);
-                }
-                SessionEvent::Ready => return Ok(answers),
                 _ => {}
             }
         }
+        Ok(answers)
     }
 
     #[unconfined]
     async fn finish_script(&mut self, sql: &str) -> Result<(), Error> {
-        self.wire.settle().await?;
-        self.wire.session.run_script(sql)?;
+        self.wire.start_script(sql).await?;
         self.wire.finish().await?;
         Ok(())
     }

@@ -12,23 +12,24 @@ use rattlebell__postgres::{read_tls_answer, ConnectionError, Options, TlsAnswer,
 use rattlebell__secure_random::array;
 use rattlebell__tls_async::MaybeTls;
 
+use crate::call_deadline::CallDeadline;
 use crate::config::Config;
 use crate::connection::Connection;
 use crate::dialing::Dialed;
-use crate::error::{ConnectError, Error};
+use crate::error::{Error, OpenError};
 use crate::session::Session;
 use crate::wire::Wire;
 
 /// Asks the server for TLS, which is the first thing on a socket. `TlsAnswer::Refused` leaves the socket as it was.
 #[unconfined]
-pub(crate) async fn ask_for_tls(socket: &Dialed) -> Result<TlsAnswer, ConnectError> {
-    write_all(socket, &TLS_REQUEST).await.map_err(ConnectError::Socket)?;
+pub(crate) async fn ask_for_tls(socket: &Dialed) -> Result<TlsAnswer, OpenError> {
+    write_all(socket, &TLS_REQUEST).await.map_err(OpenError::Socket)?;
     // The answer has one byte. What comes with it was sent without protection, so it has to be seen here.
     let mut received = [0; 16];
-    let count = socket.read(&mut received).await.map_err(ConnectError::Socket)?;
-    match read_tls_answer(&received[..count]).map_err(ConnectError::TlsAnswer)? {
+    let count = socket.read(&mut received).await.map_err(OpenError::Socket)?;
+    match read_tls_answer(&received[..count]).map_err(OpenError::TlsAnswer)? {
         Some(answer) => Ok(answer),
-        None => Err(ConnectError::Socket(io::Error::from(io::ErrorKind::UnexpectedEof))),
+        None => Err(OpenError::Socket(io::Error::from(io::ErrorKind::UnexpectedEof))),
     }
 }
 
@@ -39,18 +40,19 @@ pub(crate) async fn log_in(
     socket: MaybeTls<Dialed>,
     address: SocketAddr,
     config: &Config,
-) -> Result<Connection, ConnectError> {
+) -> Result<Connection, OpenError> {
     let options = login_options(config, matches!(socket, MaybeTls::Tls(_)));
-    let nonce = array().map_err(ConnectError::Random)?;
-    let session = Session::new(options, nonce, config.cached_statements).map_err(ConnectError::Options)?;
-    let mut wire = Wire::new(handle, socket, session);
+    let nonce = array().map_err(OpenError::Random)?;
+    let session = Session::new(options, nonce, config.cached_statements).map_err(OpenError::Options)?;
+    let mut wire = Wire::new(socket, session);
+    let call_deadline = CallDeadline::new(handle, config.deadlines.call);
     match wire.finish().await {
-        Ok(_) => Ok(Connection::new(wire, address, config.deadlines.call, config.limits.result)),
-        Err(Error::Server(error)) => Err(ConnectError::Refused(error)),
-        Err(Error::Socket(error)) => Err(ConnectError::Socket(error)),
-        Err(Error::Ended(error)) => Err(ConnectError::Ended(error)),
+        Ok(_) => Ok(Connection::new(wire, address, call_deadline, config.limits.result)),
+        Err(Error::Server(error)) => Err(OpenError::Refused(error)),
+        Err(Error::Socket(error)) => Err(OpenError::Socket(error)),
+        Err(Error::Ended(error)) => Err(OpenError::Ended(error)),
         // The others belong to statements, and a login has none.
-        Err(_) => Err(ConnectError::Ended(ConnectionError::Closed)),
+        Err(_) => Err(OpenError::Ended(ConnectionError::Closed)),
     }
 }
 

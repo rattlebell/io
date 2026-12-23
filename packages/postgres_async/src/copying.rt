@@ -4,7 +4,6 @@ use crate::connection::Connection;
 use crate::copy_protocol::CopyMessage;
 use crate::error::{Error, ServerError};
 use crate::session::SessionEvent;
-use crate::wire::within;
 
 /// The data of a `COPY ... FROM STDIN` on its way to the server, which takes the rows once `finish` says so.
 ///
@@ -29,39 +28,32 @@ impl Connection {
     /// parameters, and it writes the rows in the format it names.
     #[unconfined]
     pub async fn copy_in(&mut self, sql: &str) -> Result<CopyIn<'_>, Error> {
-        let (handle, most) = self.patience();
         // It stands before the statement is sent, so a call that is dropped leaves no server waiting for data.
         let copy = CopyIn { connection: self, refusal: None };
-        within(&handle, most, copy.connection.start_copy(sql, true)).await?;
+        copy.connection.call_deadline().hold(copy.connection.start_copy(sql, CopyMessage::AsksForData)).await?;
         Ok(copy)
     }
 
     /// Starts `sql`, one `COPY ... TO STDOUT`, such as `COPY (SELECT id FROM item) TO STDOUT`. It takes no parameters.
     #[unconfined]
     pub async fn copy_out(&mut self, sql: &str) -> Result<CopyOut<'_>, Error> {
-        let (handle, most) = self.patience();
-        within(&handle, most, self.start_copy(sql, false)).await?;
+        self.call_deadline().hold(self.start_copy(sql, CopyMessage::SendsData)).await?;
         Ok(CopyOut { connection: self, is_over: false })
     }
 
-    /// Waits until the server asks for the data or sends it, whichever `has_data` expects.
+    /// Runs the COPY `sql` up to its first message, which has to be `awaited`, the one that says which way the data
+    /// goes.
     #[unconfined]
-    async fn start_copy(&mut self, sql: &str, has_data: bool) -> Result<(), Error> {
-        self.wire.settle().await?;
-        self.wire.session.copy(sql)?;
-        loop {
-            match self.wire.next_event().await? {
-                SessionEvent::Copy(CopyMessage::AsksForData) if has_data => return Ok(()),
-                SessionEvent::Copy(CopyMessage::SendsData) if !has_data => return Ok(()),
-                SessionEvent::Copy(_) | SessionEvent::Ready => {
-                    return Err(self.wire.settle_after(Error::NotACopy).await);
-                }
-                SessionEvent::Failed { error, .. } => {
-                    return Err(self.wire.settle_after(Error::Server(error)).await);
-                }
+    async fn start_copy(&mut self, sql: &str, awaited: CopyMessage) -> Result<(), Error> {
+        self.wire.start_copy(sql).await?;
+        while let Some(event) = self.wire.next_answer().await? {
+            match event {
+                SessionEvent::Copy(message) if message == awaited => return Ok(()),
+                SessionEvent::Copy(_) => break,
                 _ => {}
             }
         }
+        Err(self.wire.settle_after(Error::NotACopy).await)
     }
 }
 
@@ -74,15 +66,13 @@ impl CopyIn<'_> {
     /// gives that error.
     #[unconfined]
     pub async fn send(&mut self, data: &[u8]) -> Result<(), Error> {
-        let (handle, most) = self.connection.patience();
-        within(&handle, most, self.send_all(data)).await
+        self.connection.call_deadline().hold(self.send_all(data)).await
     }
 
     /// Ends the data, and gives how many rows the server took. Out of time it may have taken them or not.
     #[unconfined]
     pub async fn finish(mut self) -> Result<u64, Error> {
-        let (handle, most) = self.connection.patience();
-        within(&handle, most, self.finish_data()).await
+        self.connection.call_deadline().hold(self.finish_data()).await
     }
 
     #[unconfined]
@@ -127,22 +117,16 @@ impl CopyOut<'_> {
     /// it is ready loses none.
     #[unconfined]
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, Error> {
-        let (handle, most) = self.connection.patience();
-        within(&handle, most, self.read_data()).await
+        self.connection.call_deadline().hold(self.read_data()).await
     }
 
     #[unconfined]
     async fn read_data(&mut self) -> Result<Option<Vec<u8>>, Error> {
-        let wire = &mut self.connection.wire;
         while !self.is_over {
-            match wire.next_event().await? {
-                SessionEvent::Copy(CopyMessage::Data(data)) => return Ok(Some(data)),
-                SessionEvent::Ready => self.is_over = true,
-                SessionEvent::Failed { error, .. } => {
-                    self.is_over = true;
-                    return Err(wire.settle_after(Error::Server(error)).await);
-                }
-                _ => {}
+            let answer = self.connection.wire.next_answer().await;
+            self.is_over = matches!(answer, Ok(None) | Err(Error::Server(_)));
+            if let Some(SessionEvent::Copy(CopyMessage::Data(data))) = answer? {
+                return Ok(Some(data));
             }
         }
         Ok(None)

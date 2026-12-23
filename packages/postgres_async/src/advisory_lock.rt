@@ -9,7 +9,6 @@ use crate::debtor::Debtor;
 use crate::error::Error;
 use crate::session::{key_literal, Owed};
 use crate::transaction::Transaction;
-use crate::wire::within;
 
 /// An advisory lock of the session, held until `release` or drop. It stands for the connection: call `query` and the
 /// others on it.
@@ -18,28 +17,35 @@ use crate::wire::within;
 /// up. A session may take one several times and gives it up as often.
 ///
 /// Take it outside a transaction. Within one that failed the server refuses to give it up, so the drop there ends the
-/// connection, and the lock with it. The locks of a `Transaction` have no such corner.
+/// connection, and the lock with it, and so does a wait for it that a cancel request or a timeout of the server ended.
+/// The locks of a `Transaction` have no such corner.
 pub struct AdvisoryLock<'a> {
     debtor: Debtor<'a>,
 }
 
 impl Connection {
     /// Takes the lock `key`, and waits for it, for `Deadlines::call` at most.
+    ///
+    /// Where a cancel request or a timeout of the server ends the wait, with the SQLSTATE `57014` or `55P03`, the
+    /// server may have granted the lock just before. So the connection gives it up before it does anything else. Where
+    /// an `AdvisoryLock` of the same key stands around this call, that would give up the hold of that one, so the
+    /// connection ends in its place.
     #[unconfined]
     pub async fn advisory_lock(&mut self, key: i64) -> Result<AdvisoryLock<'_>, Error> {
-        let (handle, most) = self.patience();
         let statement = format!("SELECT pg_advisory_lock({})", key_literal(key));
-        let (debtor, _) = within(&handle, most, take_lock(self, &statement, key)).await?;
+        let debt = Owed::Unlock { key };
+        let (debtor, _) = self.call_deadline().hold(Debtor::begin(self, &statement, debt)).await?;
         Ok(AdvisoryLock { debtor })
     }
 
-    /// Takes the lock `key`, or gives `None` at once where another session holds it.
+    /// Takes the lock `key`, or gives `None` at once where another session holds it. After a cancel request or a
+    /// timeout of the server the connection does as `advisory_lock` says.
     #[unconfined]
     pub async fn try_advisory_lock(&mut self, key: i64) -> Result<Option<AdvisoryLock<'_>>, Error> {
-        let (handle, most) = self.patience();
         let statement = format!("SELECT 1 WHERE pg_try_advisory_lock({})", key_literal(key));
-        let (mut debtor, taken) = within(&handle, most, take_lock(self, &statement, key)).await?;
-        if taken == 0 {
+        let debt = Owed::Unlock { key };
+        let (mut debtor, taken) = self.call_deadline().hold(Debtor::begin(self, &statement, debt)).await?;
+        if taken.changed == 0 {
             debtor.release();
             return Ok(None);
         }
@@ -47,24 +53,11 @@ impl Connection {
     }
 }
 
-/// Runs `statement`, which takes the lock `key`, and gives the count of its rows with the debt.
-#[unconfined]
-async fn take_lock<'a>(
-    connection: &'a mut Connection,
-    statement: &str,
-    key: i64,
-) -> Result<(Debtor<'a>, u64), Error> {
-    connection.wire.settle().await?;
-    let (debtor, completion) = Debtor::begin(connection, statement, Owed::Unlock { key }).await?;
-    Ok((debtor, completion.changed))
-}
-
 impl AdvisoryLock<'_> {
     /// Gives the lock up.
     #[unconfined]
     pub async fn release(mut self) -> Result<(), Error> {
-        let (handle, most) = self.patience();
-        within(&handle, most, self.debtor.pay()).await
+        self.call_deadline().hold(self.debtor.pay()).await
     }
 }
 

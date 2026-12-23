@@ -8,6 +8,7 @@
 //! ends the connection at them.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 /// The bytes of a message before its body: its tag, and its length, which counts itself.
@@ -20,8 +21,8 @@ const DATA_MAX: usize = 64 * 1024;
 /// Why a COPY to the server ends without its data. It stands in the log of the server.
 const GIVEN_UP: &[u8] = b"the client gave the copy up\0";
 
-/// What the server says about a COPY.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// What the server says about a COPY. Its `Debug` shows how many bytes of data came, and none of them.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CopyMessage {
     /// It waits for the data.
     AsksForData,
@@ -33,7 +34,19 @@ pub enum CopyMessage {
     Done,
 }
 
-/// The reading of the messages of the server, and what of a COPY came out of them.
+impl fmt::Debug for CopyMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CopyMessage::AsksForData => write!(f, "AsksForData"),
+            CopyMessage::SendsData => write!(f, "SendsData"),
+            CopyMessage::Data(data) => write!(f, "Data({} bytes)", data.len()),
+            CopyMessage::Done => write!(f, "Done"),
+        }
+    }
+}
+
+/// The reading of the messages of the server, and what of a COPY came out of them. It holds the data that waits for its
+/// reader, so it has no `Debug`, no comparison, and no `Hash`.
 pub struct CopyProtocol {
     /// The header of the message under way, of which `header_length` bytes came.
     header: [u8; HEADER_LENGTH],

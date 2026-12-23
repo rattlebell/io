@@ -1,34 +1,50 @@
 #![dialect(Rust)]
 
+use rattlebell__postgres::SqlState;
+
 use crate::connection::Connection;
 use crate::error::Error;
 use crate::session::{Completion, Owed};
+
+/// `lock_not_available`: the wait for a lock was longer than `lock_timeout`.
+const LOCK_NOT_AVAILABLE: &str = "55P03";
 
 /// A connection that owes the server the end of what one statement began. Dropped before it is paid, it leaves the debt
 /// to the next call on the connection.
 pub(crate) struct Debtor<'a> {
     pub(crate) connection: &'a mut Connection,
-    debt: Option<Owed>,
+    /// Where the debt stands among those of the connection. It is paid once it stands there no more.
+    place: usize,
 }
 
 impl<'a> Debtor<'a> {
-    /// Runs `statement`, which begins what `debt` ends, on a settled connection.
+    /// Runs `statement`, which begins what `debt` ends.
     ///
     /// The debt stands from the moment the statement is queued, so a call that is dropped or out of time leaves nothing
-    /// behind that the server began. A statement the server refuses began nothing.
+    /// behind that the server began. It falls with an error of the server, unless the statement may have begun
+    /// something all the same.
     #[unconfined]
     pub(crate) async fn begin(
         connection: &'a mut Connection,
         statement: &str,
         debt: Owed,
     ) -> Result<(Debtor<'a>, Completion), Error> {
-        connection.wire.session.run_script(statement)?;
-        let mut debtor = Debtor { connection, debt: Some(debt) };
+        connection.wire.start_script(statement).await?;
+        let place = connection.debts.len();
+        connection.debts.push(debt);
+        let mut debtor = Debtor { connection, place };
         match debtor.connection.wire.finish().await {
             Ok(completion) => Ok((debtor, completion)),
             Err(error) => {
-                if matches!(error, Error::Server(_)) {
-                    debtor.release();
+                if let Error::Server(refusal) = &error {
+                    if !may_have_begun(debt, &refusal.diagnostic.code) {
+                        debtor.release();
+                    } else if debtor.connection.debts[..place].contains(&debt) {
+                        // The payment could take what the guard around this one holds, so the server ends both.
+                        debtor.release();
+                        debtor.connection.wire.session.end();
+                        debtor.connection.wire.abandon(None);
+                    }
                 }
                 Err(error)
             }
@@ -37,24 +53,40 @@ impl<'a> Debtor<'a> {
 
     /// Nothing is owed any more.
     pub(crate) fn release(&mut self) {
-        self.debt = None;
+        // A debt behind this one is that of a guard within it, which was leaked.
+        self.connection.debts.truncate(self.place);
     }
 
     /// Pays at once, and waits for the end of it. A payment the server refuses ends the connection.
     #[unconfined]
     pub(crate) async fn pay(&mut self) -> Result<(), Error> {
-        if let Some(debt) = self.debt.take() {
+        if let Some(debt) = self.take_debt() {
             self.connection.wire.session.owe(debt);
         }
         self.connection.wire.settle().await
+    }
+
+    fn take_debt(&mut self) -> Option<Owed> {
+        let debt = self.connection.debts.get(self.place).copied();
+        self.release();
+        debt
     }
 }
 
 impl Drop for Debtor<'_> {
     #[unconfined]
     fn drop(&mut self) {
-        if let Some(debt) = self.debt.take() {
+        if let Some(debt) = self.take_debt() {
             self.connection.wire.abandon(Some(debt));
         }
     }
+}
+
+/// Whether what `debt` ends may stand, though its statement ended with the error `code`.
+///
+/// An advisory lock of the session outlives the statement that took it. The server may have granted it just before a
+/// cancel or a timeout ended that statement, and says nothing of it. To give up one that was not granted does no harm.
+fn may_have_begun(debt: Owed, code: &SqlState) -> bool {
+    matches!(debt, Owed::Unlock { .. })
+        && (*code == SqlState::QUERY_CANCELED || code.as_str() == LOCK_NOT_AVAILABLE)
 }

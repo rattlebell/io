@@ -146,7 +146,19 @@ fn tls_parameters() {
         ("sslmode=verify-ca", TlsMode::Require, RootsSource::System),
         ("sslmode=verify-full", TlsMode::Require, RootsSource::System),
         ("ssl=true", TlsMode::Require, RootsSource::System),
-        ("sslrootcert=system", TlsMode::Prefer, RootsSource::System),
+        // The store of the machine is named to check the certificate against it, so nothing goes on without that.
+        ("sslrootcert=system", TlsMode::Require, RootsSource::System),
+        ("sslrootcert=system&ssl=true", TlsMode::Require, RootsSource::System),
+        ("ssl=true&sslrootcert=system", TlsMode::Require, RootsSource::System),
+        ("sslrootcert=system&sslmode=require", TlsMode::Require, RootsSource::System),
+        ("sslmode=require&sslrootcert=system", TlsMode::Require, RootsSource::System),
+        ("sslrootcert=system&sslmode=verify-ca", TlsMode::Require, RootsSource::System),
+        ("sslmode=verify-ca&sslrootcert=system", TlsMode::Require, RootsSource::System),
+        ("sslrootcert=system&sslmode=verify-full", TlsMode::Require, RootsSource::System),
+        ("sslmode=verify-full&sslrootcert=system", TlsMode::Require, RootsSource::System),
+        // The last value of each counts.
+        ("sslmode=disable&sslrootcert=system&sslmode=require", TlsMode::Require, RootsSource::System),
+        ("sslrootcert=system&sslmode=allow&sslrootcert=a", TlsMode::Allow, RootsSource::File(String::from("a"))),
         ("sslrootcert=/etc/my%20ca.pem", TlsMode::Prefer, RootsSource::File(String::from("/etc/my ca.pem"))),
         ("channel_binding=disable", TlsMode::Prefer, RootsSource::System),
         ("channel_binding=prefer", TlsMode::Prefer, RootsSource::System),
@@ -198,6 +210,13 @@ fn faults_at_their_place() {
         ("connect_timeout=soon", "soon"),
         ("hostaddr=other.example", "other"),
         ("hostaddr=10.0.0.1,10.0.0.2", "10.0.0.1,"),
+        // Each of these modes goes on without the check that the roots are named for.
+        ("sslrootcert=system&sslmode=disable", "system"),
+        ("sslmode=disable&sslrootcert=system", "system"),
+        ("sslrootcert=system&sslmode=allow", "system"),
+        ("sslmode=allow&sslrootcert=system", "system"),
+        ("sslrootcert=system&sslmode=prefer", "system"),
+        ("sslmode=prefer&sslrootcert=system&port=1", "system"),
     ] {
         check(&format!("db.example?{}", query), piece, |offset| UrlError::Value { offset });
     }

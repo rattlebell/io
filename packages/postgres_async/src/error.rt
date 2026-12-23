@@ -7,7 +7,7 @@ use std::fmt;
 use std::io;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use rattlebell__net_async as net_async;
+use rattlebell__net_async::ConnectError;
 use rattlebell__postgres::{
     ConnectionError, DataType, DecodeError, Diagnostic, MessageError, OptionsError, ProtocolErrorKind, SendError,
     TlsAnswerError,
@@ -44,7 +44,7 @@ pub enum Error {
     /// A column of a row does not hold what was asked for.
     Column(ColumnError),
     /// No connection came about, where a call opens one by itself, as `Subscription::next` does.
-    Connect(ConnectError),
+    Open(OpenError),
 }
 
 impl fmt::Display for Error {
@@ -63,7 +63,7 @@ impl fmt::Display for Error {
             Error::NotACopy => write!(f, "the statement is no COPY in this direction"),
             Error::ResultTooLarge => write!(f, "the answer has more bytes than the limit allows"),
             Error::Column(error) => write!(f, "{}", error),
-            Error::Connect(error) => write!(f, "{}", error),
+            Error::Open(error) => write!(f, "{}", error),
         }
     }
 }
@@ -74,9 +74,9 @@ impl From<ColumnError> for Error {
     }
 }
 
-impl From<ConnectError> for Error {
-    fn from(error: ConnectError) -> Error {
-        Error::Connect(error)
+impl From<OpenError> for Error {
+    fn from(error: OpenError) -> Error {
+        Error::Open(error)
     }
 }
 
@@ -133,11 +133,11 @@ impl fmt::Debug for ServerError {
 /// Why no connection to the server came about. It may hold an error of the kernel, which has no comparison and no hash,
 /// so it has none.
 #[derive(Debug)]
-pub enum ConnectError {
+pub enum OpenError {
     /// `Deadlines::connect` passed, which holds the lookup, TLS, and the login together.
     TimedOut,
     /// The host was not reached.
-    Unreachable(net_async::ConnectError),
+    Unreachable(ConnectError),
     /// The socket failed during the login, or the server ended the connection without a word.
     Socket(io::Error),
     /// The server speaks no TLS, and `TlsMode` asks for it.
@@ -163,21 +163,21 @@ pub enum ConnectError {
     Random(SourceError),
 }
 
-impl fmt::Display for ConnectError {
+impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ConnectError::TimedOut => write!(f, "the server was not reached in time"),
-            ConnectError::Unreachable(error) => write!(f, "{}", error),
-            ConnectError::Socket(error) => write!(f, "the socket failed during the login: {}", error),
-            ConnectError::NoTls => write!(f, "the server speaks no TLS"),
-            ConnectError::TlsAnswer(error) => write!(f, "{}", error),
-            ConnectError::ServerName(error) => write!(f, "the host fits no certificate: {}", error),
-            ConnectError::Roots(error) => write!(f, "{}", error),
-            ConnectError::Tls(error) => write!(f, "{}", error),
-            ConnectError::Refused(error) => write!(f, "the login was refused: {}", error),
-            ConnectError::Ended(error) => write!(f, "the login failed: {}", error),
-            ConnectError::Options(error) => write!(f, "the config can not be sent: {}", error),
-            ConnectError::Random(error) => write!(f, "there are no random bytes for a login: {}", error),
+            OpenError::TimedOut => write!(f, "the server was not reached in time"),
+            OpenError::Unreachable(error) => write!(f, "{}", error),
+            OpenError::Socket(error) => write!(f, "the socket failed during the login: {}", error),
+            OpenError::NoTls => write!(f, "the server speaks no TLS"),
+            OpenError::TlsAnswer(error) => write!(f, "{}", error),
+            OpenError::ServerName(error) => write!(f, "the host fits no certificate: {}", error),
+            OpenError::Roots(error) => write!(f, "{}", error),
+            OpenError::Tls(error) => write!(f, "{}", error),
+            OpenError::Refused(error) => write!(f, "the login was refused: {}", error),
+            OpenError::Ended(error) => write!(f, "the login failed: {}", error),
+            OpenError::Options(error) => write!(f, "the config can not be sent: {}", error),
+            OpenError::Random(error) => write!(f, "there are no random bytes for a login: {}", error),
         }
     }
 }

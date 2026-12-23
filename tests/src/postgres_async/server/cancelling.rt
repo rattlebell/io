@@ -2,13 +2,14 @@
 
 use std::time::Duration;
 
-use beasync::{join, race, Either, Handle};
-use rattlebell__postgres_async::{ConnectError, TlsMode};
+use beasync::{join, Handle};
+use rattlebell__postgres_async::{OpenError, TlsMode};
 
-use super::login::{config, within_tls};
-use super::messages::KEY;
-use super::script::{expect_own_answer, plain_config, Host, Reach, END, ROOMY};
-use crate::runtime::run_on_runtime;
+use super::login::{config, greeted_within_tls, within_tls};
+use super::script::{beside, expect_own_answer, plain_config, Host, Reach, END};
+use crate::memory::ROOMY;
+use crate::postgres_async::messages::KEY;
+use crate::runtime::{run_on_runtime, until_ready};
 
 pub fn run() {
     run_on_runtime(over_a_connection_of_its_own);
@@ -37,10 +38,7 @@ async fn over_a_connection_of_its_own(handle: Handle) {
         other
     };
     // It is not ready before the server has passed the request on, which it shows by the end of the connection.
-    let other = match race(&mut cancelling, taking).await {
-        Either::First(_) => panic!("the server has not taken it yet"),
-        Either::Second(other) => other,
-    };
+    let other = until_ready(&mut cancelling, taking).await;
     assert_eq!(other.address, peer.address);
     drop(other);
     cancelling.await.unwrap();
@@ -51,25 +49,19 @@ async fn over_a_connection_of_its_own(handle: Handle) {
 
 async fn within_tls_as_the_connection(handle: Handle) {
     let host = Host::new(&handle, ROOMY, config(TlsMode::Prefer));
-    let greeting = async {
-        let mut peer = within_tls(&host).await;
-        peer.greet().await;
-        peer
-    };
-    let (connection, _peer) = join(host.database.connect(), greeting).await;
+    let (connection, _peer) = join(host.database.connect(), greeted_within_tls(&host)).await;
     let request = connection.unwrap().cancel_request().unwrap();
     let taking = async { within_tls(&host).await.hears(&[cancel_line()]).await };
-    join(host.database.cancel(&request), taking).await.0.unwrap();
+    beside(host.database.cancel(&request), taking).await.unwrap();
 
     // The key does not go out in the clear, whatever the mode says of a connection.
     let refusing = async {
         let mut other = host.dialled().await;
-        other.hears(&["TlsRequest"]).await;
-        other.says(b"N").await;
+        other.answers(&["TlsRequest"], b"N").await;
         other.hears(&[END]).await;
     };
-    let (cancelled, ()) = join(host.database.cancel(&request), refusing).await;
-    assert!(matches!(cancelled, Err(ConnectError::NoTls)));
+    let cancelled = beside(host.database.cancel(&request), refusing).await;
+    assert!(matches!(cancelled, Err(OpenError::NoTls)));
     assert!(host.is_left_alone());
 }
 
@@ -84,7 +76,8 @@ async fn server_out_of_reach(handle: Handle) {
         let mut other = host.dialled().await;
         other.hears(&[cancel_line(), END.to_string()]).await;
     };
-    assert!(matches!(join(host.database.cancel(&request), taking).await.0, Err(ConnectError::TimedOut)));
+    let cancelled = beside(host.database.cancel(&request), taking).await;
+    assert!(matches!(cancelled, Err(OpenError::TimedOut)));
     host.set_reach(Reach::Refused);
-    assert!(matches!(host.database.cancel(&request).await, Err(ConnectError::Unreachable(_))));
+    assert!(matches!(host.database.cancel(&request).await, Err(OpenError::Unreachable(_))));
 }

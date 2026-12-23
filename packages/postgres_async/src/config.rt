@@ -8,13 +8,13 @@ use std::time::Duration;
 
 use rattlebell__tls_async::TrustAnchor;
 
-use crate::error::ConnectError;
+use crate::error::OpenError;
 
 /// The port of a server that names none.
 pub(crate) const DEFAULT_PORT: u16 = 5432;
 
 /// The class of the SQLSTATEs for a login that is refused, such as `28000` where `pg_hba.conf` has no line for a
-/// connection without TLS.
+/// connection that came this way, with TLS or without.
 const REFUSED_LOGIN: &str = "28";
 
 /// `invalid_password`, of the same class, which no other way to connect would change.
@@ -139,9 +139,9 @@ pub enum TlsMode {
     Disable,
     /// Only where the server refuses a login without it.
     Allow,
-    /// Where the server has it and its certificate holds, and else plain. Whoever is on the way decides that, so it
-    /// protects against nobody there. It is the default since it is the one of libpq: set `Require` for a server beyond
-    /// your own network.
+    /// Where the server has it, its certificate holds, and it takes the login within it, and else plain. Whoever is on
+    /// the way decides that, so it protects against nobody there. It is the default since it is the one of libpq: set
+    /// `Require` for a server beyond your own network.
     #[default]
     Prefer,
     /// Always, or no connection.
@@ -166,14 +166,14 @@ impl TlsMode {
         }
     }
 
-    /// The way to try after the first one ended with `failure`, or `None` to give up.
-    pub fn second_way(self, failure: &ConnectError) -> Option<Way> {
-        match (self, failure) {
-            (TlsMode::Allow, failure) if refuses_way(failure) => Some(Way::Tls),
-            (
-                TlsMode::Prefer,
-                ConnectError::NoTls | ConnectError::ServerName(_) | ConnectError::Roots(_) | ConnectError::Tls(_),
-            ) => Some(Way::Plain),
+    /// The way to try after the first attempt ended with `failure`, or `None` to give up.
+    ///
+    /// `failed` is the way on which the attempt stood then. Under `Prefer` it is `Way::Plain` where the server has no
+    /// TLS, since the attempt went on without it, so plain is not tried twice.
+    pub fn second_way(self, failed: Way, failure: &OpenError) -> Option<Way> {
+        match (self, failed) {
+            (TlsMode::Allow, Way::Plain) if is_way_refused(failure) => Some(Way::Tls),
+            (TlsMode::Prefer, Way::Tls) if is_way_refused(failure) || is_tls_missing(failure) => Some(Way::Plain),
             _ => None,
         }
     }
@@ -181,13 +181,18 @@ impl TlsMode {
 
 /// What to tell where both ways failed: the failure of the second one, such as a wrong password. Where the server took
 /// offence at that way itself, or does not have it, the first one says what is to be mended.
-pub fn choose_failure(first: ConnectError, second: ConnectError) -> ConnectError {
-    if refuses_way(&second) || matches!(second, ConnectError::NoTls) { first } else { second }
+pub fn choose_failure(first: OpenError, second: OpenError) -> OpenError {
+    if is_way_refused(&second) || matches!(second, OpenError::NoTls) { first } else { second }
+}
+
+/// Whether no TLS that holds came about.
+fn is_tls_missing(failure: &OpenError) -> bool {
+    matches!(failure, OpenError::NoTls | OpenError::ServerName(_) | OpenError::Roots(_) | OpenError::Tls(_))
 }
 
 /// Whether the server refused the login for the way it came.
-fn refuses_way(failure: &ConnectError) -> bool {
-    let ConnectError::Refused(error) = failure else { return false };
+fn is_way_refused(failure: &OpenError) -> bool {
+    let OpenError::Refused(error) = failure else { return false };
     let code = &error.diagnostic.code;
     code.class() == REFUSED_LOGIN && code.as_str() != WRONG_PASSWORD
 }

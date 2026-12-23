@@ -1,5 +1,8 @@
+mod harness;
+mod messages;
 mod peers;
 mod protocol;
+mod requests;
 mod server;
 
 use rattlebell__postgres_async::{

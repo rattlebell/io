@@ -7,12 +7,12 @@ use std::time::Duration;
 use beasync::time::timeout;
 use beasync::{join, Handle};
 use rattlebell__postgres_async::{
-    Array, Channel, Config, ConnectError, Connection, DataType, Database, Date, Error, Heard, IsolationLevel, Numeric,
-    PoolLimits, PoolSettings, RootsSource, ServerError, SqlState, Statement, TlsMode, TransactionOptions, Value,
+    Array, Channel, Config, Connection, DataType, Database, Date, Error, Heard, IsolationLevel, Numeric, OpenError,
+    PoolLimits, PoolSettings, SqlState, Statement, TlsMode, TransactionOptions, Value,
 };
-use rattlebell__tls_async::pem::parse_roots;
 
-use crate::runtime::{patience, poll_once, run_on_runtime, within_patience};
+use super::harness::{ask, code_of, refusal, trusting};
+use crate::runtime::{patience, poll_once, run_on_runtime};
 use crate::tls_async::certificates::{ROOT, STRANGER};
 
 rattlebell__net_async::beasync_sockets!(Stream);
@@ -56,10 +56,13 @@ pub fn run() {
         run_on_runtime(move |handle| values_in_both_forms(handle, peer));
         run_on_runtime(move |handle| errors_of_the_server(handle, peer));
         run_on_runtime(move |handle| prepared_statements_that_do_not_hold(handle, peer));
+        run_on_runtime(move |handle| columns_of_another_type(handle, peer));
+        run_on_runtime(move |handle| cursors_of_one_name(handle, peer));
         run_on_runtime(move |handle| several_statements_in_one_go(handle, peer));
         run_on_runtime(move |handle| rows_as_a_stream(handle, peer));
         run_on_runtime(move |handle| transactions(handle, peer));
         run_on_runtime(move |handle| advisory_locks(handle, peer));
+        run_on_runtime(move |handle| advisory_lock_out_of_time(handle, peer));
         run_on_runtime(move |handle| copies(handle, peer));
         run_on_runtime(move |handle| messages_of_a_channel(handle, peer));
         run_on_runtime(move |handle| calls_out_of_time(handle, peer));
@@ -74,7 +77,7 @@ impl Peer {
         config.port = self.port;
         config.password = Some(b"secret".to_vec());
         config.tls_mode = if self.tls == PeerTls::Works { TlsMode::Require } else { TlsMode::Prefer };
-        config.roots = RootsSource::Anchors(parse_roots(ROOT.as_bytes()).anchors);
+        config.roots = trusting(ROOT);
         config
     }
 
@@ -97,20 +100,6 @@ async fn judge_tls(peer: Peer) -> PeerTls {
     if version < FIRST_WITH_X25519 { PeerTls::OutOfReach } else { PeerTls::Works }
 }
 
-/// The error of a server, which has to be what `result` holds.
-fn refusal<T>(result: Result<T, Error>) -> ServerError {
-    match result {
-        Err(Error::Server(error)) => error,
-        Err(error) => panic!("{}", error),
-        Ok(_) => panic!("the server took it"),
-    }
-}
-
-/// The one value of the one row `sql` answers.
-async fn ask(connection: &mut Connection, sql: &str) -> String {
-    connection.query(sql, &[]).await.unwrap()[0].get_at(0).unwrap()
-}
-
 async fn logins(handle: Handle, peer: Peer) {
     let connection_with = async |change: fn(&mut Config)| {
         let mut config = peer.config();
@@ -127,20 +116,20 @@ async fn logins(handle: Handle, peer: Peer) {
     connection.close().await;
 
     match connection_with(|config| config.password = Some(b"wrong".to_vec())).await {
-        Err(ConnectError::Refused(error)) => assert_eq!(error.diagnostic.code.as_str(), "28P01"),
+        Err(OpenError::Refused(error)) =>assert_eq!(error.diagnostic.code.as_str(), "28P01"),
         _ => panic!("the server took a wrong password"),
     }
     assert!(!connection_with(|config| config.tls_mode = TlsMode::Disable).await.unwrap().is_encrypted());
     // Nobody signed the certificate that this client trusts, so it goes on without TLS.
     let stranger = connection_with(|config| {
         config.tls_mode = TlsMode::Prefer;
-        config.roots = RootsSource::Anchors(parse_roots(STRANGER.as_bytes()).anchors);
+        config.roots = trusting(STRANGER);
     });
     assert!(!stranger.await.unwrap().is_encrypted());
     match (connection_with(|config| config.tls_mode = TlsMode::Require).await, peer.tls) {
         (Ok(connection), PeerTls::Works) => assert!(connection.is_encrypted()),
-        (Err(ConnectError::NoTls), PeerTls::Missing) => {}
-        (Err(ConnectError::Tls(_)), PeerTls::OutOfReach) => {}
+        (Err(OpenError::NoTls), PeerTls::Missing) => {}
+        (Err(OpenError::Tls(_)), PeerTls::OutOfReach) => {}
         (Err(error), _) => panic!("{}", error),
         (Ok(_), _) => panic!("the server speaks TLS with this client, against what this test knows of it"),
     }
@@ -201,7 +190,7 @@ async fn errors_of_the_server(handle: Handle, peer: Peer) {
 
     // The connection goes on, and a script stops at its first error and leaves nothing behind.
     let script = "DELETE FROM item; SELECT 1 / 0; DELETE FROM item";
-    assert_eq!(refusal(connection.run_script(script).await).diagnostic.code.as_str(), "22012");
+    assert_eq!(code_of(connection.run_script(script).await), "22012");
     assert_eq!(ask(&mut connection, "SELECT count(*)::text FROM item").await, "5");
     connection.ping().await.unwrap();
 }
@@ -234,11 +223,67 @@ async fn prepared_statements_that_do_not_hold(handle: Handle, peer: Peer) {
         connection.run_script("BEGIN; DEALLOCATE ALL").await.unwrap();
         let read_again = connection.query(read, &[]).await;
         if cached_statements > 0 {
-            assert_eq!(refusal(read_again).diagnostic.code.as_str(), "26000");
+            assert_eq!(code_of(read_again), "26000");
         }
         connection.run_script("ROLLBACK").await.unwrap();
         assert_eq!(connection.query(read, &[]).await.unwrap()[0].columns().len(), 2);
     }
+}
+
+/// The server took each parameter to be a text as it prepared the statement, and there is no cast from that to an enum.
+async fn columns_of_another_type(handle: Handle, peer: Peer) {
+    let mut connection = peer.connect(&handle).await;
+    connection
+        .run_script("CREATE TYPE pg_temp.mood AS ENUM ('sad', 'glad'); CREATE TEMP TABLE item (mood text)")
+        .await
+        .unwrap();
+    let uses = [
+        ("INSERT INTO item VALUES ($1)", 1),
+        ("UPDATE item SET mood = $1", 1),
+        ("SELECT mood FROM item WHERE mood = $1", 1),
+    ];
+    for (sql, changed) in uses {
+        assert_eq!(connection.execute(sql, &[Value::from("glad")]).await.unwrap(), changed, "{}", sql);
+    }
+    connection.run_script("ALTER TABLE item ALTER mood TYPE pg_temp.mood USING mood::pg_temp.mood").await.unwrap();
+    for (sql, changed) in [(uses[0].0, 1), (uses[1].0, 2), (uses[2].0, 2)] {
+        assert_eq!(connection.execute(sql, &[Value::from("sad")]).await.unwrap(), changed, "{}", sql);
+    }
+}
+
+/// The server keeps a prepared FETCH as it is when the cursor behind the name is another one.
+async fn cursors_of_one_name(handle: Handle, peer: Peer) {
+    let cursors = [
+        ("SELECT 7 AS id, 'a' AS name", vec![("id", Value::from(7i32)), ("name", Value::from("a"))]),
+        ("SELECT 'b' AS name, 8 AS id", vec![("name", Value::from("b")), ("id", Value::from(8i32))]),
+        ("SELECT 9::int8 AS count", vec![("count", Value::from(9i64))]),
+    ];
+    let read = async |connection: &mut Connection, sql: &str| {
+        connection.run_script(&format!("DECLARE c CURSOR FOR {}", sql)).await.unwrap();
+        let rows = connection.query("FETCH 1 FROM c", &[]).await.unwrap();
+        connection.run_script("CLOSE c").await.unwrap();
+        let columns = rows[0].columns().iter().enumerate();
+        columns.map(|(index, column)| (column.name.clone(), rows[0].get_at(index).unwrap())).collect::<Vec<_>>()
+    };
+    let named = |row: &[(&str, Value)]| {
+        row.iter().map(|(name, value)| (name.to_string(), value.clone())).collect::<Vec<(String, Value)>>()
+    };
+
+    let mut connection = peer.connect(&handle).await;
+    let mut transaction = connection.begin(TransactionOptions::default()).await.unwrap();
+    for (sql, row) in &cursors {
+        assert_eq!(read(&mut transaction, sql).await, named(row));
+    }
+    drop(transaction);
+
+    let limits = PoolLimits { connections: 1, ..PoolLimits::default() };
+    let pool = peer.database(&handle).pool(PoolSettings { limits, ..PoolSettings::default() });
+    for (sql, row) in &cursors {
+        let mut lent = pool.take().await.unwrap();
+        let mut transaction = lent.begin(TransactionOptions::default()).await.unwrap();
+        assert_eq!(read(&mut transaction, sql).await, named(row));
+    }
+    pool.close().await;
 }
 
 async fn several_statements_in_one_go(handle: Handle, peer: Peer) {
@@ -252,7 +297,7 @@ async fn several_statements_in_one_go(handle: Handle, peer: Peer) {
     assert_eq!(answers[2].rows[1].get::<i64>("id").unwrap(), 7);
 
     let broken = Statement { sql: "SELECT 1 / 0", parameters: &[] };
-    assert_eq!(refusal(connection.run(&[insert, broken, insert]).await).diagnostic.code.as_str(), "22012");
+    assert_eq!(code_of(connection.run(&[insert, broken, insert]).await), "22012");
     assert_eq!(connection.run(&[read]).await.unwrap()[0].changed, 2);
 }
 
@@ -279,7 +324,7 @@ async fn rows_as_a_stream(handle: Handle, peer: Peer) {
 
     let mut stream = connection.stream("SELECT 10 / (3 - n) FROM generate_series(1, 5) n", &[], 1).await.unwrap();
     assert!(stream.next().await.unwrap().is_some() && stream.next().await.unwrap().is_some());
-    assert_eq!(refusal(stream.next().await).diagnostic.code.as_str(), "22012");
+    assert_eq!(code_of(stream.next().await), "22012");
     assert!(stream.next().await.unwrap().is_none());
     drop(stream);
     connection.ping().await.unwrap();
@@ -320,8 +365,7 @@ async fn transactions(handle: Handle, peer: Peer) {
     let options = TransactionOptions { isolation: Some(IsolationLevel::Serializable), is_read_only: true };
     let mut reading = connection.begin(options).await.unwrap();
     assert_eq!(ask(&mut reading, "SHOW transaction_isolation").await, "serializable");
-    let error = refusal(reading.run_script("CREATE TABLE never (id int8)").await);
-    assert_eq!(error.diagnostic.code.as_str(), "25006");
+    assert_eq!(code_of(reading.run_script("CREATE TABLE never (id int8)").await), "25006");
     reading.rollback().await.unwrap();
     assert_eq!(ask(&mut connection, "SHOW transaction_read_only").await, "off");
 }
@@ -346,6 +390,19 @@ async fn advisory_locks(handle: Handle, peer: Peer) {
         transaction.commit().await.unwrap();
         assert!(waiting.try_advisory_xact_lock(key).await.unwrap());
     }
+}
+
+/// The client gives up a lock that it may have got. The server only warns where it had not, and nobody else loses one.
+async fn advisory_lock_out_of_time(handle: Handle, peer: Peer) {
+    let (mut holder, mut waiting) = (peer.connect(&handle).await, peer.connect(&handle).await);
+    let mut third = peer.connect(&handle).await;
+    let lock = holder.advisory_lock(813).await.unwrap();
+    waiting.run_script("SET lock_timeout = '50ms'").await.unwrap();
+    assert_eq!(code_of(waiting.advisory_lock(813).await), "55P03");
+    assert_eq!(ask(&mut waiting, "SELECT 'behind it'").await, "behind it");
+    assert!(third.try_advisory_lock(813).await.unwrap().is_none());
+    lock.release().await.unwrap();
+    assert!(third.try_advisory_lock(813).await.unwrap().is_some());
 }
 
 async fn copies(handle: Handle, peer: Peer) {
@@ -377,10 +434,11 @@ async fn copies(handle: Handle, peer: Peer) {
     drop(connection.copy_out("COPY item TO STDOUT").await.unwrap());
     connection.ping().await.unwrap();
 
-    // The transaction goes with the COPY before the server has answered, whatever that will be.
+    // The transaction goes with the COPY, mostly before the server has answered, whatever that will be. A fast one may
+    // answer within the one poll, which has to leave as little behind.
     for sql in ["COPY item FROM STDIN", "COPY item TO STDOUT", "COPY nothing FROM STDIN", "SELECT 1"] {
         let mut transaction = connection.begin(TransactionOptions::default()).await.unwrap();
-        assert!(poll_once(transaction.copy_in(sql)).await.is_none());
+        drop(poll_once(transaction.copy_in(sql)).await);
         drop(transaction);
         connection.ping().await.unwrap();
     }
@@ -410,7 +468,7 @@ async fn messages_of_a_channel(handle: Handle, peer: Peer) {
         // A server that ends the connection says so, and the next call connects again.
         let end = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN%'";
         assert_eq!(sender.execute(end, &[]).await.unwrap(), 1);
-        assert_eq!(refusal(subscription.next().await).diagnostic.code.as_str(), "57P01");
+        assert_eq!(code_of(subscription.next().await), "57P01");
     }
 }
 
@@ -459,7 +517,7 @@ async fn connections_of_a_pool(handle: Handle, peer: Peer) {
     drop(lent);
 
     // The same session, without what the caller before left in it.
-    let mut lent = within_patience(&handle, "a reset", pool.take()).await.unwrap();
+    let mut lent = pool.take().await.unwrap();
     assert_eq!(ask(&mut lent, process).await, first);
     assert_eq!(ask(&mut lent, "SHOW search_path").await, "\"$user\", public");
     assert_eq!(ask(&mut lent, "SELECT count(*)::text FROM pg_locks WHERE locktype = 'advisory'").await, "0");
@@ -473,5 +531,5 @@ async fn connections_of_a_pool(handle: Handle, peer: Peer) {
     let mut lent = pool.take().await.unwrap();
     assert_ne!(ask(&mut lent, process).await, first);
     drop(lent);
-    within_patience(&handle, "the end of a pool", pool.close()).await;
+    pool.close().await;
 }

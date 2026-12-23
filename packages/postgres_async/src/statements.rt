@@ -2,6 +2,8 @@
 
 //! Which statements a connection has prepared at the server, and what to do for the next one, without IO.
 
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::sync::Arc;
 
 use rattlebell__postgres::{Column, DataType, Format, Value};
@@ -10,12 +12,23 @@ use crate::row::is_readable;
 
 /// The most memory for the columns of one statement, more than those of any statement PostgreSQL takes, which have 1664
 /// columns at most. A server that answers more is asked for them at each use, so it can not fill the memory with them.
-const COLUMNS_MAX: usize = 256 * 1024;
+const COLUMNS_MAX_BYTES: usize = 256 * 1024;
+
+/// The first words of the statements whose columns the server holds fixed: it checks them at each Bind, and refuses one
+/// whose columns changed.
+///
+/// Of any other it says nothing. `FETCH` and `EXECUTE` take their columns from the cursor or the statement that has the
+/// name at that moment, so with the columns of an earlier use a row would be read as what it is not. The list names
+/// the safe words, since one that is missing here costs no more than the binary form.
+const WORDS_WITH_FIXED_COLUMNS: [&str; 8] =
+    ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "VALUES", "TABLE"];
 
 /// The prepared statements of a connection, at most as many as its limit. With the limit 0 it stores nothing, and each
 /// statement goes by the unnamed one.
 ///
-/// A name is never used twice, so an answer that comes late can not meet another statement.
+/// A name is never used twice, so an answer that comes late can not meet another statement. Its `Debug` leaves out the
+/// texts of the statements.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StatementCache {
     limit: usize,
     /// How many names were given.
@@ -26,13 +39,20 @@ pub struct StatementCache {
     unclosed: Vec<String>,
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Entry {
     sql: String,
     plan: Plan,
 }
 
+impl fmt::Debug for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Entry {{ plan: {:?}, .. }}", self.plan)
+    }
+}
+
 /// How to run a statement.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Plan {
     /// Its name at the server.
     pub name: String,
@@ -40,7 +60,7 @@ pub struct Plan {
     pub types: Vec<DataType>,
     /// Whether the server has it, or will have by the requests before this one.
     pub is_prepared: bool,
-    /// What it answers, each column with the format to ask for, or `None` until the server has said it.
+    /// What it answers, each column with the format to ask for, or `None` where the server has to say it at this use.
     pub columns: Option<Arc<Vec<Column>>>,
 }
 
@@ -61,7 +81,7 @@ impl StatementCache {
         let known = position.map(|index| self.entries.remove(index));
         let known_types = known.as_ref().map(|entry| entry.plan.types.clone()).unwrap_or_default();
         if let Some(entry) = known {
-            if fits(&entry.plan.types, &types) {
+            if has_fitting_types(&entry.plan.types, &types) {
                 let plan = entry.plan.clone();
                 self.entries.push(entry);
                 return plan;
@@ -93,13 +113,16 @@ impl StatementCache {
         self.unclosed.push(name);
     }
 
-    /// The server said what the statement `name` answers. Later uses ask for the binary form where `Value` reads it.
+    /// The server said what the statement `name` answers. Later uses ask for the binary form where `Value` reads it,
+    /// unless its columns may change without a word from the server, or take too much memory to keep: then each use
+    /// asks for them again.
     pub fn describe(&mut self, name: &str, columns: &[Column]) {
         let size = columns.iter().map(|column| size_of::<Column>() + column.name.len()).sum::<usize>();
-        if size > COLUMNS_MAX {
+        if size > COLUMNS_MAX_BYTES {
             return;
         }
-        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.plan.name == name) {
+        let known = self.entries.iter_mut().find(|entry| entry.plan.name == name);
+        if let Some(entry) = known.filter(|entry| has_fixed_columns(&entry.sql)) {
             entry.plan.columns = Some(Arc::new(with_formats(columns, |column| {
                 if is_readable(column.data_type) { Format::Binary } else { Format::Text }
             })));
@@ -151,7 +174,14 @@ fn is_text(data_type: DataType) -> bool {
     matches!(data_type, DataType::TEXT | DataType::VARCHAR | DataType::BPCHAR | DataType::NAME)
 }
 
-fn fits(declared: &[DataType], wanted: &[Option<DataType>]) -> bool {
+/// Whether the server holds the columns of `sql` fixed, by its first word.
+fn has_fixed_columns(sql: &str) -> bool {
+    let text = sql.trim_start_matches(|sign: char| sign == '(' || sign.is_ascii_whitespace());
+    let end = text.find(|sign: char| !sign.is_ascii_alphanumeric() && sign != '_').unwrap_or(text.len());
+    WORDS_WITH_FIXED_COLUMNS.iter().any(|word| word.eq_ignore_ascii_case(&text[..end]))
+}
+
+fn has_fitting_types(declared: &[DataType], wanted: &[Option<DataType>]) -> bool {
     declared.len() == wanted.len()
         && declared.iter().zip(wanted).all(|(declared, wanted)| wanted.is_none_or(|wanted| wanted == *declared))
 }

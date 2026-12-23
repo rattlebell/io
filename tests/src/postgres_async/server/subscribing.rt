@@ -6,9 +6,11 @@ use beasync::time::sleep;
 use beasync::{join, join_all, race, Either, Handle};
 use rattlebell__postgres_async::{Channel, Config, Error, Heard, Subscription};
 
-use super::messages::{complete, done, failure, notice, notification, ready, refused, IDLE};
-use super::script::{plain_config, Host, Peer, END, ROOMY};
-use crate::runtime::{patience, poll_once, run_on_runtime, within_patience};
+use super::script::{beside, drip, plain_config, Host, Peer, END};
+use crate::memory::ROOMY;
+use crate::postgres_async::harness::code_of;
+use crate::postgres_async::messages::{complete, done, failure, notice, notification, ready, refused, IDLE};
+use crate::runtime::{patience, poll_now, poll_once, run_on_runtime, short_deadline, until_ready};
 
 const LISTEN: &str = "Query LISTEN \"orders\";LISTEN \"Say \"\"hi\"\"\";";
 
@@ -34,8 +36,7 @@ fn subscribe(handle: &Handle, config: Config) -> (Host, Subscription) {
 /// The next connection of the subscription, up to the answer that it listens.
 async fn let_listen(host: &Host) -> Peer {
     let mut peer = host.greeted().await;
-    peer.hears(&[LISTEN]).await;
-    peer.says(&[complete("LISTEN"), done("LISTEN", IDLE)].concat()).await;
+    peer.answers(&[LISTEN], &[complete("LISTEN"), done("LISTEN", IDLE)].concat()).await;
     peer
 }
 
@@ -45,9 +46,9 @@ async fn listening(host: &Host, subscription: &mut Subscription) -> Peer {
     peer
 }
 
-/// The payload of the message that comes next.
-async fn payload(handle: &Handle, subscription: &mut Subscription) -> String {
-    match within_patience(handle, "a message", subscription.next()).await {
+/// The payload of `heard`, which has to be a message on the channel `orders`.
+fn payload_of(heard: Result<Heard, Error>) -> String {
+    match heard {
         Ok(Heard::Notification(heard)) => {
             assert_eq!(heard.channel, "orders");
             heard.payload
@@ -62,7 +63,7 @@ async fn messages_in_their_order(handle: Handle) {
     let said = [notification("orders", "one"), notice(), notification("orders", ""), notification("orders", "three")];
     peer.says(&said.concat()).await;
     for expected in ["one", "", "three"] {
-        assert_eq!(payload(&handle, &mut subscription).await, expected);
+        assert_eq!(payload_of(subscription.next().await), expected);
     }
     drop(subscription);
     peer.hears(&[END]).await;
@@ -74,14 +75,11 @@ async fn listening_again_after_a_break(handle: Handle) {
     let mut peer = listening(&host, &mut subscription).await;
     peer.says(&[notification("orders", "last"), failure("FATAL", "57P01")].concat()).await;
     drop(peer);
-    assert_eq!(payload(&handle, &mut subscription).await, "last");
-    match subscription.next().await {
-        Err(Error::Server(error)) => assert_eq!(error.diagnostic.code.as_str(), "57P01"),
-        other => panic!("{:?}", other),
-    }
+    assert_eq!(payload_of(subscription.next().await), "last");
+    assert_eq!(code_of(subscription.next().await), "57P01");
     let mut peer = listening(&host, &mut subscription).await;
     peer.says(&notification("orders", "first")).await;
-    assert_eq!(payload(&handle, &mut subscription).await, "first");
+    assert_eq!(payload_of(subscription.next().await), "first");
 
     drop(peer);
     assert!(matches!(subscription.next().await, Err(Error::Socket(_))));
@@ -106,48 +104,27 @@ async fn refused_to_listen(handle: Handle) {
     let (host, mut subscription) = subscribe(&handle, plain_config());
     let refusing = async {
         let mut peer = host.greeted().await;
-        peer.hears(&[LISTEN]).await;
-        peer.says(&refused("25006", IDLE)).await;
+        peer.answers(&[LISTEN], &refused("25006", IDLE)).await;
         peer.hears(&[END]).await;
     };
-    match join(subscription.next(), refusing).await.0 {
-        Err(Error::Server(error)) => assert_eq!(error.diagnostic.code.as_str(), "25006"),
-        other => panic!("{:?}", other),
-    }
+    assert_eq!(code_of(beside(subscription.next(), refusing).await), "25006");
     listening(&host, &mut subscription).await;
 }
 
 async fn dropped_behind_each_byte(handle: Handle) {
     let (host, mut subscription) = subscribe(&handle, plain_config());
     let mut peer = listening(&host, &mut subscription).await;
-    let mut heard = Vec::new();
-    for number in 0..3 {
-        for byte in notification("orders", &format!("message {}", number)) {
-            peer.says(&[byte]).await;
-            // One poll more than a byte needs, since a call may let other tasks go first.
-            for _ in 0..2 {
-                if let Some(next) = poll_once(subscription.next()).await {
-                    heard.push(next.unwrap());
-                }
-            }
-        }
-    }
-    let payloads: Vec<&str> = heard
-        .iter()
-        .map(|heard| match heard {
-            Heard::Notification(notification) => notification.payload.as_str(),
-            Heard::Listening => panic!("the connection broke"),
-        })
-        .collect();
-    assert_eq!(payloads, ["message 0", "message 1", "message 2"]);
+    let messages = ["message 0", "message 1", "message 2"];
+    let said = messages.map(|message| notification("orders", message)).concat();
+    let heard = drip(&mut peer, &said, || poll_now(subscription.next())).await;
+    assert_eq!(heard.into_iter().map(payload_of).collect::<Vec<_>>(), messages);
 }
 
 /// The attempt goes on with the next call in the place of a new one.
 async fn dropped_while_it_connects(handle: Handle) {
     let (host, mut subscription) = subscribe(&handle, plain_config());
     let steps = async {
-        let mut peer = host.dialled().await;
-        peer.greet().await;
+        let mut peer = host.greeted().await;
         peer.hears(&[LISTEN]).await;
         peer
     };
@@ -166,16 +143,17 @@ async fn dropped_while_it_connects(handle: Handle) {
     assert!(host.is_left_alone());
 }
 
-fn impatient_config(silence: u64, call: u64) -> Config {
+/// Asks after `silence` milliseconds without a word of the server, and waits for `call` for each answer.
+fn impatient_config(silence: u64, call: Duration) -> Config {
     let mut config = plain_config();
     config.deadlines.silence = Duration::from_millis(silence);
-    config.deadlines.call = Duration::from_millis(call);
+    config.deadlines.call = call;
     config
 }
 
 /// A server that is gone without a word is found out by a question, and replaced.
 async fn silent_server(handle: Handle) {
-    let (host, mut subscription) = subscribe(&handle, impatient_config(40, 60));
+    let (host, mut subscription) = subscribe(&handle, impatient_config(40, Duration::from_millis(60)));
     let start = Instant::now();
     let mut peer = listening(&host, &mut subscription).await;
     assert!(matches!(subscription.next().await, Err(Error::TimedOut)));
@@ -186,18 +164,15 @@ async fn silent_server(handle: Handle) {
 
 /// A server that answers each question keeps the connection for as long as it likes.
 async fn question_that_is_answered(handle: Handle) {
-    let mut config = impatient_config(20, 0);
-    config.deadlines.call = patience();
-    let (host, mut subscription) = subscribe(&handle, config);
+    let (host, mut subscription) = subscribe(&handle, impatient_config(20, patience()));
     let mut peer = listening(&host, &mut subscription).await;
     let answering = async {
         for _ in 0..4 {
-            peer.hears(&["Query "]).await;
-            peer.says(&ready(IDLE)).await;
+            peer.answers(&["Query "], &ready(IDLE)).await;
         }
         peer.says(&notification("orders", "at last")).await;
     };
-    assert_eq!(join(payload(&handle, &mut subscription), answering).await.0, "at last");
+    assert_eq!(payload_of(beside(subscription.next(), answering).await), "at last");
     assert!(host.is_left_alone());
 }
 
@@ -210,16 +185,13 @@ async fn late_callers(handle: Handle) {
 /// A caller asks the server by one call, is away for longer than the server has for its answer, and comes back. The
 /// answer lies there all the while, so the connection stands.
 async fn late_caller(handle: &Handle, calls_before: usize) {
-    let (host, mut subscription) = subscribe(handle, impatient_config(5, 100));
+    let (host, mut subscription) = subscribe(handle, impatient_config(5, short_deadline()));
     let mut peer = listening(&host, &mut subscription).await;
     for _ in 0..calls_before {
         assert!(poll_once(subscription.next()).await.is_none());
     }
-    match race(subscription.next(), peer.hears(&["Query "])).await {
-        Either::First(heard) => panic!("{:?}", heard),
-        Either::Second(()) => {}
-    }
+    until_ready(subscription.next(), peer.hears(&["Query "])).await;
     peer.says(&[ready(IDLE), notification("orders", "for you")].concat()).await;
-    sleep(handle, Duration::from_millis(101)).await;
-    assert_eq!(payload(handle, &mut subscription).await, "for you", "behind {} calls", calls_before);
+    sleep(handle, short_deadline() + Duration::from_millis(1)).await;
+    assert_eq!(payload_of(subscription.next().await), "for you", "behind {} calls", calls_before);
 }

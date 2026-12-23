@@ -9,7 +9,6 @@ use crate::debtor::Debtor;
 use crate::error::Error;
 use crate::session::{savepoint_name, Owed};
 use crate::transaction_options::TransactionOptions;
-use crate::wire::within;
 
 /// A transaction, or a savepoint within one. It stands for the connection: call `query` and the others on it.
 ///
@@ -27,8 +26,7 @@ impl Connection {
     /// `Transaction::savepoint` begins one within another.
     #[unconfined]
     pub async fn begin(&mut self, options: TransactionOptions) -> Result<Transaction<'_>, Error> {
-        let (handle, most) = self.patience();
-        within(&handle, most, begin_transaction(self, options)).await
+        self.call_deadline().hold(begin_transaction(self, options)).await
     }
 }
 
@@ -45,22 +43,16 @@ async fn begin_transaction(
     Ok(Transaction { debtor, depth: 0 })
 }
 
-#[unconfined]
-async fn begin_savepoint(connection: &mut Connection, depth: u32) -> Result<Transaction<'_>, Error> {
-    connection.wire.settle().await?;
-    let statement = format!("SAVEPOINT {}", savepoint_name(depth));
-    let (debtor, _) = Debtor::begin(connection, &statement, Owed::RollbackTo { depth }).await?;
-    Ok(Transaction { debtor, depth })
-}
-
 impl Transaction<'_> {
     /// Begins a savepoint, a transaction within this one: its rollback leaves what this one did before, and its commit
     /// holds once this one commits.
     #[unconfined]
     pub async fn savepoint(&mut self) -> Result<Transaction<'_>, Error> {
-        let (handle, most) = self.patience();
         let depth = self.depth + 1;
-        within(&handle, most, begin_savepoint(self.debtor.connection, depth)).await
+        let statement = format!("SAVEPOINT {}", savepoint_name(depth));
+        let debt = Owed::RollbackTo { depth };
+        let (debtor, _) = self.call_deadline().hold(Debtor::begin(self.debtor.connection, &statement, debt)).await?;
+        Ok(Transaction { debtor, depth })
     }
 
     /// Commits. Where a statement of it had failed, the server rolls back in its place, which is `Error::RolledBack`.
@@ -69,15 +61,13 @@ impl Transaction<'_> {
     /// not. Any other error means that nothing of it stays.
     #[unconfined]
     pub async fn commit(mut self) -> Result<(), Error> {
-        let (handle, most) = self.patience();
-        within(&handle, most, self.finish()).await
+        self.call_deadline().hold(self.finish()).await
     }
 
     /// Rolls back what was done since it began.
     #[unconfined]
     pub async fn rollback(mut self) -> Result<(), Error> {
-        let (handle, most) = self.patience();
-        within(&handle, most, self.debtor.pay()).await
+        self.call_deadline().hold(self.debtor.pay()).await
     }
 
     #[unconfined]

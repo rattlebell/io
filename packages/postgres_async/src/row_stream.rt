@@ -6,7 +6,6 @@ use crate::connection::Connection;
 use crate::error::Error;
 use crate::row::Row;
 use crate::session::{Sequence, SessionEvent, Statement};
-use crate::wire::within;
 
 /// The rows of a statement, read one at a time. The server sends them a portion at a time and waits between two, so an
 /// answer of any size takes the memory of one portion at most.
@@ -33,10 +32,9 @@ impl Connection {
     ) -> Result<RowStream<'_>, Error> {
         let portion = portion.max(1);
         let sequence = Sequence::Portion { statement: Statement { sql, parameters }, max_rows: portion };
-        let (handle, most) = self.patience();
         // It stands before the statement is sent, so a call that is dropped leaves none open at the server.
         let stream = RowStream { connection: self, portion, is_over: false };
-        within(&handle, most, stream.connection.wire.start(sequence)).await?;
+        stream.connection.call_deadline().hold(stream.connection.wire.start(sequence)).await?;
         Ok(stream)
     }
 }
@@ -45,23 +43,19 @@ impl RowStream<'_> {
     /// The next row, or `None` at the end and after an `Err`. A call that is dropped before it is ready loses no row.
     #[unconfined]
     pub async fn next(&mut self) -> Result<Option<Row>, Error> {
-        let (handle, most) = self.connection.patience();
-        within(&handle, most, self.read_row()).await
+        self.connection.call_deadline().hold(self.read_row()).await
     }
 
     #[unconfined]
     async fn read_row(&mut self) -> Result<Option<Row>, Error> {
         let wire = &mut self.connection.wire;
         while !self.is_over {
-            match wire.next_event().await? {
-                SessionEvent::Row(row) => return Ok(Some(row)),
-                SessionEvent::Suspended => wire.session.resume(self.portion)?,
-                SessionEvent::Complete(_) => wire.session.sync()?,
-                SessionEvent::Ready => self.is_over = true,
-                SessionEvent::Failed { error, .. } => {
-                    self.is_over = true;
-                    return Err(wire.settle_after(Error::Server(error)).await);
-                }
+            let answer = wire.next_answer().await;
+            self.is_over = matches!(answer, Ok(None) | Err(Error::Server(_)));
+            match answer? {
+                Some(SessionEvent::Row(row)) => return Ok(Some(row)),
+                Some(SessionEvent::Suspended) => wire.session.resume(self.portion)?,
+                Some(SessionEvent::Complete(_)) => wire.session.sync()?,
                 _ => {}
             }
         }

@@ -1,10 +1,9 @@
 use std::collections::HashSet;
 
-use rattlebell__postgres::Format;
 use rattlebell__postgres_async::statements::{Plan, StatementCache};
-use rattlebell__postgres_async::{Array, DataType, Value};
+use rattlebell__postgres_async::{Array, DataType, Format, Value};
 
-use super::samples::column;
+use super::samples::{column, ENUM_OID};
 
 pub fn run() {
     without_a_cache();
@@ -14,6 +13,7 @@ pub fn run() {
     types_of_the_parameters();
     types_that_stay();
     descriptions();
+    texts_with_fixed_columns();
     forgotten_ones();
 }
 
@@ -141,31 +141,61 @@ fn types_that_stay() {
 
 fn descriptions() {
     let mut cache = StatementCache::new(1);
-    let name = cache.plan("a", &[]).name;
-    assert!(cache.plan("a", &[]).columns.is_none());
-    let mood = DataType::from_oid(70_000);
+    let [a, b, c] = ["SELECT a", "SELECT b", "SELECT c"];
+    let name = cache.plan(a, &[]).name;
+    assert!(cache.plan(a, &[]).columns.is_none());
+    let mood = DataType::from_oid(ENUM_OID);
     let described = [column("id", DataType::INT8), column("mood", mood), column("ids", DataType::INT8_ARRAY)];
     cache.describe(&name, &described);
-    let columns = cache.plan("a", &[]).columns.unwrap();
+    let columns = cache.plan(a, &[]).columns.unwrap();
     let formats: Vec<_> = columns.iter().map(|column| (column.name.as_str(), column.format)).collect();
     let (text, binary) = (Some(Format::Text), Some(Format::Binary));
     assert_eq!(formats, [("id", binary), ("mood", text), ("ids", binary)]);
     // One that answers nothing is described as well.
     cache.describe(&name, &[]);
-    assert_eq!(cache.plan("a", &[]).columns.map(|columns| columns.len()), Some(0));
+    assert_eq!(cache.plan(a, &[]).columns.map(|columns| columns.len()), Some(0));
 
     // The answer for a statement that had to go meanwhile meets no other one.
-    let name_of_b = cache.plan("b", &[]).name;
+    let name_of_b = cache.plan(b, &[]).name;
     cache.describe(&name, &[column("id", DataType::INT8)]);
-    assert!(cache.plan("b", &[]).columns.is_none());
+    assert!(cache.plan(b, &[]).columns.is_none());
 
     // The most columns PostgreSQL gives, each with the longest name, are kept, and more memory than that is not.
     let widest = vec![column(&"n".repeat(63), DataType::INT8); 1664];
     cache.describe(&name_of_b, &widest);
-    assert_eq!(cache.plan("b", &[]).columns.map(|columns| columns.len()), Some(1664));
-    let name_of_c = cache.plan("c", &[]).name;
+    assert_eq!(cache.plan(b, &[]).columns.map(|columns| columns.len()), Some(1664));
+    let name_of_c = cache.plan(c, &[]).name;
     cache.describe(&name_of_c, &[column(&"n".repeat(256 * 1024), DataType::INT8)]);
-    assert!(cache.plan("c", &[]).columns.is_none());
+    assert!(cache.plan(c, &[]).columns.is_none());
+}
+
+/// The columns are kept only where the server refuses a statement whose columns have changed.
+fn texts_with_fixed_columns() {
+    let is_kept = |sql: &str| {
+        let mut cache = StatementCache::new(1);
+        let name = cache.plan(sql, &[]).name;
+        cache.describe(&name, &[column("id", DataType::INT8)]);
+        cache.plan(sql, &[]).columns.is_some()
+    };
+    for word in ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "VALUES", "TABLE"] {
+        for sql in [
+            format!("{} it", word),
+            format!("{} it", word.to_lowercase()),
+            format!("{}{} it", &word[..1], word[1..].to_lowercase()),
+            format!(" \t\r\n{}\nit", word),
+            format!("(({} it))", word),
+            format!(" ( (\n{}(it)))", word),
+        ] {
+            assert!(is_kept(&sql), "{:?}", sql);
+        }
+        // The word goes on, or stands behind another one.
+        for sql in [format!("{}ED it", word), format!("{}_it", word), format!("EXPLAIN {} it", word)] {
+            assert!(!is_kept(&sql), "{:?}", sql);
+        }
+    }
+    for sql in ["FETCH 1 FROM c", "EXECUTE p", "SET x = 1", "/* it */ SELECT 1", "-- it\nSELECT 1", "", " ", "(", "1"] {
+        assert!(!is_kept(sql), "{:?}", sql);
+    }
 }
 
 fn forgotten_ones() {
