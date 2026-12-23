@@ -13,8 +13,9 @@ use rattlebell__websocket_async::{
 };
 
 use super::harness::{
-    accepted, answer_to, client_side, close_payload, connected, far_deadlines, far_settings, frame, open_policy,
-    server_side, Peer, BINARY, CLOSE, HANDSHAKE, PING, PONG, ROOMY, TEXT,
+    accepted, answer_to, both_sides, client_side, close_payload, connected, far_deadlines, far_settings, frame, jam,
+    jam_messages, next, one_by_one, one_side, open_policy, server_side, text, Peer, Side, BINARY, CLOSE, HANDSHAKE,
+    NARROW, PING, PONG, ROOMY, TEXT,
 };
 use crate::http_async::server::harness::GreedySocket;
 use crate::memory::{pair, HoldingSocket};
@@ -25,9 +26,6 @@ use crate::tls_async::harness::sample;
 const TEXT_BEGINS: u8 = 0x01;
 const GOES_ON: u8 = 0x00;
 const ENDS: u8 = 0x80;
-
-/// A socket that holds less than any message of `jam`.
-pub const NARROW: usize = 64;
 
 pub fn run() {
     run_on_runtime(messages_both_ways);
@@ -40,6 +38,7 @@ pub fn run() {
     run_on_runtime(masks_of_a_client);
     run_on_runtime(socket_that_waits_for_a_flush);
     run_on_runtime(pong_without_a_call);
+    run_on_runtime(pong_for_each_ping);
     run_on_runtime(pong_during_a_long_write);
     run_on_runtime(untaken_messages_without_a_receiver);
     run_on_runtime(send_that_waits_for_room);
@@ -74,68 +73,9 @@ async fn deadlines_of_the_peer(handle: Handle) {
     }
 }
 
-/// One side of a connection, and the peer that plays the other.
-pub struct Side {
-    pub is_server: bool,
-    pub sender: Sender,
-    pub receiver: Receiver,
-    pub peer: Peer,
-}
-
-/// A server and a client, each on a connection of its own whose sockets hold `capacity` bytes in each direction.
-pub async fn both_sides(handle: &Handle, capacity: usize, settings: Settings) -> [Side; 2] {
-    let server = one_side(handle, true, capacity, settings).await;
-    [server, one_side(handle, false, capacity, settings).await]
-}
-
-/// One of them alone, for a test whose deadlines run from the start of the connection on.
-pub async fn one_side(handle: &Handle, is_server: bool, capacity: usize, settings: Settings) -> Side {
-    let (connection, peer) = if is_server {
-        server_side(handle, capacity, settings).await
-    } else {
-        client_side(handle, capacity, settings).await
-    };
-    let (sender, receiver) = connection.split();
-    Side { is_server, sender, receiver, peer }
-}
-
 /// The default limits under `deadlines`.
-pub fn under(deadlines: Deadlines) -> Settings {
+fn under(deadlines: Deadlines) -> Settings {
     Settings { deadlines, ..Settings::default() }
-}
-
-/// `far_settings` with a queue that has room only while nothing waits in it.
-pub fn one_by_one() -> Settings {
-    Settings { limits: Limits { queue: 1, ..Limits::default() }, ..far_settings() }
-}
-
-/// What `jam` sends.
-pub fn jam_messages() -> [Vec<u8>; 2] {
-    [sample(5000), sample(6000)]
-}
-
-/// Fills a connection under `one_by_one` over `NARROW` sockets: the first message is on its way and stands still until
-/// the peer reads, and the second waits in the queue.
-pub async fn jam(handle: &Handle, sender: &Sender) {
-    for message in jam_messages() {
-        within_patience(handle, "room in the queue", sender.send(message)).await.unwrap();
-    }
-}
-
-pub async fn next(handle: &Handle, receiver: &mut Receiver) -> Result<Message, Ending> {
-    within_patience(handle, "a message or the end", receiver.receive()).await
-}
-
-pub fn text(content: &str) -> Message {
-    Message::Text(String::from(content))
-}
-
-/// Shows that the connection is open. A Close would go out before the second Pong.
-pub async fn expect_open(peer: &mut Peer) {
-    for payload in [b"1", b"2"] {
-        peer.send_frame(PING, payload).await;
-        peer.expect(PONG, payload).await;
-    }
 }
 
 /// Sends a message from each side, and expects it at the other as it was.
@@ -320,6 +260,17 @@ async fn pong_without_a_call(handle: Handle) {
     }
 }
 
+/// The Pings come in one read, and a peer that measures the way to it waits for each Pong.
+async fn pong_for_each_ping(handle: Handle) {
+    for mut side in both_sides(&handle, ROOMY, far_settings()).await {
+        let payloads = [b"0", b"1", b"2", b"3", b"4"];
+        side.peer.send(&payloads.map(|payload| frame(PING, payload, side.is_server)).concat()).await;
+        for payload in payloads {
+            side.peer.expect(PONG, payload).await;
+        }
+    }
+}
+
 async fn pong_during_a_long_write(handle: Handle) {
     for mut side in both_sides(&handle, NARROW, one_by_one()).await {
         jam(&handle, &side.sender).await;
@@ -436,7 +387,7 @@ async fn untaken_messages_without_a_receiver(handle: Handle) {
             drop(receiver);
         };
         join(messages, dropping).await;
-        expect_open(&mut peer).await;
+        peer.expect_open().await;
     }
 }
 
@@ -578,7 +529,7 @@ async fn peer_that_takes_steadily(handle: Handle, is_server: bool) {
         sleep(&handle, Duration::from_millis(10)).await;
     }
     assert!(start.elapsed() > write);
-    expect_open(&mut side.peer).await;
+    side.peer.expect_open().await;
 }
 
 async fn broken_protocol(handle: Handle) {

@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use beasync::{join, Handle};
@@ -10,9 +10,11 @@ use rattlebell__base64::decode;
 use rattlebell__http_async::Answer;
 use rattlebell__net_async::{self as net, Connector, Socket};
 use rattlebell__tls_async::HandshakeError;
-use rattlebell__websocket_async::{accept, connect, connect_over, ConnectError, Connection, Message, Request};
+use rattlebell__websocket_async::{accept, connect, connect_over, ConnectError, Connection, Request};
 
-use super::harness::{answer_to, client_side, far_settings, frame, open_policy, Connecting, Peer, Stream, ROOMY, TEXT};
+use super::harness::{
+    answer_to, client_side, echo, far_settings, frame, next, open_policy, text, Connecting, Peer, Stream, ROOMY, TEXT,
+};
 use crate::http_async::server::harness::{far_deadlines, with_deadlines, with_state, Running};
 use crate::memory::{pair, MemorySocket};
 use crate::pool_async::server::begin;
@@ -78,8 +80,7 @@ async fn head_of(handle: &Handle, request: &Request) -> String {
 async fn expect_echo(handle: &Handle, client: Connection) {
     let (sender, mut receiver) = client.split();
     sender.send("hello").await.unwrap();
-    let echoed = within_patience(handle, "the echo", receiver.receive()).await;
-    assert_eq!(echoed, Ok(Message::Text(String::from("hello"))));
+    assert_eq!(next(handle, &mut receiver).await, Ok(text("hello")));
 }
 
 async fn line_and_host_of_a_request(handle: Handle) {
@@ -136,12 +137,6 @@ async fn headers_of_a_request(handle: Handle) {
 
 async fn echo_over_tcp(handle: Handle) {
     let handler = with_state(handle.clone(), |handle, request| async move {
-        let echo = |connection: Connection| async move {
-            let (sender, mut receiver) = connection.split();
-            while let Ok(message) = receiver.receive().await {
-                sender.send(message).await.unwrap();
-            }
-        };
         let answer: Answer<Stream> = accept(&handle, &request, &open_policy(far_settings()), echo).unwrap();
         answer
     });
@@ -256,8 +251,7 @@ async fn answer_and_frame_in_one_write(handle: Handle) {
     let client = answered(&handle, &request, answer, false).await.unwrap();
     assert_eq!(client.subprotocol(), Some("chat"));
     let (_sender, mut receiver) = client.split();
-    let first = within_patience(&handle, "the first message", receiver.receive()).await;
-    assert_eq!(first, Ok(Message::Text(String::from("early"))));
+    assert_eq!(next(&handle, &mut receiver).await, Ok(text("early")));
 
     let (client, _peer) = client_side(&handle, ROOMY, far_settings()).await;
     assert_eq!(client.subprotocol(), None);

@@ -11,7 +11,7 @@ use beasync::Handle;
 use rattlebell__http_async::{Answer, Body, Deadlines, Incoming, Request, Response, Settings, Socket, Status};
 use rattlebell__websocket_async::{accept, Closed, Connection, Origins, Policy, Sender};
 
-use super::harness::{close_payload, far_settings, frame, open_policy, Peer, CLOSE, HANDSHAKE, ROOMY, TEXT};
+use super::harness::{close_payload, echo, far_settings, frame, open_policy, Peer, CLOSE, HANDSHAKE, ROOMY, TEXT};
 use crate::http_async::server::harness::{
     far_deadlines, get, path_of, serve_one, with_deadlines, Client, DropWitness, Running, Work,
 };
@@ -66,15 +66,6 @@ where
 }
 
 async fn end_at_once(_connection: Connection) {}
-
-async fn echo(connection: Connection) {
-    let (sender, mut receiver) = connection.split();
-    while let Ok(message) = receiver.receive().await {
-        if sender.send(message).await.is_err() {
-            break;
-        }
-    }
-}
 
 /// `HANDSHAKE` with `lines` behind its other headers, each with its line end.
 fn handshake_with(lines: &str) -> Vec<u8> {
