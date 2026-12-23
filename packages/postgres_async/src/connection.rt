@@ -1,0 +1,196 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use beasync::Handle;
+use rattlebell__postgres::Value;
+
+use crate::channel::Channel;
+use crate::error::Error;
+use crate::row::Row;
+use crate::session::{Sequence, SessionEvent, Statement};
+use crate::wire::{within, Wire};
+
+/// What the server answered to one statement.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Answer {
+    /// Its rows, empty for a statement that answers none.
+    pub rows: Vec<Row>,
+    /// How many rows it changed, or how many it answered where it changed none, such as for a SELECT.
+    pub changed: u64,
+}
+
+/// A session with the server, ready for statements.
+///
+/// Each call that may wait has `Deadlines::call` for all it does. One that is dropped or out of time leaves the connection
+/// in order: what it sent may still run at the server, and the next call first waits for that, reads its answer to the
+/// end, and drops it. `cancel_request` cuts that wait short. The transaction, the stream, the COPY, or the lock that
+/// was dropped gets its end in the same way.
+///
+/// Dropping the connection ends it at once, and the server rolls back what was open. `close` is the orderly way.
+///
+/// What the server says beside the answers is dropped: notices, the messages of NOTIFY, for which there is
+/// `Database::subscribe`, and changes of its settings.
+///
+/// It holds a socket and secrets, so it has no `Debug`, no comparison, and no `Hash`.
+pub struct Connection {
+    pub(crate) wire: Wire,
+    /// The address of the server that was reached.
+    address: SocketAddr,
+    call_deadline: Duration,
+    result_max: usize,
+}
+
+impl Connection {
+    pub(crate) fn new(
+        wire: Wire,
+        address: SocketAddr,
+        call_deadline: Duration,
+        result_max: usize,
+    ) -> Connection {
+        Connection { wire, address, call_deadline, result_max }
+    }
+
+    /// Runs one statement and gives its rows, at most as many as `ResponseLimits::result` allows. `stream` reads more.
+    ///
+    /// `parameters` are the values of `$1`, `$2`, and on. They go beside the statement, so nothing in them is read as
+    /// SQL. The server prepares each statement once and keeps it for the next use, up to `Config::cached_statements`.
+    #[unconfined]
+    pub async fn query(&mut self, sql: &str, parameters: &[Value]) -> Result<Vec<Row>, Error> {
+        Ok(self.run_one(sql, parameters).await?.rows)
+    }
+
+    /// Runs one statement and gives how many rows it changed, or how many it answered where it changed none.
+    #[unconfined]
+    pub async fn execute(&mut self, sql: &str, parameters: &[Value]) -> Result<u64, Error> {
+        Ok(self.run_one(sql, parameters).await?.changed)
+    }
+
+    /// Runs several statements in one go, without a wait for the answer of one before the next is sent, and gives the
+    /// answer of each in their order.
+    ///
+    /// The server stops at the first one that fails, whose error comes back in the place of all answers. Unless a
+    /// transaction is open it runs them all in one of their own, so nothing of them stays then.
+    #[unconfined]
+    pub async fn run(&mut self, statements: &[Statement<'_>]) -> Result<Vec<Answer>, Error> {
+        if statements.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (handle, most) = self.patience();
+        within(&handle, most, self.collect_answers(statements)).await
+    }
+
+    /// Runs `sql`, one statement or several with a semicolon between them, such as a migration. It takes no parameters,
+    /// drops the rows, and runs all in one transaction unless `sql` holds a BEGIN or a COMMIT of its own.
+    ///
+    /// Never write a value of a user into `sql`: that is what the parameters of the other calls are for.
+    #[unconfined]
+    pub async fn run_script(&mut self, sql: &str) -> Result<(), Error> {
+        let (handle, most) = self.patience();
+        within(&handle, most, self.finish_script(sql)).await
+    }
+
+    /// Sends `payload`, of less than 8000 bytes, to whoever listens to `channel`. Within a transaction it goes out with
+    /// the commit.
+    #[unconfined]
+    pub async fn notify(&mut self, channel: &Channel, payload: &str) -> Result<(), Error> {
+        self.execute("SELECT pg_notify($1, $2)", &[Value::from(channel.as_str()), Value::from(payload)]).await?;
+        Ok(())
+    }
+
+    /// Asks the server for a word, to learn whether it still answers.
+    #[unconfined]
+    pub async fn ping(&mut self) -> Result<(), Error> {
+        self.run_script("").await
+    }
+
+    /// Whether TLS protects the connection, which with `TlsMode::Prefer` or `TlsMode::Allow` the server decides.
+    pub fn is_encrypted(&self) -> bool {
+        self.wire.is_encrypted()
+    }
+
+    /// Gives each later call `most` in the place of `Deadlines::call`, such as for a migration. `Duration::MAX` means for
+    /// ever.
+    pub fn set_call_deadline(&mut self, most: Duration) {
+        self.call_deadline = most;
+    }
+
+    /// What asks the server to cancel the statement that runs here, for `Database::cancel` in another task. Take it before
+    /// the call. A server that gave no key for it, as some poolers do, has none.
+    pub fn cancel_request(&self) -> Option<CancelRequest> {
+        Some(CancelRequest {
+            address: self.address,
+            message: self.wire.session.cancel_request()?,
+            is_encrypted: self.is_encrypted(),
+        })
+    }
+
+    /// Ends the connection in the way the server expects.
+    #[unconfined]
+    pub async fn close(mut self) {
+        let (handle, most) = self.patience();
+        // The connection is over either way, since the socket drops with `self`.
+        let _ = within(&handle, most, self.wire.close()).await;
+    }
+
+    /// What `within` needs for a call.
+    #[unconfined]
+    pub(crate) fn patience(&self) -> (Handle, Duration) {
+        (self.wire.handle().clone(), self.call_deadline)
+    }
+
+    #[unconfined]
+    async fn run_one(&mut self, sql: &str, parameters: &[Value]) -> Result<Answer, Error> {
+        let mut answers = self.run(&[Statement { sql, parameters }]).await?;
+        Ok(answers.pop().unwrap_or(Answer { rows: Vec::new(), changed: 0 }))
+    }
+
+    #[unconfined]
+    async fn collect_answers(&mut self, statements: &[Statement<'_>]) -> Result<Vec<Answer>, Error> {
+        self.wire.start(Sequence::Whole(statements)).await?;
+        let mut answers = Vec::with_capacity(statements.len());
+        let mut rows = Vec::new();
+        let mut size = 0usize;
+        loop {
+            match self.wire.next_event().await? {
+                SessionEvent::Row(row) => {
+                    size = size.saturating_add(row.size());
+                    if size > self.result_max {
+                        // To read the rest would take as long as the server likes.
+                        self.wire.session.end();
+                        return Err(Error::ResultTooLarge);
+                    }
+                    rows.push(row);
+                }
+                SessionEvent::Complete(completion) => {
+                    answers.push(Answer { rows: std::mem::take(&mut rows), changed: completion.changed });
+                }
+                SessionEvent::Failed { error, .. } => {
+                    return Err(self.wire.settle_after(Error::Server(error)).await);
+                }
+                SessionEvent::Ready => return Ok(answers),
+                _ => {}
+            }
+        }
+    }
+
+    #[unconfined]
+    async fn finish_script(&mut self, sql: &str) -> Result<(), Error> {
+        self.wire.settle().await?;
+        self.wire.session.run_script(sql)?;
+        self.wire.finish().await?;
+        Ok(())
+    }
+}
+
+/// The request to cancel what one connection runs. It stays good as long as that connection stands.
+///
+/// It holds a secret of the session, so it has no `Debug`, no comparison, and no `Hash`.
+#[derive(Clone)]
+pub struct CancelRequest {
+    pub(crate) address: SocketAddr,
+    pub(crate) message: Vec<u8>,
+    pub(crate) is_encrypted: bool,
+}

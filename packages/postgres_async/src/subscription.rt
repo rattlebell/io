@@ -1,0 +1,163 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::time::{Duration, Instant};
+
+use beasync::time::{sleep_until, timeout};
+use beasync::Handle;
+use rattlebell__secure_random::{draw, Uniform};
+
+use crate::channel::{Channel, Notification};
+use crate::connection::Connection;
+use crate::database::Database;
+use crate::dialing::Hidden;
+use crate::error::Error;
+use crate::listening::{Listening, Silence};
+use crate::session::SessionEvent;
+
+/// What a `Subscription` hears.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Heard {
+    /// The subscription listens from now on, for the first time or again after a break. Messages that were sent before may
+    /// be lost, so read now what they would have told, such as the rows that wait in a table.
+    Listening,
+    /// A message.
+    Notification(Notification),
+}
+
+/// The messages of some channels, over a connection of its own that opens again after a break.
+pub struct Subscription {
+    database: Database,
+    /// The statements that listen to every channel.
+    script: String,
+    /// The start of the times that `listening` counts.
+    began: Instant,
+    listening: Listening,
+    course: Course,
+}
+
+enum Course {
+    /// Waits for the time of the next attempt.
+    Pausing(Instant),
+    /// An attempt, kept here so that a dropped call of `next` does not start it anew.
+    Connecting(Hidden<'static, Result<Connection, Error>>),
+    Standing(Connection),
+}
+
+impl Database {
+    /// The messages of `channels`. It connects with the first call of `Subscription::next`.
+    #[unconfined]
+    pub fn subscribe(&self, channels: Vec<Channel>) -> Subscription {
+        let mut script = String::new();
+        for channel in &channels {
+            script.push_str(&channel.listen_statement());
+            script.push(';');
+        }
+        let deadlines = self.config().deadlines;
+        Subscription {
+            database: self.clone(),
+            course: Course::Connecting(Box::pin(listen(self.clone(), script.clone()))),
+            script,
+            began: Instant::now(),
+            listening: Listening::new(deadlines.silence, deadlines.call),
+        }
+    }
+}
+
+impl Subscription {
+    /// Waits for what comes next, for as long as it takes. The first is `Heard::Listening`. A call that is dropped before
+    /// it is ready loses nothing.
+    ///
+    /// An `Err` tells that the connection broke or did not come about, and the next call goes on: it connects again,
+    /// after a pause that grows from 100 milliseconds to 30 seconds while the attempts fail. So give up only on an error
+    /// that no attempt changes, such as a wrong password. While the channels are silent it asks the server from time to
+    /// time whether it still stands, as `Deadlines::silence` says.
+    ///
+    /// The messages wait in the socket and at the server until they are read, so go on calling it.
+    #[unconfined]
+    pub async fn next(&mut self) -> Result<Heard, Error> {
+        loop {
+            match &mut self.course {
+                Course::Pausing(until) => {
+                    sleep_until(self.database.handle(), *until).await;
+                    let attempt = listen(self.database.clone(), self.script.clone());
+                    self.course = Course::Connecting(Box::pin(attempt));
+                }
+                Course::Connecting(attempt) => match attempt.await {
+                    Ok(connection) => {
+                        self.listening.stand(self.began.elapsed());
+                        self.course = Course::Standing(connection);
+                        return Ok(Heard::Listening);
+                    }
+                    Err(error) => {
+                        let pause = self.listening.fail();
+                        self.pause(pause);
+                        return Err(error);
+                    }
+                },
+                Course::Standing(connection) => {
+                    match hear(self.database.handle(), connection, &mut self.listening, self.began).await {
+                        Ok(notification) => return Ok(Heard::Notification(notification)),
+                        Err(error) => {
+                            let pause = self.listening.break_down(self.began.elapsed());
+                            self.pause(pause);
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lets the connection or its attempt go, and picks the time of the next one out of a range in milliseconds.
+    #[unconfined]
+    fn pause(&mut self, (shortest, longest): (u64, u64)) {
+        // Without random bytes the longest pause does as well.
+        let millis = match Uniform::new_inclusive(shortest, longest) {
+            Ok(range) => draw(&range).unwrap_or(longest),
+            Err(_) => longest,
+        };
+        self.course = Course::Pausing(Instant::now() + Duration::from_millis(millis));
+    }
+}
+
+/// Opens a connection that listens.
+#[unconfined]
+async fn listen(database: Database, script: String) -> Result<Connection, Error> {
+    let mut connection = database.connect().await?;
+    connection.run_script(&script).await?;
+    Ok(connection)
+}
+
+/// Waits for the next message, and gives an `Err` once the connection is of no use any more.
+#[unconfined]
+async fn hear(
+    handle: &Handle,
+    connection: &mut Connection,
+    listening: &mut Listening,
+    began: Instant,
+) -> Result<Notification, Error> {
+    loop {
+        let patience = listening.patience();
+        let left = patience.until.saturating_sub(began.elapsed());
+        match timeout(handle, left, connection.wire.next_event()).await {
+            Ok(event) => {
+                let event = event?;
+                listening.hear(began.elapsed());
+                match event {
+                    SessionEvent::Notification(notification) => return Ok(notification),
+                    SessionEvent::Failed { error, .. } => return Err(Error::Server(error)),
+                    // The answer to a question of ours.
+                    _ => {}
+                }
+            }
+            Err(_) => match patience.then {
+                Silence::Ask => {
+                    connection.wire.session.run_script("")?;
+                    listening.ask(began.elapsed());
+                }
+                Silence::GiveUp => return Err(Error::TimedOut),
+            },
+        }
+    }
+}

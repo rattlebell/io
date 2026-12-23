@@ -1,0 +1,248 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use beasync::time::timeout;
+use rattlebell__pool_async::{self as pool_async, ConnectionLifecycle, Limits, Pooled, TakeError};
+use rattlebell__postgres::TransactionStatus;
+
+use crate::connection::Connection;
+use crate::database::Database;
+use crate::dialing::Hidden;
+use crate::error::{ConnectError, Error};
+use crate::session::Owed;
+
+/// Takes back what a caller may have changed in the session. The prepared statements stay, which is why this is no
+/// `DISCARD ALL`.
+const RESET: &str = "CLOSE ALL; SET SESSION AUTHORIZATION DEFAULT; RESET ALL; UNLISTEN *; \
+    SELECT pg_advisory_unlock_all(); DISCARD TEMP; DISCARD SEQUENCES";
+
+/// How long a statement whose caller is gone may go on before it is cancelled.
+const GRACE_MILLIS: u64 = 100;
+
+/// How long the way back into the pool may take. A connection that takes longer is closed.
+const RESET_SECONDS: u64 = 5;
+
+/// How long an idle connection may take to answer before it counts as dead.
+const CHECK_SECONDS: u64 = 2;
+
+/// How a pool of connections works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PoolSettings {
+    /// How many connections it keeps, and for how long.
+    pub limits: Limits,
+    /// How long a connection may lie idle before `Pool::take` asks the server whether it still stands, 30 seconds by
+    /// default. A younger one is judged by its socket alone, which does not see a server that is gone without a word.
+    pub check_after: Duration,
+}
+
+impl Default for PoolSettings {
+    fn default() -> PoolSettings {
+        PoolSettings { limits: Limits::default(), check_after: Duration::from_secs(30) }
+    }
+}
+
+/// Connections to one database, lent out one caller at a time. A clone is cheap and names the same pool.
+#[derive(Clone)]
+pub struct Pool {
+    database: Database,
+    connections: Arc<dyn Lending>,
+    settings: PoolSettings,
+}
+
+impl Database {
+    /// A pool of connections to this database, without one yet: the first calls of `Pool::take` open them.
+    #[unconfined]
+    pub fn pool(&self, settings: PoolSettings) -> Pool {
+        let sessions = Sessions { database: self.clone() };
+        let connections = pool_async::Pool::new(self.handle(), settings.limits, sessions);
+        Pool { database: self.clone(), connections: Arc::new(connections), settings }
+    }
+}
+
+impl Pool {
+    /// Lends out a connection, an idle one or a new one, in the order the callers came. `PoolLimits::wait` holds all of
+    /// it.
+    ///
+    /// The connection is as new: no transaction is open, and nothing of an earlier caller is left in its session.
+    #[unconfined]
+    pub async fn take(&self) -> Result<PooledConnection, TakeError<ConnectError>> {
+        match timeout(self.database.handle(), self.settings.limits.wait, self.take_live()).await {
+            Ok(result) => result,
+            Err(_) => Err(TakeError::TimedOut),
+        }
+    }
+
+    /// Closes the pool, and returns once every connection is gone: the idle ones at once, and each that is lent out when
+    /// it comes back.
+    #[unconfined]
+    pub async fn close(&self) {
+        self.connections.close().await;
+    }
+
+    #[unconfined]
+    async fn take_live(&self) -> Result<PooledConnection, TakeError<ConnectError>> {
+        let check_max = Duration::from_secs(CHECK_SECONDS);
+        loop {
+            let mut lent = self.connections.lend().await?;
+            let kept = lent.kept_mut();
+            // Until its reset, and for good if this call is dropped here, it goes to no other caller.
+            kept.is_clean = false;
+            let is_live = kept.idle_since.elapsed() < self.settings.check_after
+                || matches!(timeout(self.database.handle(), check_max, kept.connection.ping()).await, Ok(Ok(())));
+            if is_live {
+                return Ok(PooledConnection { database: self.database.clone(), lent: Some(lent) });
+            }
+        }
+    }
+}
+
+/// A connection of a pool, lent out until this drops. It stands for the connection: call `query` and the others on it.
+///
+/// Dropped, it goes through a reset before the next caller gets it: a statement that still runs is cancelled, an open
+/// transaction rolled back, and the settings, the locks, the temporary tables, and the cursors of the session are given
+/// up. One whose reset fails is closed.
+pub struct PooledConnection {
+    database: Database,
+    /// Filled until the drop.
+    lent: Option<Box<dyn Lent>>,
+}
+
+impl Deref for PooledConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.lent.as_ref().unwrap().kept().connection
+    }
+}
+
+impl DerefMut for PooledConnection {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.lent.as_mut().unwrap().kept_mut().connection
+    }
+}
+
+impl Drop for PooledConnection {
+    #[unconfined]
+    fn drop(&mut self) {
+        if let Some(lent) = self.lent.take() {
+            // A runtime that has ended drops the task, and the connection closes.
+            self.database.handle().spawn(give_back(self.database.clone(), lent));
+        }
+    }
+}
+
+/// Resets the connection, and gives it back with the drop.
+#[unconfined]
+async fn give_back(database: Database, mut lent: Box<dyn Lent>) {
+    let kept = lent.kept_mut();
+    let resetting = reset(&database, &mut kept.connection);
+    let outcome = timeout(database.handle(), Duration::from_secs(RESET_SECONDS), resetting).await;
+    kept.is_clean = matches!(outcome, Ok(Ok(())));
+    kept.idle_since = Instant::now();
+}
+
+/// Brings the connection back to the state in which the login gave it.
+#[unconfined]
+async fn reset(database: &Database, connection: &mut Connection) -> Result<(), Error> {
+    connection.set_call_deadline(database.config().deadlines.call);
+    let grace = Duration::from_millis(GRACE_MILLIS);
+    match timeout(database.handle(), grace, connection.wire.settle()).await {
+        Ok(settled) => settled?,
+        Err(_) => {
+            if let Some(request) = connection.cancel_request() {
+                // One that failed on its way could still reach a statement of the next caller.
+                database.cancel(&request).await?;
+            }
+            connection.wire.settle().await?;
+        }
+    }
+    if connection.wire.session.status() != TransactionStatus::Idle {
+        connection.wire.session.owe(Owed::Rollback);
+    }
+    connection.run_script(RESET).await
+}
+
+/// The lifecycle of the connections of a pool.
+struct Sessions {
+    database: Database,
+}
+
+/// A connection with what the pool knows of it.
+struct Kept {
+    connection: Connection,
+    /// Whether nothing of a caller is left in it.
+    is_clean: bool,
+    idle_since: Instant,
+}
+
+impl ConnectionLifecycle for Sessions {
+    type Connection = Kept;
+    type Error = ConnectError;
+
+    #[unconfined]
+    async fn open(&self) -> Result<Kept, ConnectError> {
+        Ok(Kept { connection: self.database.connect().await?, is_clean: true, idle_since: Instant::now() })
+    }
+
+    #[unconfined]
+    fn is_good(&self, kept: &mut Kept) -> bool {
+        kept.is_clean && kept.connection.wire.is_quiet()
+    }
+
+    #[unconfined]
+    async fn close(&self, kept: Kept) {
+        kept.connection.close().await;
+    }
+}
+
+/// The pool of `rattlebell__pool_async`, in a form a `dyn` takes. The verified build takes no type that names it with
+/// its lifecycle, since that has methods that give futures.
+trait Lending: Send + Sync {
+    #[unconfined]
+    fn lend(&self) -> Hidden<'_, Result<Box<dyn Lent>, TakeError<ConnectError>>>;
+
+    #[unconfined]
+    fn close(&self) -> Hidden<'_, ()>;
+}
+
+/// What it lends, which goes back with the drop.
+trait Lent: Send {
+    #[unconfined]
+    fn kept(&self) -> &Kept;
+
+    #[unconfined]
+    fn kept_mut(&mut self) -> &mut Kept;
+}
+
+impl Lending for pool_async::Pool<Sessions> {
+    #[unconfined]
+    fn lend(&self) -> Hidden<'_, Result<Box<dyn Lent>, TakeError<ConnectError>>> {
+        Box::pin(lend(self))
+    }
+
+    #[unconfined]
+    fn close(&self) -> Hidden<'_, ()> {
+        Box::pin(self.close())
+    }
+}
+
+#[unconfined]
+async fn lend(connections: &pool_async::Pool<Sessions>) -> Result<Box<dyn Lent>, TakeError<ConnectError>> {
+    Ok(Box::new(connections.take().await?))
+}
+
+impl Lent for Pooled<Sessions> {
+    #[unconfined]
+    fn kept(&self) -> &Kept {
+        self
+    }
+
+    #[unconfined]
+    fn kept_mut(&mut self) -> &mut Kept {
+        self
+    }
+}

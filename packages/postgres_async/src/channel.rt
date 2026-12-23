@@ -1,0 +1,60 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::error::ChannelError;
+
+/// The most bytes of a name the server holds.
+const NAME_MAX: usize = 63;
+
+/// The name of a channel of LISTEN and NOTIFY, with its case and its signs as given: `Channel::new("Orders")` is another
+/// one than the `orders` that `LISTEN Orders` means.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Channel {
+    name: String,
+}
+
+impl Channel {
+    /// The channel of this name, which has 1 to 63 bytes and no zero byte.
+    pub fn new(name: &str) -> Result<Channel, ChannelError> {
+        if name.is_empty() {
+            return Err(ChannelError::Empty);
+        }
+        if name.len() > NAME_MAX {
+            return Err(ChannelError::TooLong);
+        }
+        if name.contains('\0') {
+            return Err(ChannelError::ZeroByte);
+        }
+        Ok(Channel { name: name.to_string() })
+    }
+
+    /// The name.
+    pub fn as_str(&self) -> &str {
+        &self.name
+    }
+
+    /// The statement that listens to it. The name stands in quotes, a quote of its own doubled, since LISTEN takes no
+    /// parameter.
+    pub fn listen_statement(&self) -> String {
+        format!("LISTEN \"{}\"", self.name.replace('"', "\"\""))
+    }
+}
+
+/// A message of NOTIFY that a `Subscription` heard. Its `Debug` leaves out the payload.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Notification {
+    /// The channel it was sent on.
+    pub channel: String,
+    /// What was sent, empty if nothing was.
+    pub payload: String,
+    /// The process of the server whose session sent it.
+    pub process_id: i32,
+}
+
+impl fmt::Debug for Notification {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Notification {{ channel: {:?}, process_id: {}, .. }}", self.channel, self.process_id)
+    }
+}

@@ -1,0 +1,101 @@
+#![dialect(Rust)]
+
+use std::ops::{Deref, DerefMut};
+
+use rattlebell__postgres::Value;
+
+use crate::connection::Connection;
+use crate::debtor::Debtor;
+use crate::error::Error;
+use crate::session::{key_literal, Owed};
+use crate::transaction::Transaction;
+use crate::wire::within;
+
+/// An advisory lock of the session, held until `release` or the drop. It stands for the connection: call `query` and the
+/// others on it.
+///
+/// A lock means what the programs that take it agree on, and those that pick the same key for two things hold each other
+/// up. A session may take one several times and gives it up as often.
+///
+/// Take it outside of a transaction. Within one that failed the server refuses to give it up, so the drop there ends the
+/// connection, and the lock with it. The locks of a `Transaction` have no such corner.
+pub struct AdvisoryLock<'a> {
+    debtor: Debtor<'a>,
+}
+
+impl Connection {
+    /// Takes the lock `key`, and waits for it, for `Deadlines::call` at most.
+    #[unconfined]
+    pub async fn advisory_lock(&mut self, key: i64) -> Result<AdvisoryLock<'_>, Error> {
+        let (handle, most) = self.patience();
+        let statement = format!("SELECT pg_advisory_lock({})", key_literal(key));
+        let (debtor, _) = within(&handle, most, take_lock(self, &statement, key)).await?;
+        Ok(AdvisoryLock { debtor })
+    }
+
+    /// Takes the lock `key`, or gives `None` at once where another session holds it.
+    #[unconfined]
+    pub async fn try_advisory_lock(&mut self, key: i64) -> Result<Option<AdvisoryLock<'_>>, Error> {
+        let (handle, most) = self.patience();
+        let statement = format!("SELECT 1 WHERE pg_try_advisory_lock({})", key_literal(key));
+        let (mut debtor, taken) = within(&handle, most, take_lock(self, &statement, key)).await?;
+        if taken == 0 {
+            debtor.release();
+            return Ok(None);
+        }
+        Ok(Some(AdvisoryLock { debtor }))
+    }
+}
+
+/// Runs `statement`, which takes the lock `key`, and gives the count of its rows with the debt.
+#[unconfined]
+async fn take_lock<'a>(
+    connection: &'a mut Connection,
+    statement: &str,
+    key: i64,
+) -> Result<(Debtor<'a>, u64), Error> {
+    connection.wire.settle().await?;
+    let (debtor, completion) = Debtor::begin(connection, statement, Owed::Unlock { key }).await?;
+    Ok((debtor, completion.changed))
+}
+
+impl AdvisoryLock<'_> {
+    /// Gives the lock up.
+    #[unconfined]
+    pub async fn release(mut self) -> Result<(), Error> {
+        let (handle, most) = self.patience();
+        within(&handle, most, self.debtor.pay()).await
+    }
+}
+
+impl Transaction<'_> {
+    /// Takes the lock `key` until the transaction ends, or its savepoint rolls back, and waits for it, for
+    /// `Deadlines::call` at most.
+    #[unconfined]
+    pub async fn advisory_xact_lock(&mut self, key: i64) -> Result<(), Error> {
+        self.execute("SELECT pg_advisory_xact_lock($1)", &[Value::from(key)]).await?;
+        Ok(())
+    }
+
+    /// Takes the lock `key` as `advisory_xact_lock` does and gives `true`, or `false` at once where another session holds
+    /// it.
+    #[unconfined]
+    pub async fn try_advisory_xact_lock(&mut self, key: i64) -> Result<bool, Error> {
+        let taken = self.execute("SELECT 1 WHERE pg_try_advisory_xact_lock($1)", &[Value::from(key)]).await?;
+        Ok(taken > 0)
+    }
+}
+
+impl Deref for AdvisoryLock<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.debtor.connection
+    }
+}
+
+impl DerefMut for AdvisoryLock<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.debtor.connection
+    }
+}
