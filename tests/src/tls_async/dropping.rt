@@ -4,19 +4,19 @@
 use beasync::{join, Handle};
 use rattlebell__net_async::{is_quiet, Socket};
 
-use super::harness::{connected, run_test, sample, until_one_is_ready, ROOMY};
+use super::harness::{connected, sample, until_one_is_ready, ROOMY};
 use super::server::ALERT;
-use crate::runtime::poll_once;
+use crate::runtime::{poll_once, run_on_runtime};
 
 const CAPACITIES: [usize; 4] = [1, 3, 21, 100];
 
 pub fn run() {
-    run_test(dropped_reads);
-    run_test(dropped_writes_and_flushes);
-    run_test(dropped_writes_have_written_nothing);
-    run_test(dropped_shutdowns);
-    run_test(both_ways_at_once);
-    run_test(quiet_connections);
+    run_on_runtime(dropped_reads);
+    run_on_runtime(dropped_writes_and_flushes);
+    run_on_runtime(dropped_writes_have_written_nothing);
+    run_on_runtime(dropped_shutdowns);
+    run_on_runtime(both_ways_at_once);
+    run_on_runtime(quiet_connections);
 }
 
 async fn dropped_reads(handle: Handle) {

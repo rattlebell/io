@@ -2,15 +2,14 @@
 
 //! The shell around `Session`: it moves bytes between the machine and the socket.
 
-use std::future::{poll_fn, Future};
+use std::future::{ready, Future};
 use std::io;
-use std::pin::{pin, Pin};
+use std::pin::Pin;
 use std::sync::{Mutex, MutexGuard};
-use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
 use beasync::time::timeout;
-use beasync::{sync, yield_now, Handle};
+use beasync::{race, sync, yield_now, Handle};
 use rattlebell__datetime::DateTime;
 use rattlebell__net_async::Socket;
 use rattlebell__secure_random::array;
@@ -40,7 +39,10 @@ const READS_PER_TURN: usize = 8;
 ///   `shutdown`, so flush once you wait for an answer, as `write_all` of `rattlebell__net_async` does.
 /// - `flush` sends what is protected and flushes `S`.
 /// - `shutdown` sends all that was written and close_notify, and ends the side of `S`. Reading goes on, and from the
-///   first poll on a `write` is an error of the kind `BrokenPipe`.
+///   first poll on a `write` is an error of the kind `BrokenPipe`. It gives the error that kept the data back, else the
+///   one of the end of `S`. That `S` has no connection any more, an error of the kind `NotConnected`, is no failure: a
+///   server that closed its socket behind its own close_notify leaves it so. `Ok` says that `S` took everything, not
+///   that the server read it.
 /// - A call that is dropped before it is ready loses nothing: the next one goes on at the byte where it stopped, also
 ///   within a record.
 ///
@@ -66,7 +68,12 @@ struct Outgoing {
     is_ended: bool,
 }
 
-/// Shakes hands with the server `name` over `socket`, a connection that has carried nothing yet, within `most`.
+/// Shakes hands with the server `name` over `socket` within `most`.
+///
+/// The next bytes of `socket` have to be those of the handshake, in both directions. A protocol that asks for TLS in
+/// plain text first, as those of PostgreSQL and MySQL do, does so before the call. A client that has then already read
+/// bytes beyond the answer of the server gives the connection up: they came without protection, so anyone on the way
+/// may have sent them, and they are neither to be left out nor to be taken as data of the server.
 ///
 /// It gives a stream only once the server proved that it is `name`: its certificate is for that name and valid now, a
 /// path leads from it to an anchor of `config`, and the server holds its key. There is no switch that turns any of this
@@ -174,12 +181,7 @@ impl<S: Socket> TlsStream<S> {
     /// caller learns of the fault in any case, so an error of the socket is left out.
     #[unconfined]
     async fn send_at_once(&self) {
-        let mut sending = pin!(self.send());
-        poll_fn(|context| {
-            let _ = sending.as_mut().poll(context);
-            Poll::Ready(())
-        })
-        .await
+        let _ = race(self.send(), ready(())).await;
     }
 }
 
@@ -234,8 +236,13 @@ impl<S: Socket> Socket for TlsStream<S> {
         let sent = self.send().await;
         let mut outgoing = self.outgoing.lock().await;
         if !outgoing.is_ended {
-            self.socket.shutdown().await?;
-            outgoing.is_ended = true;
+            match self.socket.shutdown().await {
+                // The error of the send says why data is lost, and this one often only follows from it.
+                Err(error) if error.kind() != io::ErrorKind::NotConnected => return sent.and(Err(error)),
+                // Without a connection the side has ended. The kernel says so once a reset came, which is how the
+                // closed socket of a server answers the close_notify.
+                _ => outgoing.is_ended = true,
+            }
         }
         sent
     }

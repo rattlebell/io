@@ -17,6 +17,7 @@ pub(crate) struct Session {
     plaintext: Vec<u8>,
     /// How many bytes of `plaintext` the caller has.
     taken: usize,
+    /// What waits for the socket, but for what the machine still has. `output_len` and `take_output` see all of it.
     output: Vec<u8>,
     /// Why the connection ended without an orderly close. Each later read gives it.
     fault: Option<TlsError>,
@@ -25,16 +26,7 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn new(client: Client) -> Session {
-        let mut session = Session {
-            client,
-            plaintext: Vec::new(),
-            taken: 0,
-            output: Vec::new(),
-            fault: None,
-            is_shut_down: false,
-        };
-        session.collect_output();
-        session
+        Session { client, plaintext: Vec::new(), taken: 0, output: Vec::new(), fault: None, is_shut_down: false }
     }
 
     pub(crate) fn is_handshaking(&self) -> bool {
@@ -49,7 +41,6 @@ impl Session {
     /// the data before the fault is still there to take.
     pub(crate) fn receive(&mut self, bytes: &[u8]) -> Result<(), TlsError> {
         let result = if bytes.is_empty() { self.client.end_of_stream() } else { self.client.receive(bytes) };
-        self.collect_output();
         self.plaintext.drain(..self.taken);
         self.taken = 0;
         self.plaintext.append(&mut self.client.take_plaintext());
@@ -88,12 +79,8 @@ impl Session {
 
     /// Protects the first of `bytes` as at most one record, and gives their count.
     pub(crate) fn seal(&mut self, bytes: &[u8]) -> Result<usize, SendError> {
-        if let Some(refusal) = self.refusal() {
-            return Err(refusal);
-        }
         let count = bytes.len().min(RECORD_MAX);
         self.client.send(&bytes[..count])?;
-        self.collect_output();
         Ok(count)
     }
 
@@ -102,20 +89,21 @@ impl Session {
         self.is_shut_down = true;
         // The error is the fault, which the reads give.
         let _ = self.client.close();
-        self.collect_output();
     }
 
     /// How many bytes wait for the socket.
-    pub(crate) fn output_len(&self) -> usize {
+    pub(crate) fn output_len(&mut self) -> usize {
+        self.collect_output();
         self.output.len()
     }
 
     /// Hands over the bytes for the socket. Nothing of them is left.
     pub(crate) fn take_output(&mut self) -> Vec<u8> {
+        self.collect_output();
         std::mem::take(&mut self.output)
     }
 
-    /// Keeps the output of the machine here, where its length can be seen.
+    /// Moves the output of the machine here, where its length can be seen. The machine keeps what no one looked at yet.
     fn collect_output(&mut self) {
         self.output.append(&mut self.client.take_output());
     }

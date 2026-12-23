@@ -9,13 +9,17 @@ use rattlebell__x509::{Certificate, TrustAnchor};
 
 const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 
+/// The label of a certificate of OpenSSL with its rules of trust behind it.
+const TRUSTED: &[u8] = b"TRUSTED CERTIFICATE";
+
 /// The roots of a text, and how many certificates of it are none.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Roots {
     /// The certificates that could be read, in the order of the text.
     pub anchors: Vec<TrustAnchor>,
-    /// How many certificates were left out: one with broken base64 or without its end, one `rattlebell__x509` cannot
-    /// read, and one in the form `TRUSTED CERTIFICATE` of OpenSSL, whose rules of trust nothing here would follow.
+    /// How many certificates were left out: one with broken base64, one without its beginning or its end, one
+    /// `rattlebell__x509` cannot read, and one in the form `TRUSTED CERTIFICATE` of OpenSSL, whose rules of trust
+    /// nothing here would follow.
     pub left_out: usize,
 }
 
@@ -29,12 +33,14 @@ struct Block<'a> {
 /// Reads every certificate of a PEM text. A caller that needs each of them looks at `Roots::left_out`.
 ///
 /// Text between the blocks is skipped, and so is a block of another kind, such as a private key. The lines may end in
-/// CRLF and may be indented. No text panics, and the work and the memory grow with its length, which the caller bounds.
+/// CRLF, may be indented, and may start with a byte order mark, as the first line of a file does that was joined to
+/// another. Joined behind one without a line break at its end, two certificates share a line, and both are left out.
+/// No text panics, and the work and the memory grow with its length, which the caller bounds.
 pub fn parse_roots(text: &[u8]) -> Roots {
     let mut roots = Roots { anchors: Vec::new(), left_out: 0 };
     let mut open: Option<Block<'_>> = None;
-    for line in text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text).split(|byte| *byte == b'\n') {
-        let line = line.trim_ascii();
+    for line in text.split(|byte| *byte == b'\n') {
+        let line = line.strip_prefix(BYTE_ORDER_MARK).unwrap_or(line).trim_ascii();
         if let Some(label) = label_of(line, b"-----BEGIN ") {
             // A block that is still open lost its end.
             close(open.replace(Block { label, body: Vec::new() }), None, &mut roots);
@@ -53,21 +59,27 @@ fn label_of<'a>(line: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
     line.strip_prefix(prefix)?.strip_suffix(b"-----")
 }
 
-/// Takes the certificate of `block`, whose last line has the label `end`, or counts it. Any other block does nothing.
+/// Takes the certificate of `block`, whose last line has the label `end`. Where that cannot be done although one of the
+/// two lines is that of a certificate, it counts one. So a certificate that lost its first line is not lost unseen,
+/// whether no block is open at its end or one of another kind.
 fn close(block: Option<Block<'_>>, end: Option<&[u8]>, roots: &mut Roots) {
-    let Some(Block { label, body }) = block else {
+    let begins = block.as_ref().is_some_and(|block| is_certificate(block.label));
+    if !begins && !end.is_some_and(is_certificate) {
         return;
-    };
-    let anchor = match label {
-        // The second is the name older programs write.
-        b"CERTIFICATE" | b"X509 CERTIFICATE" if end == Some(label) => read_anchor(&body),
-        b"CERTIFICATE" | b"X509 CERTIFICATE" | b"TRUSTED CERTIFICATE" => None,
-        _ => return,
+    }
+    let anchor = match block {
+        Some(block) if end == Some(block.label) && block.label != TRUSTED => read_anchor(&block.body),
+        _ => None,
     };
     match anchor {
         Some(anchor) => roots.anchors.push(anchor),
         None => roots.left_out += 1,
     }
+}
+
+fn is_certificate(label: &[u8]) -> bool {
+    // The second is the name older programs write.
+    matches!(label, b"CERTIFICATE" | b"X509 CERTIFICATE") || label == TRUSTED
 }
 
 fn read_anchor(body: &[u8]) -> Option<TrustAnchor> {

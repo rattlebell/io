@@ -6,88 +6,42 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rattlebell__net_async::{write_all, Socket};
+use rattlebell__net_async::Socket;
 
 use super::server::Writer;
 use crate::memory::MemorySocket;
 
-/// Changes one byte of what comes, or cuts it off.
-pub struct Meddler {
+/// Fails at the end of its side, as a socket of the kernel does once the server has reset the connection, and at its
+/// writes from the moment the test says so.
+pub struct Failing {
     socket: MemorySocket,
-    /// The place of the byte that is changed.
-    changed: Option<usize>,
-    /// How many bytes come before the end.
-    end: usize,
-    /// How many bytes came.
-    seen: AtomicUsize,
+    /// The error of each `shutdown`.
+    of_shutdown: io::ErrorKind,
+    /// The error of each `write`, or `None` as long as they go on.
+    pub of_write: Arc<Mutex<Option<io::ErrorKind>>>,
 }
 
-impl Meddler {
-    pub fn changing(socket: MemorySocket, place: usize) -> Meddler {
-        Meddler { socket, changed: Some(place), end: usize::MAX, seen: AtomicUsize::new(0) }
-    }
-
-    pub fn cutting(socket: MemorySocket, end: usize) -> Meddler {
-        Meddler { socket, changed: None, end, seen: AtomicUsize::new(0) }
+impl Failing {
+    pub fn new(socket: MemorySocket, of_shutdown: io::ErrorKind) -> Failing {
+        Failing { socket, of_shutdown, of_write: Arc::default() }
     }
 }
 
-impl Socket for Meddler {
-    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        let seen = self.seen.load(Ordering::Relaxed);
-        let room = buffer.len().min(self.end - seen);
-        if room == 0 {
-            return Ok(0);
-        }
-        let count = self.socket.read(&mut buffer[..room]).await?;
-        if let Some(place) = self.changed.filter(|place| (seen..seen + count).contains(place)) {
-            buffer[place - seen] ^= 1;
-        }
-        self.seen.fetch_add(count, Ordering::Relaxed);
-        Ok(count)
-    }
-
-    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        self.socket.write(bytes).await
-    }
-
-    async fn shutdown(&self) -> io::Result<()> {
-        self.socket.shutdown().await
-    }
-}
-
-/// Keeps what is written until it is flushed, as another TLS stream below would.
-pub struct Buffered {
-    socket: MemorySocket,
-    held: Mutex<Vec<u8>>,
-}
-
-impl Buffered {
-    pub fn new(socket: MemorySocket) -> Buffered {
-        Buffered { socket, held: Mutex::default() }
-    }
-}
-
-impl Socket for Buffered {
+impl Socket for Failing {
     async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
         self.socket.read(buffer).await
     }
 
     async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        self.held.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
+        let failure = *self.of_write.lock().unwrap();
+        match failure {
+            Some(kind) => Err(io::Error::from(kind)),
+            None => self.socket.write(bytes).await,
+        }
     }
 
-    /// Ends the side without the bytes that were not flushed.
     async fn shutdown(&self) -> io::Result<()> {
-        self.socket.shutdown().await
-    }
-
-    fn flush(&self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
-        Box::pin(async {
-            let held = std::mem::take(&mut *self.held.lock().unwrap());
-            write_all(&self.socket, &held).await
-        })
+        Err(io::Error::from(self.of_shutdown))
     }
 }
 

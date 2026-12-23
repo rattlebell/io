@@ -4,7 +4,7 @@ use std::fs;
 use std::io::ErrorKind;
 
 use beasync::Handle;
-use rattlebell__tls_async::{read_roots, system_roots, ConfigError, HandshakeError, RootsError, TlsError};
+use rattlebell__tls_async::{read_roots, read_system_roots, ConfigError, HandshakeError, RootsError, TlsError};
 
 use super::certificates::{KEY, ROOT, STRANGER};
 use crate::runtime::{run_on_runtime, within_patience};
@@ -70,10 +70,12 @@ fn files_without_an_end() {
 
 /// As a task reads it, on a thread that may block.
 async fn store_of_the_system(handle: Handle) {
-    let reading = handle.spawn_blocking(system_roots);
+    let reading = handle.spawn_blocking(read_system_roots);
     match within_patience(&handle, "the roots of the system", reading).await.ok().unwrap() {
         Ok(roots) => assert!(roots.anchors.len() > roots.left_out, "{} left out", roots.left_out),
-        Err(RootsError::NoStore) => println!("tls_async: system_roots is left out, since this machine has no store"),
+        Err(RootsError::NoStore) => {
+            println!("tls_async: read_system_roots is left out, since this machine has no store")
+        }
         Err(error) => panic!("{}", error),
     }
 }

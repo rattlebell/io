@@ -51,7 +51,7 @@ pub enum RootsError {
         /// How many it holds that could not.
         left_out: usize,
     },
-    /// None of the places `system_roots` looks at exists on this machine.
+    /// None of the places `read_system_roots` looks at exists on this machine.
     NoStore,
 }
 

@@ -1,7 +1,10 @@
-//! Two sockets in memory that are joined to each other, for a test that needs no kernel.
+//! Two sockets in memory that are joined to each other, for a test that needs no kernel, and one over them that keeps
+//! back what is written.
 
+use std::future::Future;
 use std::io;
-use std::sync::Mutex;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use beasync::sync::channel::{channel, Receiver, Sender};
 use rattlebell__net_async::Socket;
@@ -60,5 +63,50 @@ impl Socket for MemorySocket {
     async fn shutdown(&self) -> io::Result<()> {
         self.outgoing.lock().unwrap().take();
         Ok(())
+    }
+}
+
+/// Takes every write at once and hands on to `below` at a `flush` or a `shutdown` alone, as a TLS stream may.
+pub struct HoldingSocket {
+    below: MemorySocket,
+    held: Mutex<Vec<u8>>,
+    /// The length of each write.
+    pub lengths: Arc<Mutex<Vec<usize>>>,
+}
+
+impl HoldingSocket {
+    pub fn new(below: MemorySocket) -> HoldingSocket {
+        HoldingSocket { below, held: Mutex::default(), lengths: Arc::default() }
+    }
+}
+
+impl Socket for HoldingSocket {
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.below.read(buffer).await
+    }
+
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.lengths.lock().unwrap().push(bytes.len());
+        self.held.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    async fn shutdown(&self) -> io::Result<()> {
+        self.flush().await?;
+        self.below.shutdown().await
+    }
+
+    fn flush(&self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            loop {
+                let held = self.held.lock().unwrap().clone();
+                if held.is_empty() {
+                    return Ok(());
+                }
+                // Only what is on its way is let go, so a call that is dropped loses nothing.
+                let count = self.below.write(&held).await?;
+                self.held.lock().unwrap().drain(..count);
+            }
+        })
     }
 }

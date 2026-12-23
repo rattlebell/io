@@ -1,7 +1,7 @@
 //! TLS 1.3 for clients over any `Socket` of `rattlebell__net_async`, on the protocol machine `rattlebell__tls`.
 //!
 //! `connect` shakes hands with a server and gives a `TlsStream`, which is a `Socket` again; `MaybeTls` is a connection
-//! that is plain or protected, as the settings of a client say. `system_roots` reads the roots the machine trusts,
+//! that is plain or protected, as the settings of a client say. `read_system_roots` reads the roots the machine trusts,
 //! `read_roots` those of a file, and `pem::parse_roots` those of a text. The check of the name and of the chain is
 //! always on, and there is no switch for it.
 
@@ -15,7 +15,12 @@ pub mod pem;
 
 pub use error::{HandshakeError, RootsError};
 pub use maybe::MaybeTls;
-pub use rattlebell__tls::{ClientConfig, ConfigError, Limits, TlsError};
-pub use rattlebell__x509::{Certificate, ChainLimits, ServerName, ServerNameError, TrustAnchor};
-pub use roots::{read_roots, system_roots};
+pub use rattlebell__datetime::RangeError;
+pub use rattlebell__secure_random::SourceError;
+pub use rattlebell__tls::{AlertDescription, ClientConfig, ConfigError, ExtensionFault, Limits, MessageKind, TlsError};
+pub use rattlebell__x509::{
+    Certificate, CertificateError, ChainError, ChainErrorKind, ChainLimits, KnownExtension, ServerName,
+    ServerNameError, TrustAnchor,
+};
+pub use roots::{read_roots, read_system_roots};
 pub use stream::{connect, TlsStream};

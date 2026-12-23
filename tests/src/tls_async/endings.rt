@@ -1,30 +1,35 @@
 //! How a connection ends: in order, by a cut, by a fault, and by `shutdown` in each state.
 
 use std::io::ErrorKind;
+use std::sync::{Arc, Mutex};
 
 use beasync::{join, Handle};
 use rattlebell__net_async::{write_all, Socket};
 use rattlebell__tls_async::TlsStream;
 
-use super::harness::{connected, run_test, sample, ROOMY};
+use super::certificates::ROOT;
+use super::harness::{connected, connected_over, sample, trusting, ROOMY};
 use super::server::{Server, ALERT, APPLICATION_DATA};
-use crate::memory::MemorySocket;
-use crate::runtime::{poll_once, read_to_end};
+use super::sockets::Failing;
+use crate::memory::{pair, MemorySocket};
+use crate::runtime::{poll_once, read_to_end, run_on_runtime};
 
 const CLOSE_NOTIFY: u8 = 0;
 const BAD_RECORD_MAC: u8 = 20;
 
 pub fn run() {
-    run_test(server_that_closes);
-    run_test(stream_that_is_cut);
-    run_test(record_that_is_cut);
-    run_test(changed_record);
-    run_test(alert_of_the_server);
-    run_test(alert_that_finds_no_room);
-    run_test(shutdown_first);
-    run_test(shutdown_after_the_server);
-    run_test(shutdown_of_an_idle_connection);
-    run_test(shutdown_over_a_broken_socket);
+    run_on_runtime(server_that_closes);
+    run_on_runtime(stream_that_is_cut);
+    run_on_runtime(record_that_is_cut);
+    run_on_runtime(changed_record);
+    run_on_runtime(alert_of_the_server);
+    run_on_runtime(alert_that_finds_no_room);
+    run_on_runtime(shutdown_first);
+    run_on_runtime(shutdown_after_the_server);
+    run_on_runtime(shutdown_of_an_idle_connection);
+    run_on_runtime(shutdown_over_a_broken_socket);
+    run_on_runtime(shutdown_after_the_socket_is_gone);
+    run_on_runtime(first_error_of_a_shutdown);
 }
 
 /// After its close_notify the server reads on.
@@ -164,6 +169,48 @@ async fn shutdown_over_a_broken_socket(handle: Handle) {
         assert_eq!(stream.shutdown().await.unwrap_err().kind(), ErrorKind::BrokenPipe);
     }
     refuses_writes(&stream, ErrorKind::BrokenPipe).await;
+}
+
+/// The server closes its socket behind its close_notify. The kernel answers the close_notify of the client with a
+/// reset, and then finds no connection whose side it could end.
+async fn shutdown_after_the_socket_is_gone(handle: Handle) {
+    let (stream, mut server, _) = connected_over_failing(&handle, ErrorKind::NotConnected).await;
+    server.writer.close_notify().await;
+    assert_eq!(read_to_end(&handle, &stream).await, b"");
+    stream.write(b"last").await.unwrap();
+    stream.shutdown().await.unwrap();
+    stream.shutdown().await.unwrap();
+    assert_eq!(server.reader.data(4).await, b"last");
+    assert_eq!(server.reader.next().await, Some((ALERT, vec![1, CLOSE_NOTIFY])));
+}
+
+/// What kept the data back comes before the error of the end that follows from it, and that one comes where all went
+/// out.
+async fn first_error_of_a_shutdown(handle: Handle) {
+    for of_shutdown in [ErrorKind::NotConnected, ErrorKind::TimedOut] {
+        let (stream, _server, of_write) = connected_over_failing(&handle, of_shutdown).await;
+        stream.write(b"lost").await.unwrap();
+        *of_write.lock().unwrap() = Some(ErrorKind::ConnectionReset);
+        for _ in 0..2 {
+            assert_eq!(stream.shutdown().await.unwrap_err().kind(), ErrorKind::ConnectionReset);
+        }
+    }
+    let (stream, _server, _) = connected_over_failing(&handle, ErrorKind::TimedOut).await;
+    for _ in 0..2 {
+        assert_eq!(stream.shutdown().await.unwrap_err().kind(), ErrorKind::TimedOut);
+    }
+}
+
+/// A connection over a socket whose `shutdown` fails with `of_shutdown`, and the place for the error of its writes.
+async fn connected_over_failing(
+    handle: &Handle,
+    of_shutdown: ErrorKind,
+) -> (TlsStream<Failing>, Server, Arc<Mutex<Option<ErrorKind>>>) {
+    let (client, peer) = pair(ROOMY);
+    let socket = Failing::new(client, of_shutdown);
+    let of_write = socket.of_write.clone();
+    let (stream, server) = connected_over(handle, &trusting(ROOT), (socket, peer)).await;
+    (stream, server, of_write)
 }
 
 /// Reads `data` and then the same fault again and again, each at the first poll.

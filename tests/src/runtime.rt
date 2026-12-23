@@ -4,6 +4,7 @@
 use std::future::{ready, Future};
 use std::io;
 use std::net::SocketAddr;
+use std::panic::Location;
 use std::time::Duration;
 
 use beasync::net::TcpListener;
@@ -11,19 +12,23 @@ use beasync::time::timeout;
 use beasync::{race, yield_now, Either, Handle};
 use rattlebell__net_async::Socket;
 
-/// How long a test waits for anything before it counts as hung.
+/// How long a test waits for anything before it counts as hung, and how long the whole test may take.
 pub fn patience() -> Duration {
     Duration::from_secs(20)
 }
 
-/// Runs `test` on a runtime of its own.
+/// Runs `test` on a runtime of its own. One that hangs, as it does when bytes are lost, fails with the line that ran
+/// it.
+#[track_caller]
 pub fn run_on_runtime<T, F>(test: T)
 where
     T: FnOnce(Handle) -> F,
     F: Future<Output = ()>,
 {
+    let end = format!("the end of the test at {}", Location::caller());
     let runtime = beasync::Runtime::new().unwrap();
-    beasync::block_on(test(runtime.handle().clone()));
+    let handle = runtime.handle();
+    beasync::block_on(within_patience(handle, &end, test(handle.clone())));
 }
 
 pub async fn within_patience<F: Future>(handle: &Handle, awaited: &str, future: F) -> F::Output {
