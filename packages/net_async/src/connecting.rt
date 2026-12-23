@@ -5,14 +5,13 @@
 
 use std::future::{poll_fn, Future};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use beasync::net::resolve;
 use beasync::time::timeout;
-use beasync::Handle;
+use beasync::{Handle, JoinHandle};
 
 use crate::error::ConnectError;
 use crate::order::{alternate_families, decide_head_start};
@@ -22,7 +21,8 @@ use crate::socket::Connector;
 ///
 /// The addresses of the host are tried as `connect_any` does, but closer together where `most` is short, by
 /// `order::decide_head_start`. A name is looked up as `std` does it, in `/etc/hosts` and then by DNS, on a thread where
-/// that may block. A lookup that outlasts `most` ends on its thread by itself. An address needs no lookup.
+/// that may block. A lookup that outlasts `most` ends on its thread by itself, and one that still waits for a thread by
+/// then is dropped. An address needs no lookup.
 #[unconfined]
 pub async fn connect<C: Connector>(
     handle: &Handle,
@@ -48,10 +48,35 @@ async fn reach<C: Connector>(
     let start = Instant::now();
     let addresses = match host.parse::<IpAddr>() {
         Ok(address) => vec![SocketAddr::new(address, port)],
-        Err(_) => resolve(handle, host, port).await.map_err(ConnectError::Lookup)?,
+        Err(_) => look_up(handle, host, port).await.map_err(ConnectError::Lookup)?,
     };
     let head_start = decide_head_start(most.saturating_sub(start.elapsed()), addresses.len());
     connect_in_turns(handle, connector, addresses, head_start).await.map_err(ConnectError::Refused)
+}
+
+/// Looks up the addresses of `host`, on a thread where that may block. Dropped while the lookup still waits for a
+/// thread, it takes the lookup back.
+#[unconfined]
+async fn look_up(handle: &Handle, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let host = host.to_string();
+    let mut lookup = Lookup(handle.spawn_blocking(move || -> io::Result<Vec<SocketAddr>> {
+        Ok((host, port).to_socket_addrs()?.collect())
+    }));
+    match (&mut lookup.0).await {
+        Ok(addresses) => addresses,
+        Err(_) => Err(io::Error::other("the runtime ended during the lookup")),
+    }
+}
+
+/// A lookup that is cancelled once nobody waits for it. A `JoinHandle` alone would leave it in the queue for the
+/// blocking threads, where it holds up the lookups behind it.
+struct Lookup(JoinHandle<io::Result<Vec<SocketAddr>>>);
+
+impl Drop for Lookup {
+    #[unconfined]
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 /// Connects to the first of `addresses` that answers, or gives the error of each. It has no deadline of its own.

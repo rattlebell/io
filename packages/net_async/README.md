@@ -94,10 +94,11 @@ The error, with `Debug` and `Display`:
 
 ## How a host is reached
 
-- The lookup is the one of `beasync`: that of `std`, which reads `/etc/hosts` and then asks DNS, on a thread where it
-  may block. Nothing can end a lookup early, so one that outlasts the deadline keeps its thread until it ends by itself.
-  `beasync` runs 512 blocking calls at once, and the lookup of a name waits for a thread while that many run, such as
-  lookups during an outage of DNS. A host given as an address needs no lookup, and so no thread.
+- The lookup is that of `std`, which reads `/etc/hosts` and then asks DNS, on a blocking thread of `beasync`. Nothing
+  can end a lookup that runs, so one that outlasts the deadline keeps its thread until it ends by itself. `beasync` runs
+  512 blocking calls at once, and the lookup of a name waits for a thread while that many run, such as lookups during an
+  outage of DNS. A lookup that still waits for a thread is dropped with its `connect`, so it holds up no other. A host
+  given as an address needs no lookup, and so no thread.
 - The addresses are tried by RFC 8305, "Happy Eyeballs": IPv6 and IPv4 in turns, the next one as soon as an attempt
   failed, or after a head start beside those that still run. The first connection wins, and the others are given up.
 - The head start is 250 milliseconds. Where the time that `connect` has left after the lookup is too short to give every

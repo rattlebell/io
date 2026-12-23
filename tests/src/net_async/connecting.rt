@@ -3,7 +3,8 @@
 
 use std::future::pending;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ pub fn run() {
     run_on_runtime(name_that_is_none);
     run_on_runtime(address_that_never_answers);
     run_on_runtime(address_without_a_lookup);
+    run_on_runtime(lookups_nobody_waits_for);
     run_on_runtime(attempts_until_one_answers);
     run_on_runtime(no_address_that_answers);
     texts_of_the_errors();
@@ -69,20 +71,65 @@ async fn address_that_never_answers(handle: Handle) {
     assert_eq!(connector.running(), 0);
 }
 
-/// Holds every thread a lookup could run on, as lookups do while no name server answers.
 async fn address_without_a_lookup(handle: Handle) {
+    let held = hold_blocking_threads(&handle);
+    let connected = connect(&handle, &Scripted::new(), "127.0.0.1", ANSWERS, patience()).await;
+    drop(held);
+    assert!(connected.is_ok(), "{:?}", connected.err());
+}
+
+/// Lookups whose `connect` gave up while they waited for a thread never run. One thread alone goes on, so it takes all
+/// that is queued in turn, and a lookup shows in its count of reads, since each one reads `/etc/hosts`.
+async fn lookups_nobody_waits_for(handle: Handle) {
+    const LOOKUPS: u64 = 100;
+
+    let looking_up = handle.spawn_blocking(|| {
+        let before = reads_of_this_thread();
+        for _ in 0..LOOKUPS {
+            assert!(("localhost", ANSWERS).to_socket_addrs().unwrap().next().is_some());
+        }
+        reads_of_this_thread() - before
+    });
+    let reads = within_patience(&handle, "the end of the lookups", looking_up).await.unwrap();
+    assert!(reads >= LOOKUPS, "{} lookups show as {} reads", LOOKUPS, reads);
+
+    let mut held = hold_blocking_threads(&handle);
+    let before = handle.spawn_blocking(reads_of_this_thread);
+    let connector = Scripted::new();
+    for _ in 0..LOOKUPS {
+        // The deadline has passed once the lookup is queued.
+        match connect(&handle, &connector, "localhost", ANSWERS, Duration::ZERO).await {
+            Err(ConnectError::TimedOut) => {}
+            other => panic!("{:?}", other.err()),
+        }
+    }
+    let after = handle.spawn_blocking(reads_of_this_thread);
+    drop(held.pop());
+    let (before, after) = within_patience(&handle, "the calls around the lookups", join(before, after)).await;
+    drop(held);
+    let reads = after.unwrap() - before.unwrap();
+    // The count itself takes a few reads.
+    assert!(reads < LOOKUPS, "{} reads for {} lookups nobody waits for", reads, LOOKUPS);
+}
+
+/// How often the calling thread has called `read`, by the count Linux keeps.
+fn reads_of_this_thread() -> u64 {
+    let counts = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+    counts.lines().find_map(|line| line.strip_prefix("syscr: ")).unwrap().parse().unwrap()
+}
+
+/// Holds every thread a lookup could run on, as lookups do while no name server answers. Each sender that is dropped
+/// lets one thread go.
+fn hold_blocking_threads(handle: &Handle) -> Vec<Sender<()>> {
     /// How many blocking calls `beasync` runs at once.
     const BLOCKING_CALLS: usize = 512;
 
-    let gate = Arc::new(Mutex::new(()));
-    let closed = gate.lock().unwrap();
-    for _ in 0..BLOCKING_CALLS {
-        let gate = gate.clone();
-        handle.spawn_blocking(move || drop(gate.lock()));
-    }
-    let connected = connect(&handle, &Scripted::new(), "127.0.0.1", ANSWERS, patience()).await;
-    drop(closed);
-    assert!(connected.is_ok(), "{:?}", connected.err());
+    let hold = |_| {
+        let (sender, receiver) = channel::<()>();
+        handle.spawn_blocking(move || drop(receiver.recv()));
+        sender
+    };
+    (0..BLOCKING_CALLS).map(hold).collect()
 }
 
 async fn attempts_until_one_answers(handle: Handle) {
