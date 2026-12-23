@@ -1,0 +1,27 @@
+//! The connection that all tasks share: who gets which answer, and what a caller learns when none comes.
+
+use beasync::{join, Handle};
+use rattlebell__redis_async::{commands, Settings};
+
+use super::server::{bulk, Server};
+use crate::runtime::run_on_runtime;
+
+pub fn run() {
+    run_on_runtime(two_callers);
+}
+
+/// Two calls at once go out on one connection, and each gets its own answer.
+async fn two_callers(handle: Handle) {
+    let (server, client) = Server::with_client(&handle, Settings::new("127.0.0.1", 6379));
+    let calls = join(client.run(commands::get::<String>(b"a")), client.run(commands::incr(b"b")));
+    let answers = async {
+        let mut peer = server.greet().await;
+        peer.expects("GET a").await;
+        peer.expects("INCR b").await;
+        peer.says(&(bulk("x") + ":7\r\n")).await;
+    };
+    let ((a, b), ()) = join(calls, answers).await;
+    assert_eq!(a.unwrap().as_deref(), Some("x"));
+    assert_eq!(b.unwrap(), 7);
+    assert_eq!(server.dials(), 1);
+}

@@ -1,0 +1,229 @@
+//! The server of the tests of the client, inside the program: a connector whose connections are sockets in memory. The
+//! test holds the other end of each, reads what the client sends, and answers as a server does, or as none should.
+
+use std::collections::VecDeque;
+use std::future::pending;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use beasync::sync::channel::{channel, Receiver, Sender};
+use beasync::Handle;
+use rattlebell__net_async::{write_all, Connector, Socket};
+use rattlebell__redis_async::{Client, Settings};
+
+use crate::memory::{pair, MemorySocket};
+use crate::runtime::{read_more, within_patience};
+
+/// How many bytes lie on the way of a connection, unless the test says less.
+const ROOMY: usize = 1 << 16;
+
+/// What the server says to `HELLO 3`.
+pub const WELCOME: &str = "%2\r\n+server\r\n+redis\r\n+proto\r\n:3\r\n";
+
+/// A command and what the server says to it. The command is the words of one line, with a space between two.
+pub type Exchange = (&'static str, &'static str);
+
+/// How the server treats a client that connects.
+#[derive(Clone, Copy)]
+pub enum Door {
+    Open,
+    /// It refuses, as a machine without a server does.
+    Shut,
+    /// It says nothing, as a machine that is gone does.
+    Silent,
+}
+
+/// The server's end of the connector.
+pub struct Server {
+    handle: Handle,
+    incoming: Receiver<MemorySocket>,
+    record: Arc<Mutex<Record>>,
+}
+
+struct Record {
+    door: Door,
+    /// How many bytes lie on the way of the next connection in each direction at most.
+    room: usize,
+    /// How often a client came to the door.
+    dials: usize,
+}
+
+/// The way to a `Server`, whatever the address.
+pub struct Dialing {
+    outgoing: Sender<MemorySocket>,
+    record: Arc<Mutex<Record>>,
+}
+
+impl Connector for Dialing {
+    type Socket = MemorySocket;
+
+    async fn connect(&self, _: &Handle, _: SocketAddr) -> io::Result<MemorySocket> {
+        let (door, room) = {
+            let mut record = self.record.lock().unwrap();
+            record.dials += 1;
+            (record.door, record.room)
+        };
+        match door {
+            Door::Open => {
+                let (near, far) = pair(room);
+                self.outgoing.send(far).await.map_err(|_| io::Error::from(io::ErrorKind::ConnectionRefused))?;
+                Ok(near)
+            }
+            Door::Shut => Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
+            Door::Silent => pending().await,
+        }
+    }
+}
+
+impl Server {
+    pub fn new(handle: &Handle) -> (Server, Dialing) {
+        let (outgoing, incoming) = channel(16);
+        let record = Arc::new(Mutex::new(Record { door: Door::Open, room: ROOMY, dials: 0 }));
+        let dialing = Dialing { outgoing, record: record.clone() };
+        (Server { handle: handle.clone(), incoming, record }, dialing)
+    }
+
+    /// A server, and a client of it with `settings`.
+    pub fn with_client(handle: &Handle, settings: Settings) -> (Server, Client) {
+        let (server, dialing) = Server::new(handle);
+        (server, Client::new(handle, dialing, settings))
+    }
+
+    pub fn set_door(&self, door: Door) {
+        self.record.lock().unwrap().door = door;
+    }
+
+    pub fn set_room(&self, room: usize) {
+        self.record.lock().unwrap().room = room;
+    }
+
+    pub fn dials(&self) -> usize {
+        self.record.lock().unwrap().dials
+    }
+
+    /// The next connection, before its handshake.
+    pub async fn accept(&self) -> Peer {
+        let socket = within_patience(&self.handle, "a connection", self.incoming.recv()).await;
+        Peer { handle: self.handle.clone(), socket: socket.unwrap(), read: Vec::new() }
+    }
+
+    /// The next connection, whose client asked for nothing but RESP3 and got it.
+    pub async fn greet(&self) -> Peer {
+        let mut peer = self.accept().await;
+        peer.answers("HELLO 3", WELCOME).await;
+        peer
+    }
+
+    /// Answers `script` in its order, whatever connection a command comes on, from a task of its own. A command that is
+    /// not the next one ends the program.
+    pub fn play(self, script: &[Exchange]) {
+        let script = Arc::new(Mutex::new(script.iter().copied().collect::<VecDeque<Exchange>>()));
+        let handle = self.handle.clone();
+        drop(handle.spawn(async move {
+            while let Some(socket) = self.incoming.recv().await {
+                let mut peer = Peer { handle: self.handle.clone(), socket, read: Vec::new() };
+                let script = script.clone();
+                drop(self.handle.spawn(async move {
+                    while let Some(line) = peer.read_command().await {
+                        if line == "HELLO 3" {
+                            peer.says(WELCOME).await;
+                            continue;
+                        }
+                        let next = script.lock().unwrap().pop_front();
+                        let Some((expected, reply)) = next else { panic!("{} came after the script", line) };
+                        assert_eq!(line, expected);
+                        peer.says(reply).await;
+                    }
+                }));
+            }
+        }));
+    }
+}
+
+/// The server's end of one connection. Its drop ends the connection.
+pub struct Peer {
+    handle: Handle,
+    socket: MemorySocket,
+    /// What came and is no whole command yet.
+    read: Vec<u8>,
+}
+
+impl Peer {
+    /// The words of the next command as one line, or `None` at the end of the connection. It waits as long as it takes.
+    pub async fn read_command(&mut self) -> Option<String> {
+        loop {
+            if let Some((words, length)) = parse_command(&self.read) {
+                self.read.drain(..length);
+                return Some(words.join(" "));
+            }
+            let mut buffer = [0; 4096];
+            match self.socket.read(&mut buffer).await {
+                Ok(0) | Err(_) => {
+                    assert!(self.read.is_empty(), "the client left in the middle of a command");
+                    return None;
+                }
+                Ok(count) => self.read.extend_from_slice(&buffer[..count]),
+            }
+        }
+    }
+
+    /// Reads one command, which has to be `line`.
+    #[track_caller]
+    pub async fn expects(&mut self, line: &str) {
+        let handle = self.handle.clone();
+        let command = within_patience(&handle, line, self.read_command()).await;
+        assert_eq!(command.as_deref(), Some(line));
+    }
+
+    /// Sends `bytes`, such as `+OK\r\n`. A client that is gone hears nothing of it.
+    pub async fn says(&mut self, bytes: &str) {
+        let _ = within_patience(&self.handle, "room for an answer", write_all(&self.socket, bytes.as_bytes())).await;
+    }
+
+    /// Reads one command, which has to be `line`, and answers `reply`.
+    #[track_caller]
+    pub async fn answers(&mut self, line: &str, reply: &str) {
+        self.expects(line).await;
+        self.says(reply).await;
+    }
+
+    /// The first bytes the client sends, whatever they are.
+    pub async fn reads_bytes(&mut self) -> &[u8] {
+        read_more(&self.handle, &self.socket, &mut self.read).await.unwrap();
+        &self.read
+    }
+
+    /// Waits until the client ends the connection, which it has to do without another command.
+    #[track_caller]
+    pub async fn is_left(&mut self) {
+        let handle = self.handle.clone();
+        let command = within_patience(&handle, "the end of a connection", self.read_command()).await;
+        assert_eq!(command, None);
+    }
+}
+
+/// `text` as the server sends a value.
+pub fn bulk(text: &str) -> String {
+    format!("${}\r\n{}\r\n", text.len(), text)
+}
+
+/// The words of the command at the start of `bytes`, and its length, once it is whole.
+fn parse_command(bytes: &[u8]) -> Option<(Vec<String>, usize)> {
+    let (count, mut place) = parse_count(bytes, 0, b'*')?;
+    let mut words = Vec::new();
+    for _ in 0..count {
+        let (length, start) = parse_count(bytes, place, b'$')?;
+        place = start + length + 2;
+        words.push(String::from_utf8_lossy(bytes.get(start..place)?).trim_end_matches("\r\n").to_string());
+    }
+    Some((words, place))
+}
+
+/// The number in the line at `place`, which has to start with `kind`, and the place of the next line.
+fn parse_count(bytes: &[u8], place: usize, kind: u8) -> Option<(usize, usize)> {
+    let rest = bytes.get(place..)?;
+    let length = rest.windows(2).position(|pair| pair == b"\r\n")?;
+    assert_eq!(rest[0], kind, "the client sent no command");
+    Some((std::str::from_utf8(&rest[1..length]).unwrap().parse().unwrap(), place + length + 2))
+}

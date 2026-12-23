@@ -1,0 +1,81 @@
+#![dialect(Rust)]
+
+//! One command as a value: what is sent, how its answer is read, and whether it may run twice. It is not bound to the
+//! way it is sent, so a command is described once for the shared connection, a pipeline, and a transaction.
+
+use rattlebell__redis::{Command, Reply, ReplyError, Script};
+
+use crate::error::AnswerError;
+use crate::reading::FromReply;
+
+/// A command, or a script, whose answer is read as a `T`. The functions of `commands` make one for the common commands,
+/// and `Request::new` for any other.
+///
+/// It has no `Debug`, because its arguments can hold a secret, and no comparison, because it holds a function.
+#[derive(Clone)]
+pub struct Request<T> {
+    pub(crate) call: Call,
+    pub(crate) is_repeatable: bool,
+    read: fn(Reply) -> Result<T, ReplyError>,
+}
+
+/// What a request sends.
+#[derive(Clone)]
+pub(crate) enum Call {
+    Command(Command),
+    Script { script: Script, keys: Vec<Vec<u8>>, arguments: Vec<Vec<u8>> },
+}
+
+impl Call {
+    /// The one command that does the whole of the call. A script goes by its source, because the way over its digest can
+    /// take a second command, which would run behind those sent after the first.
+    pub(crate) fn as_one_command(&self) -> Command {
+        match self {
+            Call::Command(command) => command.clone(),
+            Call::Script { script, keys, arguments } => script.by_source(&slices(keys), &slices(arguments)),
+        }
+    }
+}
+
+/// `parts` as the machine takes them.
+pub(crate) fn slices(parts: &[Vec<u8>]) -> Vec<&[u8]> {
+    parts.iter().map(Vec::as_slice).collect()
+}
+
+impl<T: FromReply> Request<T> {
+    /// The request that sends `command` and reads its answer as a `T`.
+    pub fn new(command: Command) -> Request<T> {
+        Request::read_by(command, T::from_reply)
+    }
+
+    /// The request that runs `script` with `keys` as `KEYS` and `arguments` as `ARGV`, and reads what it returns as a
+    /// `T`. Alone it sends the digest of the script, and the source only to a server that does not hold it yet; in a
+    /// pipeline of several and in a transaction it sends the source.
+    pub fn of_script(script: &Script, keys: &[&[u8]], arguments: &[&[u8]]) -> Request<T> {
+        let own = |parts: &[&[u8]]| -> Vec<Vec<u8>> { parts.iter().map(|part| part.to_vec()).collect() };
+        let call = Call::Script { script: script.clone(), keys: own(keys), arguments: own(arguments) };
+        Request { call, is_repeatable: false, read: T::from_reply }
+    }
+}
+
+impl<T> Request<T> {
+    /// The request that sends `command` and reads its answer by `read`, such as a reader of
+    /// `rattlebell__redis::commands`. `read` never sees an error the server answered the whole command with.
+    pub fn read_by(command: Command, read: fn(Reply) -> Result<T, ReplyError>) -> Request<T> {
+        Request { call: Call::Command(command), is_repeatable: false, read }
+    }
+
+    /// This request marked as safe to run twice, such as a read or a `SET` without a condition. `Client::run` and
+    /// `Client::pipeline` send it once more, within the same deadline, after a failure that leaves its fate unknown. A
+    /// pipeline is sent again only when each of its requests is marked, and a transaction never is.
+    pub fn repeatable(mut self) -> Request<T> {
+        self.is_repeatable = true;
+        self
+    }
+
+    /// Reads the answer to this request.
+    pub(crate) fn read(&self, reply: Reply) -> Result<T, AnswerError> {
+        let reply = reply.into_result().map_err(|error| AnswerError::from(ReplyError::Server(error)))?;
+        (self.read)(reply).map_err(AnswerError::from)
+    }
+}

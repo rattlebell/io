@@ -1,0 +1,117 @@
+#![dialect(Rust)]
+
+//! What waits for the reader of a subscriber. A reader that is slower than its channels must not cost memory without
+//! end, so beyond the limits the newest events go, and a mark in their place says how many.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::Arc;
+
+use crate::error::{Cause, OpenError, ServerFault};
+use crate::settings::Backlog;
+use crate::topics::Topic;
+
+/// What a subscriber tells its reader, in the order it happened. It may hold an error of the kernel, which has no
+/// comparison and no hash, so it has none.
+#[derive(Debug, Clone)]
+pub enum SubscriberEvent {
+    Message(Message),
+    /// The connection broke. **From here to `Resumed` messages are lost**, since a server keeps none for a subscriber
+    /// that is gone. The subscriber connects and subscribes again by itself.
+    Interrupted(Cause),
+    /// The server could not be reached again, or for the first time. It comes once, however often the subscriber tries
+    /// until `Resumed`.
+    Unreachable(Arc<OpenError>),
+    /// The subscriber hears every topic again. What the messages in between said is lost, so read anew what they stood
+    /// for.
+    Resumed,
+    /// The server refused a topic when the subscriber came back to it, such as after a change of its rights. The
+    /// subscriber does not ask for it again.
+    Refused {
+        /// What it no longer listens to.
+        topic: Topic,
+        /// What the server said.
+        fault: ServerFault,
+    },
+    /// The reader was slower than its channels, and the backlog was full: so many events were dropped here. What is
+    /// said for `Resumed` holds.
+    Overflowed {
+        /// How many, messages and others.
+        count: u64,
+    },
+}
+
+/// A message. `Debug` shows its channel and its length alone.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Message {
+    /// The channel it was published to.
+    pub channel: Vec<u8>,
+    /// The pattern that brought it, or `None` where the subscriber listens to the channel itself. A message that both
+    /// bring comes twice.
+    pub pattern: Option<Vec<u8>>,
+    /// What was published.
+    pub payload: Vec<u8>,
+}
+
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Message({:?}, {} bytes)", String::from_utf8_lossy(&self.channel), self.payload.len())
+    }
+}
+
+/// The events that wait, within the limits of the settings.
+pub(crate) struct Waiting {
+    limits: Backlog,
+    events: VecDeque<SubscriberEvent>,
+    /// How many events wait but for the marks of an overflow, of which one stands between two of the others at most.
+    count: usize,
+    /// How many bytes the messages among them have.
+    bytes: usize,
+}
+
+impl Waiting {
+    pub(crate) fn new(limits: Backlog) -> Waiting {
+        Waiting { limits, events: VecDeque::new(), count: 0, bytes: 0 }
+    }
+
+    /// Puts `event` behind the others, or counts it as dropped where the limits leave no room. It gives whether one more
+    /// event waits now.
+    pub(crate) fn push(&mut self, event: SubscriberEvent) -> bool {
+        let bytes = self.bytes.saturating_add(measure(&event));
+        if self.count < self.limits.messages && bytes <= self.limits.bytes {
+            self.count += 1;
+            self.bytes = bytes;
+            self.events.push_back(event);
+        } else if let Some(SubscriberEvent::Overflowed { count }) = self.events.back_mut() {
+            *count += 1;
+            return false;
+        } else {
+            self.events.push_back(SubscriberEvent::Overflowed { count: 1 });
+        }
+        true
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<SubscriberEvent> {
+        let event = self.events.pop_front()?;
+        if !matches!(event, SubscriberEvent::Overflowed { .. }) {
+            self.count -= 1;
+            self.bytes -= measure(&event);
+        }
+        Some(event)
+    }
+}
+
+/// The bytes of `event` that the server chose.
+fn measure(event: &SubscriberEvent) -> usize {
+    match event {
+        SubscriberEvent::Message(Message { channel, pattern, payload }) => {
+            channel.len() + pattern.as_ref().map_or(0, Vec::len) + payload.len()
+        }
+        SubscriberEvent::Interrupted(_)
+        | SubscriberEvent::Unreachable(_)
+        | SubscriberEvent::Resumed
+        | SubscriberEvent::Refused { .. }
+        | SubscriberEvent::Overflowed { .. } => 0,
+    }
+}

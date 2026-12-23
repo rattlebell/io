@@ -1,0 +1,166 @@
+#![dialect(Rust)]
+
+//! The way to the server: connect, TLS, and the handshake, within one deadline. It is the one place that decides where a
+//! connection goes and what it speaks.
+
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use beasync::sync::Mutex;
+use beasync::time::timeout;
+use beasync::Handle;
+use rattlebell__net_async::{connect, Connector};
+use rattlebell__redis::Protocol;
+use rattlebell__tls_async::{self as tls, read_system_roots, ClientConfig, HandshakeError, MaybeTls, RootsError, ServerName};
+
+use crate::deadline::Deadline;
+use crate::error::{Cause, OpenError, ServerFault};
+use crate::link::{Boxed, Link};
+use crate::pausing::Pausing;
+use crate::settings::{Security, Settings};
+
+/// Opens the connections of one client. It hides what it connects through, so that nothing above it depends on that.
+pub(crate) struct Dialer {
+    dial: Box<dyn Fn() -> Boxed<'static, Result<Link, OpenError>> + Send + Sync>,
+    /// The one pause of all the connections of the client, so that no caller waits for a server that was just not there.
+    pausing: std::sync::Mutex<Pausing>,
+}
+
+impl Dialer {
+    #[unconfined]
+    pub(crate) fn new<C: Connector>(handle: &Handle, connector: C, settings: Settings) -> Dialer {
+        let route = Arc::new(Route {
+            handle: handle.clone(),
+            connector,
+            settings,
+            system_trust: Mutex::new(None),
+            lacks_resp3: AtomicBool::new(false),
+        });
+        Dialer {
+            dial: Box::new(move || -> Boxed<'static, Result<Link, OpenError>> {
+                let route = route.clone();
+                Box::pin(async move { route.open().await })
+            }),
+            pausing: std::sync::Mutex::new(Pausing::new()),
+        }
+    }
+
+    /// Opens a connection that is ready for use, within `Deadlines::connect`. For a moment after a failure it gives the
+    /// same error at once.
+    #[unconfined]
+    pub(crate) async fn open(&self) -> Result<Link, Arc<OpenError>> {
+        if let Some(why) = self.pausing.lock().unwrap().reason(Instant::now()) {
+            return Err(why);
+        }
+        let result = (self.dial)().await.map_err(Arc::new);
+        let mut pausing = self.pausing.lock().unwrap();
+        match &result {
+            Ok(_) => *pausing = Pausing::new(),
+            Err(why) => {
+                // Without a random number the pause is the shortest one, and no less right.
+                let random = rattlebell__secure_random::array().map_or(0, u64::from_le_bytes);
+                pausing.fail(Instant::now(), random, why.clone());
+            }
+        }
+        result
+    }
+
+    /// How long `open` still gives the last error at once.
+    #[unconfined]
+    pub(crate) fn pause_left(&self) -> Duration {
+        self.pausing.lock().unwrap().left(Instant::now())
+    }
+}
+
+struct Route<C> {
+    handle: Handle,
+    connector: C,
+    settings: Settings,
+    /// The roots of this machine, once the first connection has read them.
+    system_trust: Mutex<Option<ClientConfig>>,
+    /// The server refused RESP3 before, so the next connection does not ask for it again.
+    lacks_resp3: AtomicBool,
+}
+
+impl<C: Connector> Route<C> {
+    #[unconfined]
+    async fn open(&self) -> Result<Link, OpenError> {
+        let deadline = Deadline::new(self.settings.deadlines.connect);
+        if matches!(self.settings.protocol, Protocol::Resp2) || self.lacks_resp3.load(Ordering::Relaxed) {
+            return self.open_as(Protocol::Resp2, &deadline).await;
+        }
+        match self.open_as(Protocol::Resp3, &deadline).await {
+            // The answers to what followed the refused `HELLO` are still on their way there, hence a new connection.
+            Err(OpenError::Refused(fault)) if lacks_resp3(&fault) => {
+                let link = self.open_as(Protocol::Resp2, &deadline).await?;
+                self.lacks_resp3.store(true, Ordering::Relaxed);
+                Ok(link)
+            }
+            result => result,
+        }
+    }
+
+    #[unconfined]
+    async fn open_as(&self, protocol: Protocol, deadline: &Deadline) -> Result<Link, OpenError> {
+        let Settings { host, port, .. } = &self.settings;
+        // What is read before the connect is no time the server waits for.
+        let protection = match self.trust(deadline).await? {
+            Some(config) => Some((config, ServerName::parse(host).map_err(OpenError::Name)?)),
+            None => None,
+        };
+        let socket = connect(&self.handle, &self.connector, host, *port, deadline.left()).await;
+        let socket = socket.map_err(OpenError::Connect)?;
+        let socket = match protection {
+            Some((config, name)) => {
+                let shaking = tls::connect(&self.handle, &config, name, socket, deadline.left());
+                MaybeTls::Tls(shaking.await.map_err(OpenError::Tls)?)
+            }
+            None => MaybeTls::Plain(socket),
+        };
+        let options = self.settings.options(protocol);
+        match timeout(&self.handle, deadline.left(), Link::open(socket, &options)).await {
+            Ok(result) => result,
+            Err(_) => Err(OpenError::Broken(Cause::TimedOut)),
+        }
+    }
+
+    /// Whom the connections trust, or `None` for those without TLS.
+    #[unconfined]
+    async fn trust(&self, deadline: &Deadline) -> Result<Option<ClientConfig>, OpenError> {
+        match &self.settings.security {
+            Security::Plain => Ok(None),
+            Security::Config(config) => Ok(Some(config.clone())),
+            Security::SystemRoots => match timeout(&self.handle, deadline.left(), self.trust_system()).await {
+                Ok(config) => config.map(Some),
+                Err(_) => Err(OpenError::Broken(Cause::TimedOut)),
+            },
+        }
+    }
+
+    /// The roots of this machine, which are read once. A failure is not kept, since a file can come later.
+    #[unconfined]
+    async fn trust_system(&self) -> Result<ClientConfig, OpenError> {
+        let mut known = self.system_trust.lock().await;
+        if let Some(config) = &*known {
+            return Ok(config.clone());
+        }
+        let roots = match self.handle.spawn_blocking(read_system_roots).await {
+            Ok(roots) => roots.map_err(OpenError::Roots)?,
+            Err(_) => {
+                let error = io::Error::other("the runtime ended while the roots were read");
+                return Err(OpenError::Roots(RootsError::Read(error)));
+            }
+        };
+        let config = ClientConfig::new(roots.anchors).map_err(|error| OpenError::Tls(HandshakeError::Config(error)))?;
+        *known = Some(config.clone());
+        Ok(config)
+    }
+}
+
+/// Whether `fault`, the refusal of a handshake that asked for RESP3, says that the server does not speak it: `NOPROTO`,
+/// or a server before Redis 6, which does not know `HELLO`.
+pub(crate) fn lacks_resp3(fault: &ServerFault) -> bool {
+    fault.code() == "NOPROTO" || (fault.code() == "ERR" && fault.message().starts_with("unknown command"))
+}

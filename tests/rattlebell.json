@@ -21,6 +21,9 @@
       "path": "../packages/pool_async"
     },
     "rattlebell__rand": "^0.1.0",
+    "rattlebell__redis_async": {
+      "path": "../packages/redis_async"
+    },
     "rattlebell__secure_random": {
       "path": "../packages/secure_random"
     },

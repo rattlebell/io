@@ -109,6 +109,28 @@
       "integrity": "sha256-21M1lLAohonxxPsyFFstzwT1apOEkb7UASIVrvUPB5I=",
       "dependencies": []
     },
+    "rattlebell__redis": {
+      "source": "registry",
+      "version": "0.1.0",
+      "integrity": "sha256-lPbu9KYALgKOeF9MECU327pYouNycA7y0AQ2QMBrKSY=",
+      "dependencies": [
+        "rattlebell__hex"
+      ]
+    },
+    "rattlebell__redis_async": {
+      "source": "path",
+      "path": "../packages/redis_async",
+      "dependencies": [
+        "beasync",
+        "rattlebell__net_async",
+        "rattlebell__pool_async",
+        "rattlebell__redis",
+        "rattlebell__secure_random",
+        "rattlebell__sha1",
+        "rattlebell__tls_async",
+        "rattlebell__url"
+      ]
+    },
     "rattlebell__rsa": {
       "source": "registry",
       "version": "0.1.0",
@@ -125,6 +147,14 @@
         "rattlebell__base64",
         "rattlebell__hex",
         "rattlebell__rand"
+      ]
+    },
+    "rattlebell__sha1": {
+      "source": "registry",
+      "version": "0.1.0",
+      "integrity": "sha256-7cBUV+wOODCrT1+C7cTE+FJrtAmIfCi8NHRxCUEMk2M=",
+      "dependencies": [
+        "rattlebell__sha2"
       ]
     },
     "rattlebell__sha2": {
