@@ -45,14 +45,9 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-The program names `beasync` as a dependency of its own. While version 0.1.0 of it is younger than 72 hours, bell takes
-it only for a project whose root manifest lists it:
-
-```json
-"minimumReleaseAgeExclude": ["rattlebell__*", "beasync"]
-```
-
-`examples/http_server` in the [repository][repository] serves a page and a JSON answer and stops in order.
+The program names `beasync` as a dependency of its own; the README of the [repository][repository] says under "Using a
+version early" how a project takes a version younger than 72 hours. `examples/http_server` there serves a page and a
+JSON answer and stops in order.
 
 ## Why the program declares the sockets
 
