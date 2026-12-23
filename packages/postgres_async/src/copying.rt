@@ -30,8 +30,10 @@ impl Connection {
     #[unconfined]
     pub async fn copy_in(&mut self, sql: &str) -> Result<CopyIn<'_>, Error> {
         let (handle, most) = self.patience();
-        within(&handle, most, self.start_copy(sql, true)).await?;
-        Ok(CopyIn { connection: self, refusal: None })
+        // It stands before the statement is sent, so a call that is dropped leaves no server waiting for data.
+        let copy = CopyIn { connection: self, refusal: None };
+        within(&handle, most, copy.connection.start_copy(sql, true)).await?;
+        Ok(copy)
     }
 
     /// Starts `sql`, one `COPY ... TO STDOUT`, such as `COPY (SELECT id FROM item) TO STDOUT`. It takes no parameters.
@@ -46,7 +48,7 @@ impl Connection {
     #[unconfined]
     async fn start_copy(&mut self, sql: &str, has_data: bool) -> Result<(), Error> {
         self.wire.settle().await?;
-        self.wire.session.copy(sql, has_data)?;
+        self.wire.session.copy(sql)?;
         loop {
             match self.wire.next_event().await? {
                 SessionEvent::Copy(CopyMessage::AsksForData) if has_data => return Ok(()),

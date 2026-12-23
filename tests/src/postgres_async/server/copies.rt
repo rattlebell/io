@@ -184,8 +184,9 @@ async fn several_copies_in_one_statement(handle: Handle) {
     expect_own_answer(&mut connection, &mut peer).await;
 }
 
-/// The savepoint and the transaction go with the COPY in them before the server has asked for the data. Until it has
-/// its answer to that, the server takes no other message: PostgreSQL ends the session at a Query in its place.
+/// The savepoint and the transaction go with the COPY in them before the server has asked for the data. Where it asks,
+/// the server takes no other message than the answer: PostgreSQL ends the session at a Query in its place. So the
+/// answer goes ahead, and at once, so that no server waits for data until the next call.
 async fn dropped_with_its_transaction(handle: Handle) {
     let (mut connection, mut peer) = connected(&handle, ROOMY).await;
     let answering = async {
@@ -203,13 +204,10 @@ async fn dropped_with_its_transaction(handle: Handle) {
     cut_off(&mut peer, savepoint.copy_in(TO_SERVER), &["Query COPY item FROM STDIN"], &[]).await;
     drop(savepoint);
     drop(transaction);
+    peer.hears(&["CopyFail", UNDO_SAVEPOINT, "Query ROLLBACK"]).await;
     let paying = async {
-        peer.says(&copy_asks()).await;
-        peer.hears(&["CopyFail"]).await;
-        peer.says(&refused("57014", FAILED)).await;
-        peer.hears(&[UNDO_SAVEPOINT]).await;
+        peer.says(&[copy_asks(), refused("57014", FAILED)].concat()).await;
         peer.says(&[complete("ROLLBACK"), done("RELEASE", OPEN)].concat()).await;
-        peer.hears(&["Query ROLLBACK"]).await;
         peer.says(&done("ROLLBACK", IDLE)).await;
         peer.hears(&first_use("SELECT 'next'")).await;
         peer.says(&first_answer("next")).await;

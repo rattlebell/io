@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use beasync::sync::Mutex;
 use beasync::time::timeout;
@@ -101,9 +102,12 @@ impl Database {
     async fn connect_by(&self, way: Way) -> Result<Connection, ConnectError> {
         let Inner { handle, dialer, config, .. } = &*self.inner;
         let host = config.address.map_or_else(|| config.host.clone(), |address| address.to_string());
-        let socket = net_async::connect(handle, dialer, &host, config.port, config.deadlines.connect)
-            .await
-            .map_err(ConnectError::Unreachable)?;
+        // It gets the whole deadline too, by which it spreads its attempts, so it may be the one to end first.
+        let dialing = net_async::connect(handle, dialer, &host, config.port, config.deadlines.connect);
+        let socket = dialing.await.map_err(|error| match error {
+            net_async::ConnectError::TimedOut => ConnectError::TimedOut,
+            error => ConnectError::Unreachable(error),
+        })?;
         let address = socket.address;
         let is_plain_enough = config.tls_mode.second_way(&ConnectError::NoTls) == Some(Way::Plain);
         let socket = match way {
@@ -135,13 +139,13 @@ impl Database {
         Ok(())
     }
 
-    /// Makes the TLS handshake that the server waits for.
+    /// Makes the TLS handshake that the server waits for. It has no deadline but the one around the whole call.
     #[unconfined]
     async fn shake_hands(&self, socket: Dialed) -> Result<MaybeTls<Dialed>, ConnectError> {
         let Inner { handle, config, .. } = &*self.inner;
         let name = ServerName::parse(&config.host).map_err(ConnectError::ServerName)?;
         let tls = self.read_tls_config().await?;
-        let stream = tls_async::connect(handle, &tls, name, socket, config.deadlines.connect);
+        let stream = tls_async::connect(handle, &tls, name, socket, Duration::MAX);
         stream.await.map(MaybeTls::Tls).map_err(ConnectError::Tls)
     }
 

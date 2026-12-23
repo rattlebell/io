@@ -34,8 +34,10 @@ impl Connection {
         let portion = portion.max(1);
         let sequence = Sequence::Portion { statement: Statement { sql, parameters }, max_rows: portion };
         let (handle, most) = self.patience();
-        within(&handle, most, self.wire.start(sequence)).await?;
-        Ok(RowStream { connection: self, portion, is_over: false })
+        // It stands before the statement is sent, so a call that is dropped leaves none open at the server.
+        let stream = RowStream { connection: self, portion, is_over: false };
+        within(&handle, most, stream.connection.wire.start(sequence)).await?;
+        Ok(stream)
     }
 }
 

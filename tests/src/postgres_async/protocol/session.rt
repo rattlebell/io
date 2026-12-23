@@ -537,7 +537,7 @@ fn statements_that_fit_no_message() {
         }
     }
     assert!(matches!(session.run_script("\0"), Err(Error::Request(MessageError::ZeroByte))));
-    assert!(matches!(session.copy("\0", true), Err(Error::Request(MessageError::ZeroByte))));
+    assert!(matches!(session.copy("\0"), Err(Error::Request(MessageError::ZeroByte))));
     assert!(session.is_settled() && session.unsent().is_empty());
     // The good one was not counted as prepared.
     assert_eq!(run_whole(&mut session, &[good]), [first_use("s1", "a"), sync()].concat());
@@ -554,7 +554,7 @@ fn copy_start(tag: u8) -> Vec<u8> {
 
 fn copies_in() {
     let mut session = open(100);
-    session.copy("COPY item FROM STDIN", true).unwrap();
+    session.copy("COPY item FROM STDIN").unwrap();
     // The server has not asked yet.
     session.send_data(b"early");
     assert_eq!(sent(&mut session), query("COPY item FROM STDIN"));
@@ -571,7 +571,7 @@ fn copies_in() {
     assert!(session.is_settled());
 
     // The server refuses a row before the end of the data, and then waits for no more of it.
-    session.copy("COPY item FROM STDIN", true).unwrap();
+    session.copy("COPY item FROM STDIN").unwrap();
     receive(&mut session, &copy_start(b'G'));
     sent(&mut session);
     assert_eq!(receive(&mut session, &[error("23505"), ready(b'I')].concat()), ["failed 23505", "ready"]);
@@ -582,17 +582,16 @@ fn copies_in() {
 }
 
 fn copies_nobody_has_data_for() {
-    // A COPY from a client that wanted to read, and one whose caller left before the server asked.
-    let left = |session: &mut Session| {
-        session.copy("COPY item FROM STDIN", true).unwrap();
-        session.wind_up().unwrap();
-    };
-    let wrong_way = |session: &mut Session| session.copy("COPY item FROM STDIN", false).unwrap();
-    for start in [&left as &dyn Fn(&mut Session), &wrong_way] {
+    // The caller leaves before the server asks, or once it did.
+    for is_early in [true, false] {
         let mut session = open(100);
-        start(&mut session);
+        session.copy("COPY item FROM STDIN").unwrap();
         sent(&mut session);
+        if is_early {
+            session.wind_up().unwrap();
+        }
         assert_eq!(receive(&mut session, &copy_start(b'G')), ["copy AsksForData"]);
+        session.wind_up().unwrap();
         session.send_data(b"1\n");
         session.finish_data();
         assert_eq!(sent(&mut session), copy_failure());
@@ -603,7 +602,7 @@ fn copies_nobody_has_data_for() {
 
 fn copies_out() {
     let mut session = open(100);
-    session.copy("COPY item TO STDOUT", false).unwrap();
+    session.copy("COPY item TO STDOUT").unwrap();
     assert_eq!(sent(&mut session), query("COPY item TO STDOUT"));
     assert_eq!(receive(&mut session, &copy_start(b'H')), ["copy SendsData"]);
     assert_eq!(receive(&mut session, &message(b'd', b"1\n")), ["copy Data([49, 10])"]);
@@ -626,7 +625,7 @@ fn copies_without_their_call() {
 
         // The word for one COPY holds up to its `Ready` alone.
         let mut session = open(100);
-        session.copy("COPY item TO STDOUT", false).unwrap();
+        session.copy("COPY item TO STDOUT").unwrap();
         receive(&mut session, &[done("COPY 0"), ready(b'I')].concat());
         session.receive(&copy_start(tag)).unwrap();
         assert!(matches!(session.next_event(), Err(Error::Ended(error)) if error == fault));
@@ -648,7 +647,7 @@ fn winding_up() {
     assert_eq!(receive(&mut session, &answer), ["bound", "suspended", "ready"]);
     assert!(session.is_settled());
 
-    session.copy("COPY item FROM STDIN", true).unwrap();
+    session.copy("COPY item FROM STDIN").unwrap();
     receive(&mut session, &copy_start(b'G'));
     session.send_data(b"1\n");
     sent(&mut session);
@@ -682,50 +681,55 @@ fn debts() {
     }
 
     let mut session = open(100);
-    session.copy("COPY item FROM STDIN", true).unwrap();
+    session.copy("COPY item FROM STDIN").unwrap();
     receive(&mut session, &copy_start(b'G'));
     sent(&mut session);
     session.owe(Owed::Rollback);
     assert_eq!(sent(&mut session), [copy_failure(), query("ROLLBACK")].concat());
 }
 
-/// A server that is about to ask for data takes nothing but data next, and ends the connection at a statement. So a
-/// debt waits for the end of a COPY that may still ask.
+/// A server that asks for data takes nothing else next, and ends the connection at a statement. So the word that there
+/// is none goes ahead of the debts where it may still ask, and once.
 fn debts_behind_a_copy() {
     let debts = [query("ROLLBACK TO SAVEPOINT sp_1; RELEASE SAVEPOINT sp_1"), query("ROLLBACK")].concat();
-    for (has_data, answers) in [
-        // It asks, refuses the statement, or sends data where some was wanted.
-        (true, vec![copy_start(b'G'), error("57014")]),
-        (true, vec![error("42P01")]),
-        (false, vec![copy_start(b'G'), error("57014")]),
-        (false, vec![done("SELECT 1")]),
+    // It asks, refuses the statement, sends data, or was asked for no COPY at all.
+    let sends = [copy_start(b'H'), message(b'c', b""), done("COPY 0"), ready(b'T')].concat();
+    for answer in [
+        [copy_start(b'G'), error("57014"), ready(b'E')].concat(),
+        [error("42P01"), ready(b'E')].concat(),
+        sends,
+        [done("SELECT 1"), ready(b'T')].concat(),
     ] {
         let mut session = open(100);
-        session.copy("COPY item", has_data).unwrap();
+        session.copy("COPY item").unwrap();
         sent(&mut session);
         session.owe(Owed::RollbackTo { depth: 1 });
         session.owe(Owed::Rollback);
-        assert!(session.unsent().is_empty());
-        for answer in answers {
-            let is_question = answer[0] == b'G';
-            receive(&mut session, &answer);
-            assert_eq!(sent(&mut session), if is_question { copy_failure() } else { Vec::new() });
-        }
-        assert_eq!(receive(&mut session, &ready(b'E')), ["ready"]);
+        assert_eq!(sent(&mut session), [copy_failure(), debts.clone()].concat());
+        assert_eq!(receive(&mut session, &answer).last().unwrap(), "ready");
         assert!(!session.is_settled());
-        assert_eq!(sent(&mut session), debts);
         let answer = [done("ROLLBACK"), done("RELEASE"), ready(b'T'), done("ROLLBACK"), ready(b'I')].concat();
         assert_eq!(receive(&mut session, &answer), ["rolled back", "complete 0", "ready", "rolled back", "ready"]);
-        assert!(session.is_settled());
+        assert!(session.is_settled() && session.unsent().is_empty());
     }
 
-    // Once the server sends, it asks no more, and the debt need not wait for all of the data.
+    // Once the server sends, it asks no more.
     let mut session = open(100);
-    session.copy("COPY item TO STDOUT", false).unwrap();
+    session.copy("COPY item TO STDOUT").unwrap();
     receive(&mut session, &copy_start(b'H'));
     sent(&mut session);
     session.owe(Owed::Rollback);
     assert_eq!(sent(&mut session), query("ROLLBACK"));
+
+    // The word meets the first question alone, and a further one is answered as well.
+    let mut session = open(100);
+    session.copy("COPY item FROM STDIN; COPY item FROM STDIN").unwrap();
+    session.wind_up().unwrap();
+    sent(&mut session);
+    receive(&mut session, &copy_start(b'G'));
+    assert!(session.unsent().is_empty());
+    receive(&mut session, &copy_start(b'G'));
+    assert_eq!(sent(&mut session), copy_failure());
 }
 
 fn refused_debts() {
@@ -753,7 +757,7 @@ fn assert_ended(mut session: Session) {
         assert!(is_end(session.resume(1)));
         assert!(is_end(session.sync()));
         assert!(is_end(session.run_script("SELECT 1")));
-        assert!(is_end(session.copy("COPY item FROM STDIN", true)));
+        assert!(is_end(session.copy("COPY item FROM STDIN")));
         session.owe(Owed::Rollback);
         session.end();
         assert!(session.cancel_request().is_none());
@@ -832,7 +836,7 @@ fn every_cut() {
         }
         assert!(session.is_settled());
         // A COPY is asked for once the answers before it are read, as the callers of a session do.
-        session.copy("COPY item TO STDOUT", false).unwrap();
+        session.copy("COPY item TO STDOUT").unwrap();
         for piece in copy_answer().chunks(length) {
             lines.extend(receive(&mut session, piece));
         }
@@ -869,7 +873,7 @@ fn every_cut() {
 fn hostile_answers() {
     let check = |bytes: &[u8]| {
         let mut session = busy_session();
-        session.copy("COPY item TO STDOUT", false).unwrap();
+        session.copy("COPY item TO STDOUT").unwrap();
         let lines = receive(&mut session, bytes);
         if lines.last().is_some_and(|line| line.starts_with("ended")) {
             session.mark_sent(session.unsent().len());
@@ -911,7 +915,7 @@ fn hostile_answers() {
 /// `end` leaves nothing to send but the word of it, also where a COPY was under way.
 fn copy_data_behind_the_end() {
     let mut session = open(100);
-    session.copy("COPY item FROM STDIN", true).unwrap();
+    session.copy("COPY item FROM STDIN").unwrap();
     receive(&mut session, &copy_start(b'G'));
     session.end();
     session.send_data(b"1\n");
@@ -920,7 +924,7 @@ fn copy_data_behind_the_end() {
 
     // Neither does a server that asks for data just then.
     let mut session = open(100);
-    session.copy("COPY item FROM STDIN", true).unwrap();
+    session.copy("COPY item FROM STDIN").unwrap();
     session.receive(&copy_start(b'G')).unwrap();
     session.end();
     assert_eq!(sent(&mut session), goodbye());
@@ -938,7 +942,7 @@ fn errors_at_the_login() {
 fn copy_messages_behind_ready() {
     let read = |length| {
         let mut session = open(100);
-        session.copy("COPY item TO STDOUT", false).unwrap();
+        session.copy("COPY item TO STDOUT").unwrap();
         let answer = [done("COPY 0"), ready(b'I'), copy_start(b'H')].concat();
         answer.chunks(length).flat_map(|piece| receive(&mut session, piece)).collect::<Vec<_>>()
     };

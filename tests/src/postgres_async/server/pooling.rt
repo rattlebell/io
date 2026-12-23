@@ -62,7 +62,7 @@ async fn dropped_with_an_open_call(handle: Handle) {
             drop(lent);
             let resetting = async {
                 peer.says(&answer[cut..]).await;
-                if let Some((debt, receipt)) = call.owed() {
+                if let Some((debt, receipt)) = call.owed(cut) {
                     peer.hears(&[debt]).await;
                     peer.says(&receipt).await;
                 }

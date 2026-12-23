@@ -153,14 +153,14 @@ enum Request {
 /// The way of the data of a COPY to the server.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CopyIn {
-    /// The server waits for no data.
+    /// No data goes there, and a server that asks for some is told so.
     Closed,
-    /// The statement is sent, and its caller has data once the server asks.
+    /// The statement is sent, and the server has not said yet which way its data goes.
     Expected,
-    /// The statement is sent, and nobody has data. A server that asks gets the word that there is none, and takes
-    /// nothing else at that point, so what is sent next waits for its `Ready`.
-    Unwanted,
+    /// The server waits for data.
     Open,
+    /// The word that there is no data went ahead of the question.
+    Refused,
 }
 
 /// The state of one session. It holds the password during the login, the key of its cancel request, and the parameters
@@ -172,8 +172,6 @@ pub struct Session {
     statements: StatementCache,
     /// The requests the machine has open, the oldest first.
     requests: VecDeque<Request>,
-    /// What waits for the end of a COPY, the oldest first.
-    debts: Vec<Owed>,
     /// Whether requests of the extended protocol stand without a `Sync` behind them.
     is_sequence_open: bool,
     /// The state of the transaction at the last `Ready`.
@@ -201,7 +199,6 @@ impl Session {
             copy_in: CopyIn::Closed,
             statements: StatementCache::new(cached_statements),
             requests: VecDeque::new(),
-            debts: Vec::new(),
             is_sequence_open: false,
             status: TransactionStatus::Idle,
             has_started: false,
@@ -269,14 +266,17 @@ impl Session {
 
     /// Queues what the open requests owe the server: the end of their sequence, and the word that a COPY gets no more
     /// data.
+    ///
+    /// That word goes ahead where the server has not asked for the data yet, so it finds nothing else there when it
+    /// does: a statement in that place would end the connection. A server that never asks passes over the word, as the
+    /// protocol has it.
     pub fn wind_up(&mut self) -> Result<(), Error> {
-        if self.is_data_wanted() {
-            copy_protocol::write_failure(&mut self.unsent);
+        if matches!(self.copy_in, CopyIn::Expected | CopyIn::Open) {
+            if self.machine.pending() > 0 {
+                copy_protocol::write_failure(&mut self.unsent);
+            }
+            self.copy_in = if self.copy_in == CopyIn::Open { CopyIn::Closed } else { CopyIn::Refused };
         }
-        self.copy_in = match self.copy_in {
-            CopyIn::Expected | CopyIn::Unwanted => CopyIn::Unwanted,
-            CopyIn::Open | CopyIn::Closed => CopyIn::Closed,
-        };
         if self.is_sequence_open {
             self.sync()?;
         }
@@ -285,18 +285,7 @@ impl Session {
 
     /// Queues the payment of `debt` behind whatever is open. A session that ended owes nothing.
     pub fn owe(&mut self, debt: Owed) {
-        if self.wind_up().is_err() {
-            return;
-        }
-        if self.copy_in == CopyIn::Unwanted {
-            self.debts.push(debt);
-        } else {
-            self.pay(debt);
-        }
-    }
-
-    fn pay(&mut self, debt: Owed) {
-        if self.machine.simple_query(&debt.statement()).is_ok() {
+        if self.wind_up().is_ok() && self.machine.simple_query(&debt.statement()).is_ok() {
             self.requests.push_back(Request::Debt);
             self.collect_output();
         }
@@ -346,11 +335,12 @@ impl Session {
         Ok(())
     }
 
-    /// Queues the COPY `sql`. With `has_data` its caller calls `send_data` and `finish_data` once the server asks.
-    pub fn copy(&mut self, sql: &str, has_data: bool) -> Result<(), Error> {
+    /// Queues the COPY `sql`. Once the server asks for its data, the caller calls `send_data` and `finish_data`, or
+    /// `wind_up`.
+    pub fn copy(&mut self, sql: &str) -> Result<(), Error> {
         self.run_script(sql)?;
         self.copy.expect();
-        self.copy_in = if has_data { CopyIn::Expected } else { CopyIn::Unwanted };
+        self.copy_in = CopyIn::Expected;
         Ok(())
     }
 
@@ -455,10 +445,10 @@ impl Session {
 
     /// The server asks for the data of a COPY.
     fn answer_copy(&mut self) {
-        if self.copy_in == CopyIn::Expected {
-            self.copy_in = CopyIn::Open;
-        } else {
-            copy_protocol::write_failure(&mut self.unsent);
+        match self.copy_in {
+            CopyIn::Expected => self.copy_in = CopyIn::Open,
+            CopyIn::Refused => self.copy_in = CopyIn::Closed,
+            CopyIn::Open | CopyIn::Closed => copy_protocol::write_failure(&mut self.unsent),
         }
     }
 
@@ -469,9 +459,6 @@ impl Session {
                 self.status = status;
                 self.has_started = false;
                 self.copy_in = CopyIn::Closed;
-                for debt in std::mem::take(&mut self.debts) {
-                    self.pay(debt);
-                }
                 Some(SessionEvent::Ready)
             }
             (Event::Columns(columns), Some(Request::Describe { name })) => {

@@ -12,7 +12,7 @@ use rattlebell__postgres_async::{
 };
 use rattlebell__tls_async::pem::parse_roots;
 
-use crate::runtime::{patience, run_on_runtime, within_patience};
+use crate::runtime::{patience, poll_once, run_on_runtime, within_patience};
 use crate::tls_async::certificates::{ROOT, STRANGER};
 
 rattlebell__net_async::beasync_sockets!(Stream);
@@ -376,6 +376,14 @@ async fn copies(handle: Handle, peer: Peer) {
     assert_eq!(ask(&mut connection, "SELECT count(*)::text FROM item").await, "50000");
     drop(connection.copy_out("COPY item TO STDOUT").await.unwrap());
     connection.ping().await.unwrap();
+
+    // The transaction goes with the COPY before the server has answered, whatever that will be.
+    for sql in ["COPY item FROM STDIN", "COPY item TO STDOUT", "COPY nothing FROM STDIN", "SELECT 1"] {
+        let mut transaction = connection.begin(TransactionOptions::default()).await.unwrap();
+        assert!(poll_once(transaction.copy_in(sql)).await.is_none());
+        drop(transaction);
+        connection.ping().await.unwrap();
+    }
 
     assert!(matches!(connection.copy_in("SELECT 1").await, Err(Error::NotACopy)));
     assert!(matches!(connection.copy_in("COPY item TO STDOUT").await, Err(Error::NotACopy)));

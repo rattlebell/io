@@ -17,6 +17,7 @@ pub const UNDO_SAVEPOINT: &str = "Query ROLLBACK TO SAVEPOINT sp_1; RELEASE SAVE
 pub fn run() {
     run_on_runtime(in_the_middle_of_the_answer);
     run_on_runtime(in_the_middle_of_the_request);
+    run_on_runtime(owed_at_once);
     run_on_runtime(one_behind_another);
     run_on_runtime(lock_that_was_not_taken);
     run_on_runtime(savepoint);
@@ -116,9 +117,12 @@ impl Call {
         }
     }
 
-    /// What the drop owes, and the answer to it.
-    pub fn owed(self) -> Option<(&'static str, Vec<u8>)> {
+    /// What the drop owes behind `heard` bytes of the answer, and the answer to that.
+    pub fn owed(self, heard: usize) -> Option<(&'static str, Vec<u8>)> {
         match self {
+            // The head of the first message says that the server asks for no data. One that sends its own passes over
+            // the word.
+            Call::CopyOut if heard < 5 => Some(("CopyFail", Vec::new())),
             Call::Stream => Some(("Sync", ready(IDLE))),
             Call::Begin => Some(("Query ROLLBACK", done("ROLLBACK", IDLE))),
             Call::Lock | Call::TryLock => Some(("Query SELECT pg_advisory_unlock('7'::int8)", script_answer("t"))),
@@ -151,7 +155,7 @@ async fn in_the_middle_of_the_answer(handle: Handle) {
         let answer = call.answer();
         for cut in 0..=answer.len() {
             cut_off(&mut peer, call.make(&mut connection), &call.asked(), &answer[..cut]).await;
-            recover(&mut connection, &mut peer, &answer[cut..], call.owed()).await;
+            recover(&mut connection, &mut peer, &answer[cut..], call.owed(cut)).await;
         }
     }
 }
@@ -165,7 +169,7 @@ async fn in_the_middle_of_the_request(handle: Handle) {
             let answering = async {
                 peer.hears(&call.asked()).await;
                 peer.says(&call.answer()).await;
-                if let Some((debt, receipt)) = call.owed() {
+                if let Some((debt, receipt)) = call.owed(0) {
                     peer.hears(&[debt]).await;
                     peer.says(&receipt).await;
                 }
@@ -175,6 +179,17 @@ async fn in_the_middle_of_the_request(handle: Handle) {
             let (pinged, ()) = join(connection.ping(), answering).await;
             pinged.unwrap();
         }
+    }
+}
+
+/// The drop itself sends what is owed, so no transaction, lock, or COPY stays open at the server until the next call.
+async fn owed_at_once(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    for call in [Call::Stream, Call::Begin, Call::Lock, Call::TryLock, Call::CopyIn] {
+        cut_off(&mut peer, call.make(&mut connection), &call.asked(), &[]).await;
+        let (debt, receipt) = call.owed(0).unwrap();
+        peer.hears(&[debt]).await;
+        recover(&mut connection, &mut peer, &[call.answer(), receipt].concat(), None).await;
     }
 }
 
@@ -188,7 +203,7 @@ async fn one_behind_another(handle: Handle) {
                 assert!(poll_once(second.make(&mut connection)).await.is_none());
             }
         }
-        recover(&mut connection, &mut peer, &first.answer(), first.owed()).await;
+        recover(&mut connection, &mut peer, &first.answer(), first.owed(0)).await;
     }
 }
 
@@ -221,14 +236,14 @@ async fn savepoint(handle: Handle) {
         // The transaction around it goes on.
         recover(&mut transaction, &mut peer, &began[cut..], Some((UNDO_SAVEPOINT, undone.clone()))).await;
         drop(transaction);
-        recover(&mut connection, &mut peer, &[], Call::Begin.owed()).await;
+        recover(&mut connection, &mut peer, &[], Call::Begin.owed(0)).await;
     }
     // Both at once: the inner one is given up first.
     let mut transaction = begin(&mut connection, &mut peer).await;
     cut_off(&mut peer, transaction.savepoint(), &[SAVEPOINT], &began).await;
     drop(transaction);
     peer.hears(&[UNDO_SAVEPOINT]).await;
-    recover(&mut connection, &mut peer, &undone, Call::Begin.owed()).await;
+    recover(&mut connection, &mut peer, &undone, Call::Begin.owed(0)).await;
 }
 
 /// Once the end of a transaction went out, its drop owes nothing more.
@@ -257,7 +272,7 @@ async fn ends_of_a_transaction(handle: Handle) {
         cut_off(&mut peer, inner.unwrap().commit(), &[release], &released[..cut]).await;
         recover(&mut transaction, &mut peer, &released[cut..], None).await;
         drop(transaction);
-        recover(&mut connection, &mut peer, &[], Call::Begin.owed()).await;
+        recover(&mut connection, &mut peer, &[], Call::Begin.owed(0)).await;
     }
 }
 
@@ -267,12 +282,12 @@ async fn commit_that_did_not_go_out(handle: Handle) {
     let mut transaction = begin(&mut connection, &mut peer).await;
     cut_off(&mut peer, Call::Query.make(&mut transaction), &Call::Query.asked(), &[]).await;
     assert!(poll_once(transaction.commit()).await.is_none());
-    recover(&mut connection, &mut peer, &first_answer("old"), Call::Begin.owed()).await;
+    recover(&mut connection, &mut peer, &first_answer("old"), Call::Begin.owed(0)).await;
 
     // The same with a commit that nobody ever polled.
     let transaction = begin(&mut connection, &mut peer).await;
     drop(transaction.commit());
-    recover(&mut connection, &mut peer, &[], Call::Begin.owed()).await;
+    recover(&mut connection, &mut peer, &[], Call::Begin.owed(0)).await;
 }
 
 async fn release_of_a_lock(handle: Handle) {
@@ -332,7 +347,7 @@ async fn refused_debt(handle: Handle) {
             cut_off(&mut peer, call.make(&mut connection), &call.asked(), &call.answer()[..cut]).await;
             let refusing = async {
                 peer.says(&call.answer()[cut..]).await;
-                peer.hears(&[call.owed().unwrap().0]).await;
+                peer.hears(&[call.owed(cut).unwrap().0]).await;
                 peer.says(&refused("42501", IDLE)).await;
             };
             match join(connection.query("SELECT 'next'", &[]), refusing).await.0 {
