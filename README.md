@@ -106,7 +106,9 @@ scripts/check-verified-build.sh
 
 The header of the script says what it runs. It needs Docker on an x86-64 machine with AVX2, and fetches the toolchain
 and its proof kit, about 450 MB, on each run; [Checking](https://rattlebell.com/docs/checking) says what the build costs
-the machine. On another machine, the run of CI on your pull request gives the verdict.
+the machine. The proof of the test program takes more than 16 GB of memory, so a machine of that size needs swap, as the
+job of CI adds; without it the test program ends as undecided. On another machine, the run of CI on your pull request
+gives the verdict.
 
 ## Releasing a package
 

@@ -49,7 +49,7 @@ jobs:
 
   # --timeout bounds each of two runs of Bazel per program, the probe of the version of Bazel and the build, at 1800
   # seconds, so an hour per program: two for the test program and one example. The build of the test program is the long
-  # one, 10 minutes and more, and grows with the tests of each package. The limit of the job leaves 15 minutes more for
+  # one, 20 minutes and more, and grows with the tests of each package. The limit of the job leaves 15 minutes more for
   # the pull of the image and the installs, so the job does not end before bell reports. A second example needs an hour
   # more.
   verified-build:
@@ -59,6 +59,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The proof of the test program is one step, which takes more than the 16 GB of the runner at its end and grows
+      # with the tests of each package. Without swap the kernel kills it, and bell calls the program undecided. The disk
+      # behind /mnt has the room.
+      - run: |
+          sudo fallocate --length 16G /mnt/swap-of-the-proof
+          sudo chmod 600 /mnt/swap-of-the-proof
+          sudo mkswap /mnt/swap-of-the-proof
+          sudo swapon /mnt/swap-of-the-proof
       - run: scripts/check-verified-build.sh --timeout 1800
       # From a checkout without the test program the script has to fail, not to pass with nothing checked.
       - run: |
