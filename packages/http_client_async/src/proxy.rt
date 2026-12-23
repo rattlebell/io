@@ -1,25 +1,50 @@
 #![dialect(Rust)]
 
-use rattlebell__http_client::Authorization;
+use rattlebell__http_client::{Authorization, Endpoint, Method, Request, Tunnel};
+use rattlebell__url::parse;
 
 use crate::error::SettingsError;
 
-/// An HTTP proxy, which every request goes through by a tunnel of `CONNECT`.
+/// An HTTP proxy, which every request goes through by a tunnel of `CONNECT`, one of plain `http` too.
 ///
 /// It may hold a password, so it has no `Debug`, no comparison, and no `Hash`.
 #[derive(Clone)]
-pub struct Proxy {}
+pub struct Proxy {
+    endpoint: Endpoint,
+    authorization: Option<Authorization>,
+}
 
 impl Proxy {
-    /// The proxy at `url`, which is `http://host:port` alone.
+    /// The proxy at `url`, which is `http://host:port` alone, or `http://host` for port 80. User info, a path but `/`,
+    /// a query, a fragment, and another scheme are `SettingsError::Proxy`.
     pub fn new(url: &str) -> Result<Proxy, SettingsError> {
-        let _ = url;
-        Err(SettingsError::Proxy)
+        let url = parse(url).map_err(|_| SettingsError::Proxy)?;
+        let is_bare = matches!(url.path(), "" | "/") && url.query().is_none() && url.fragment().is_none();
+        // A request refuses user info, a scheme but `http` and `https`, and a host nobody could look up.
+        let request = Request::new(Method::Get, &url).map_err(|_| SettingsError::Proxy)?;
+        let endpoint = request.endpoint().clone();
+        if !is_bare || endpoint.is_tls() {
+            return Err(SettingsError::Proxy);
+        }
+        Ok(Proxy { endpoint, authorization: None })
     }
 
-    /// This proxy with the credentials it asks for.
+    /// This proxy with the credentials it asks for. They go to the proxy alone, in plain text.
     pub fn with_authorization(self, authorization: Authorization) -> Proxy {
-        let _ = authorization;
-        self
+        Proxy { authorization: Some(authorization), ..self }
+    }
+
+    /// Where the proxy is.
+    pub(crate) fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// What asks the proxy for a tunnel to `endpoint`.
+    pub(crate) fn tunnel_to(&self, endpoint: &Endpoint) -> Tunnel {
+        let tunnel = Tunnel::new(endpoint);
+        match &self.authorization {
+            Some(authorization) => tunnel.with_proxy_authorization(authorization.clone()),
+            None => tunnel,
+        }
     }
 }

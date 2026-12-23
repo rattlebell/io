@@ -1,1 +1,129 @@
-pub fn run() {}
+//! Requests of `https` to the server of TLS in memory. It has a certificate for `server.example` alone, which no lookup
+//! finds, so they go through a proxy, which leaves the lookup to itself.
+
+use beasync::{join, Handle};
+use rattlebell__http_client_async::{
+    BodyError, Client, Error, HandshakeError, Proxy, Settings, SettingsError, TlsError, Trust,
+};
+use rattlebell__tls_async::pem::parse_roots;
+use rattlebell__tls_async::read_system_roots;
+
+use super::connector::{answer, dialing, plain, Arrivals, Connecting, HELLO};
+use crate::memory::MemorySocket;
+use crate::runtime::run_on_runtime;
+use crate::tls_async::certificates::{ROOT, STRANGER};
+use crate::tls_async::server::{find_extension, Script, Server, ALERT, APPLICATION_DATA};
+
+const URL: &str = "https://server.example/";
+
+/// The extension of ALPN.
+const ALPN: u16 = 16;
+
+pub fn run() {
+    run_on_runtime(requests_over_one_connection);
+    run_on_runtime(ends_of_a_body);
+    run_on_runtime(servers_that_prove_nothing);
+    run_on_runtime(requests_without_a_connection);
+    run_on_runtime(roots_of_the_system);
+}
+
+fn trusting(root: &str) -> Settings {
+    Settings {
+        proxy: Some(Proxy::new("http://192.0.2.9:3128").unwrap()),
+        trust: Trust::Only(parse_roots(root.as_bytes()).anchors),
+        ..plain()
+    }
+}
+
+/// The end of the next tunnel.
+async fn tunnelled(arrivals: &Arrivals) -> MemorySocket {
+    let mut peer = arrivals.next().await;
+    let head = answer(&mut peer, "HTTP/1.1 200 OK\r\n\r\n").await;
+    assert_eq!(head, "CONNECT server.example:443 HTTP/1.1\r\nhost: server.example:443\r\n\r\n");
+    peer.stream
+}
+
+/// Reads the head of a GET, and sends `reply`.
+async fn serve(server: &mut Server, reply: &str) {
+    let expected = b"GET / HTTP/1.1\r\nhost: server.example\r\n\r\n";
+    assert_eq!(server.reader.data(expected.len()).await, expected);
+    server.writer.send(APPLICATION_DATA, reply.as_bytes()).await;
+}
+
+async fn requests_over_one_connection(handle: Handle) {
+    // A server that selects no protocol speaks HTTP/1.1.
+    for alpn_protocol in [Some(&b"http/1.1"[..]), None] {
+        let (client, arrivals) = dialing(&handle, trusting(ROOT));
+        let (response, mut server) = join(client.get(URL).send(), async {
+            let script = Script { alpn_protocol, ..Script::default() };
+            let mut server = Server::accept(tunnelled(&arrivals).await, script).await.ok().unwrap();
+            serve(&mut server, HELLO).await;
+            server
+        })
+        .await;
+        assert_eq!(find_extension(&server.client_hello, ALPN).unwrap(), b"\x00\x09\x08http/1.1");
+        assert_eq!(response.unwrap().bytes(5).await.unwrap(), b"hello");
+
+        let (response, ()) = join(client.get(URL).send(), serve(&mut server, HELLO)).await;
+        assert_eq!(response.unwrap().bytes(5).await.unwrap(), b"hello");
+        arrivals.expect_none();
+
+        // The close_notify, and the end behind it.
+        client.close().await;
+        assert_eq!(server.reader.next().await, Some((ALERT, vec![1, 0])));
+        assert_eq!(server.reader.next().await, None);
+    }
+}
+
+/// A body that lasts until the end of the connection is whole only where the server says so.
+async fn ends_of_a_body(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, trusting(ROOT));
+    for (is_whole, expected) in [(true, Ok(b"hello".to_vec())), (false, Err(BodyError::Lost))] {
+        let (response, _server) = join(client.get(URL).send(), async {
+            let mut server = Server::accept(tunnelled(&arrivals).await, Script::default()).await.ok().unwrap();
+            serve(&mut server, "HTTP/1.1 200 OK\r\n\r\nhello").await;
+            if is_whole {
+                server.writer.close_notify().await;
+            }
+            server.writer.shutdown().await;
+            server
+        })
+        .await;
+        assert_eq!(response.unwrap().bytes(5).await, expected);
+    }
+}
+
+async fn servers_that_prove_nothing(handle: Handle) {
+    let other_protocol = Script { alpn_protocol: Some(b"h2"), ..Script::default() };
+    let error = error_of_handshake(&handle, ROOT, other_protocol).await;
+    assert!(matches!(error, Some(Error::Tls(HandshakeError::Tls(TlsError::InvalidAlpnProtocol)))), "{:?}", error);
+    let error = error_of_handshake(&handle, STRANGER, Script::default()).await;
+    assert!(matches!(error, Some(Error::Tls(HandshakeError::Tls(TlsError::InvalidChain(_))))), "{:?}", error);
+}
+
+async fn error_of_handshake(handle: &Handle, root: &str, script: Script) -> Option<Error> {
+    let (client, arrivals) = dialing(handle, trusting(root));
+    let accepting = async { Server::accept(tunnelled(&arrivals).await, script).await.is_ok() };
+    let (response, is_accepted) = join(client.get(URL).send(), accepting).await;
+    assert!(!is_accepted);
+    response.err()
+}
+
+async fn requests_without_a_connection(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let error = client.get("https://192.0.2.1/").send().await.err();
+    assert!(matches!(error, Some(Error::NoRoots)), "{:?}", error);
+
+    let (client, more_arrivals) = dialing(&handle, trusting(ROOT));
+    let error = client.get("https://server..example/").send().await.err();
+    assert!(matches!(error, Some(Error::ServerName(_))), "{:?}", error);
+    arrivals.expect_none();
+    more_arrivals.expect_none();
+}
+
+async fn roots_of_the_system(handle: Handle) {
+    match (read_system_roots(), Client::new(&handle, Connecting, Settings::default())) {
+        (Ok(_), Ok(_)) | (Err(_), Err(SettingsError::Roots(_))) => {}
+        (roots, client) => panic!("{:?} for the client and {:?} for the roots", client.err(), roots.err()),
+    }
+}

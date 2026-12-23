@@ -1,1 +1,70 @@
 #![dialect(Rust)]
+
+//! The guard of `Reach::Public` at the last place before the network: it judges the very address a connection goes to,
+//! so no second lookup can lead elsewhere.
+
+use std::io;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use beasync::Handle;
+use rattlebell__net_async::{connect, Connector};
+
+use crate::address::is_public;
+use crate::error::Error;
+use crate::settings::Reach;
+
+/// Connects to `port` of `host`, a name or an address, over those of its addresses that `reach` allows. It has no
+/// deadline, since its caller holds one over more than this.
+#[unconfined]
+pub(crate) async fn reach<C: Connector>(
+    handle: &Handle,
+    connector: &Arc<C>,
+    reach: Reach,
+    host: &str,
+    port: u16,
+) -> Result<C::Socket, Error> {
+    match reach {
+        Reach::Anywhere => connect(handle, &**connector, host, port, Duration::MAX).await.map_err(Error::Connect),
+        Reach::Public => {
+            let guarded = Guarded { connector: connector.clone(), has_refused: AtomicBool::new(false) };
+            match connect(handle, &guarded, host, port, Duration::MAX).await {
+                Ok(socket) => Ok(socket),
+                Err(_) if guarded.has_refused.load(Ordering::Relaxed) => Err(Error::NotPublic),
+                Err(error) => Err(Error::Connect(error)),
+            }
+        }
+    }
+}
+
+/// The connector of the caller, which gets the addresses of the public internet alone.
+struct Guarded<C> {
+    connector: Arc<C>,
+    /// Whether it refused an address. An `io::Error` keeps no more than a text, so it cannot tell.
+    has_refused: AtomicBool,
+}
+
+impl<C: Connector> Connector for Guarded<C> {
+    type Socket = C::Socket;
+
+    #[unconfined]
+    async fn connect(&self, handle: &Handle, address: SocketAddr) -> io::Result<C::Socket> {
+        if !is_public(address.ip()) || may_be_own(address.ip()) {
+            self.has_refused.store(true, Ordering::Relaxed);
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
+        self.connector.connect(handle, address).await
+    }
+}
+
+/// Whether `address` may be one of this machine: the kernel binds a socket to no other. Any answer but its clear no
+/// counts as a yes, so a doubt refuses. The socket sends nothing and closes at once.
+#[unconfined]
+fn may_be_own(address: IpAddr) -> bool {
+    match UdpSocket::bind(SocketAddr::new(address, 0)) {
+        Ok(_) => true,
+        Err(error) => error.kind() != io::ErrorKind::AddrNotAvailable,
+    }
+}

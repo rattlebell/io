@@ -1,37 +1,220 @@
 #![dialect(Rust)]
 
-use std::future::ready;
+//! The transport over real connections. It lends a connection of the pool of the origin to each exchange, and takes it
+//! back at an orderly end alone, so a future that is dropped anywhere closes its connection.
 
-use beasync::Handle;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use beasync::time::timeout;
+use beasync::{join_all, Handle};
+use rattlebell__http_client::{Endpoint, Request, ResponseError};
 use rattlebell__net_async::Connector;
+use rattlebell__pool_async::{ConnectionLifecycle, Limits as PoolLimits,Pool, Pooled, TakeError};
+use rattlebell__tls_async::{read_system_roots, ClientConfig};
 
-use crate::error::{Error, SettingsError};
-use crate::settings::Settings;
-use crate::transport::{Answer, Order, Transport, Waiting};
+use crate::body::Produce;
+use crate::connection::{Route, Way};
+use crate::deadlines::Deadlines;
+use crate::error::{Error, Phase, SettingsError};
+use crate::exchange::{Exchange, Lent, Outgoing};
+use crate::settings::{Settings, Trust};
+use crate::shelf::{Fetched, Shelf};
+use crate::transport::{is_repeatable, Answer, Order, Transport, Waiting};
 
 /// The transport over the network: a pool of connections per origin.
-pub(crate) struct Network<C> {
-    _connector: C,
+///
+/// `L` is always `Route<C>`. Rattle refuses that type in a field behind a bound of `C`, where it holds another impl of
+/// its trait than the functions find.
+pub(crate) struct Network<C, L: ConnectionLifecycle> {
+    way: Arc<Way<C>>,
+    /// Those of each pool.
+    limits: PoolLimits,
+    pools: Pools<L>,
 }
 
-impl<C: Connector> Network<C> {
+impl<C: Connector> Network<C, Route<C>> {
     /// Reads the roots `settings` trust, and opens no connection yet.
     #[unconfined]
-    pub(crate) fn new(handle: &Handle, connector: C, settings: &Settings) -> Result<Network<C>, SettingsError> {
-        let _ = (handle, settings);
-        Ok(Network { _connector: connector })
+    pub(crate) fn new(handle: &Handle, connector: C, settings: &Settings) -> Result<Self, SettingsError> {
+        let limits = settings.limits;
+        let way = Way {
+            handle: handle.clone(),
+            connector: Arc::new(connector),
+            reach: settings.reach,
+            proxy: settings.proxy.clone(),
+            tls: protection_by(&settings.trust)?,
+            message_limits: limits.message,
+        };
+        Ok(Network {
+            way: Arc::new(way),
+            // The network itself holds the deadline of the wait, which each request may bring.
+            limits: PoolLimits {
+                connections: limits.connections,
+                idle: limits.idle,
+                wait: Duration::MAX,
+                life: limits.life,
+                idle_time: limits.idle_time,
+            },
+            pools: Pools::new(limits.origins),
+        })
+    }
+
+    /// The pool of the origin `endpoint`.
+    #[unconfined]
+    fn pool_of(&self, endpoint: &Endpoint) -> Result<Pool<Route<C>>, Error> {
+        self.pools.fetch(endpoint, || {
+            let route = Route { way: self.way.clone(), endpoint: endpoint.clone() };
+            Pool::new(&self.way.handle, self.limits, route)
+        })
+    }
+
+    /// Brings `order` to its response, over a second connection where the first had gone stale in the pool. The connect
+    /// deadline begins anew for the second one.
+    #[unconfined]
+    async fn bring(&self, order: Order<'_>) -> Result<Answer, Error> {
+        let Order { request, stream, deadlines } = order;
+        let pool = self.pool_of(request.endpoint())?;
+        let pooled = self.within_connect(deadlines, lend(&pool)).await?;
+        let has_served = pooled.has_served;
+        match self.exchange(pooled, request, stream, deadlines).await {
+            Err(error) if has_served && is_stale(request, &error) => {}
+            result => return result,
+        }
+        let pooled = self.within_connect(deadlines, lend_unserved(&pool)).await?;
+        self.exchange(pooled, request, None, deadlines).await
+    }
+
+    /// What `lending` gives, within `Deadlines::connect`.
+    #[unconfined]
+    async fn within_connect<F>(&self, deadlines: &Deadlines, lending: F) -> Result<Pooled<Route<C>>, Error>
+    where
+        F: Future<Output = Result<Pooled<Route<C>>, Error>>,
+    {
+        match timeout(&self.way.handle, deadlines.connect, lending).await {
+            Ok(lent) => lent,
+            Err(_) => Err(Error::TimedOut(Phase::Connect)),
+        }
+    }
+
+    /// Sends `request` over the connection `pooled`, which the exchange gives back or closes.
+    #[unconfined]
+    async fn exchange(
+        &self,
+        pooled: Pooled<Route<C>>,
+        request: &Request,
+        stream: Option<Produce>,
+        deadlines: &Deadlines,
+    ) -> Result<Answer, Error> {
+        let outgoing = Outgoing::start(request, stream, self.way.message_limits)?;
+        let socket = pooled.socket.clone();
+        Exchange::begin(&self.way.handle, socket, Box::new(pooled), outgoing, deadlines).await
     }
 }
 
-impl<C: Connector> Transport for Network<C> {
+/// The pools of a client, one per origin. No lock leaves this type, and none is held over a wait.
+struct Pools<L: ConnectionLifecycle> {
+    open: Mutex<Shelf<Endpoint, Pool<L>>>,
+    /// Those that `close` took off the shelf, so that each call of it waits for them.
+    closed: Mutex<Vec<Pool<L>>>,
+}
+
+impl<L: ConnectionLifecycle> Pools<L> {
+    #[unconfined]
+    fn new(most: usize) -> Pools<L> {
+        Pools { open: Mutex::new(Shelf::new(most)), closed: Mutex::default() }
+    }
+
+    /// The pool of the origin `endpoint`, which `make` makes where there is none.
+    #[unconfined]
+    fn fetch(&self, endpoint: &Endpoint, make: impl FnOnce() -> Pool<L>) -> Result<Pool<L>, Error> {
+        let fetched = self.open.lock().unwrap().fetch(endpoint, make);
+        // A pool that made room drops here, with its idle connections and after the lock.
+        fetched.map(|Fetched { value, .. }| value).ok_or(Error::Closed)
+    }
+
+    /// Closes the shelf and then every pool that stood on it, and waits for the end of their connections.
+    #[unconfined]
+    async fn close(&self) {
+        let pools = self.take_all();
+        join_all(pools.iter().map(|pool| pool.close()).collect()).await;
+    }
+
+    #[unconfined]
+    fn take_all(&self) -> Vec<Pool<L>> {
+        // Locked first, so that a second call waits until the first has moved the pools here.
+        let mut closed = self.closed.lock().unwrap();
+        closed.extend(self.open.lock().unwrap().close());
+        closed.clone()
+    }
+}
+
+impl<C: Connector> Transport for Network<C, Route<C>> {
     #[unconfined]
     fn send<'a>(&'a self, order: Order<'a>) -> Waiting<'a, Result<Answer, Error>> {
-        let _ = order;
-        Box::pin(ready(Err(Error::Closed)))
+        Box::pin(self.bring(order))
     }
 
     #[unconfined]
     fn close(&self) -> Waiting<'_, ()> {
-        Box::pin(ready(()))
+        Box::pin(self.pools.close())
     }
+}
+
+impl<C: Connector> Lent for Pooled<Route<C>> {
+    #[unconfined]
+    fn give_back(self: Box<Self>) {
+        let mut pooled = *self;
+        pooled.is_idle = true;
+        pooled.has_served = true;
+    }
+}
+
+/// A connection of `pool`. Its drop closes it from now on, until `Lent::give_back`.
+#[unconfined]
+async fn lend<C: Connector>(pool: &Pool<Route<C>>) -> Result<Pooled<Route<C>>, Error> {
+    match pool.take().await {
+        Ok(mut pooled) => {
+            pooled.is_idle = false;
+            Ok(pooled)
+        }
+        Err(TakeError::Open(error)) => Err(error),
+        Err(TakeError::Closed) => Err(Error::Closed),
+        Err(TakeError::TimedOut) => Err(Error::TimedOut(Phase::Connect)),
+    }
+}
+
+/// A connection of `pool` that has brought no response yet. Those that have, which the pool lends first, may be as
+/// stale as the one before, so they close on the way.
+#[unconfined]
+async fn lend_unserved<C: Connector>(pool: &Pool<Route<C>>) -> Result<Pooled<Route<C>>, Error> {
+    loop {
+        let pooled = lend(pool).await?;
+        if !pooled.has_served {
+            return Ok(pooled);
+        }
+    }
+}
+
+/// Whether `error`, on a connection that has served before, means that the server closed it as idle while `request` was
+/// on its way, and `request` may go out once more.
+fn is_stale(request: &Request, error: &Error) -> bool {
+    matches!(error, Error::Response(ResponseError::ClosedBeforeResponse))
+        && is_repeatable(request)
+        && error.failure().is_some_and(|failure| request.may_retry(failure))
+}
+
+/// The config of TLS that holds servers to `trust`, or `None` where it names no root.
+#[unconfined]
+fn protection_by(trust: &Trust) -> Result<Option<ClientConfig>, SettingsError> {
+    let anchors = match trust {
+        Trust::System => read_system_roots().map_err(SettingsError::Roots)?.anchors,
+        Trust::Only(anchors) => anchors.clone(),
+    };
+    if anchors.is_empty() {
+        return Ok(None);
+    }
+    let config = ClientConfig::new(anchors).and_then(|config| config.with_alpn_protocols(&[b"http/1.1"]));
+    config.map(Some).map_err(SettingsError::Tls)
 }

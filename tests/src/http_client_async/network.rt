@@ -1,1 +1,392 @@
-pub fn run() {}
+//! The connections of a client: when one serves the next request, when it closes, and when a request goes out twice.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use beasync::{join, race, Either, Handle};
+use rattlebell__http_async as server;
+use rattlebell__http_client_async::{
+    Body, BodyError, Client, ConnectError, Deadlines, Error, Phase, RequestBuilder, ResponseError, Settings,
+};
+
+use super::connector::{answer, dialing, expect_close, greet, open, plain, Connecting, Peer, HELLO, URL};
+use crate::http_async::server::harness::Running;
+use crate::runtime::{bind, poll_once, run_on_runtime, within_patience};
+
+/// The first part of a response of ten bytes.
+const HALF: &str = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nfirst";
+
+pub fn run() {
+    run_on_runtime(over_the_loopback_interface);
+    run_on_runtime(hosts_that_are_not_reached);
+    run_on_runtime(keep_alive);
+    run_on_runtime(end_that_nobody_asks_for);
+    run_on_runtime(response_dropped_in_the_middle);
+    run_on_runtime(send_dropped_in_the_middle);
+    run_on_runtime(bytes_dropped_in_the_middle);
+    run_on_runtime(responses_that_end_the_connection);
+    run_on_runtime(one_connection_at_a_time);
+    run_on_runtime(limits_of_what_lies_idle);
+    run_on_runtime(one_origin);
+    run_on_runtime(connection_that_ended_while_idle);
+    run_on_runtime(stale_connection);
+    run_on_runtime(stale_connection_beside_another);
+    run_on_runtime(requests_that_go_out_once);
+    run_on_runtime(no_third_try);
+    run_on_runtime(early_response);
+    run_on_runtime(server_that_takes_nothing);
+    run_on_runtime(closed_client);
+    run_on_runtime(close_waits_for_a_response);
+}
+
+fn with_connect(connect: Duration) -> Deadlines {
+    Deadlines { connect, ..Deadlines::default() }
+}
+
+/// A body of `x` without an end.
+fn endless() -> Body {
+    Body::stream(|mut writer| async move {
+        loop {
+            writer.write(vec![b'x'; 100_000]).await?;
+        }
+    })
+}
+
+fn assert_closed_before(error: Option<Error>) {
+    assert!(matches!(error, Some(Error::Response(ResponseError::ClosedBeforeResponse))), "{:?}", error);
+}
+
+/// The error of `sending`, whose request comes to `peer`, which then closes the connection without an answer.
+async fn error_of_unanswered(sending: RequestBuilder, mut peer: Peer) -> Option<Error> {
+    let closing = async move {
+        peer.read_until(b"\r\n\r\n").await;
+    };
+    join(sending.send(), closing).await.0.err()
+}
+
+async fn over_the_loopback_interface(handle: Handle) {
+    let running = Running::start(&handle, server::Settings::default(), |mut request| async move {
+        let mut count = 0;
+        while let Ok(Some(chunk)) = request.body.chunk().await {
+            count += chunk.len();
+        }
+        server::Response::new(server::Status::OK, server::Body::from(count.to_string()))
+    });
+    let client = Client::new(&handle, Connecting, plain()).unwrap();
+    let url = format!("http://{}/", running.address);
+    for (portions, expected) in [(0, "0"), (30, "3000000"), (1, "100000")] {
+        let body = Body::stream(move |mut writer| async move {
+            for _ in 0..portions {
+                writer.write(vec![b'x'; 100_000]).await?;
+            }
+            Ok(())
+        });
+        let mut response = client.put(&url).with_body(body).send().await.unwrap();
+        assert_eq!(response.bytes(100).await.unwrap(), expected.as_bytes());
+    }
+    client.close().await;
+    running.stop().await.unwrap();
+}
+
+async fn hosts_that_are_not_reached(handle: Handle) {
+    let client = Client::new(&handle, Connecting, plain()).unwrap();
+    let (listener, address) = bind(&handle);
+    drop(listener);
+    let error = client.get(&format!("http://{}/", address)).send().await.err();
+    assert!(matches!(error, Some(Error::Connect(ConnectError::Refused(_)))), "{:?}", error);
+
+    // A label of more than 63 bytes is no name of DNS, so the lookup asks no name server.
+    let error = client.get(&format!("http://{}/", "a".repeat(64))).send().await.err();
+    assert!(matches!(error, Some(Error::Connect(ConnectError::Lookup(_)))), "{:?}", error);
+}
+
+async fn keep_alive(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let mut peer = open(&client, &arrivals).await;
+    greet(&client, &mut peer).await;
+    greet(&client, &mut peer).await;
+    arrivals.expect_none();
+
+    // Two requests at one time take two connections, and one of them serves the next request.
+    let (response, _) = join(client.get(URL).send(), answer(&mut peer, HALF)).await;
+    let mut other = open(&client, &arrivals).await;
+    greet(&client, &mut other).await;
+    drop(response);
+}
+
+/// The connection goes back with the last bytes of a body, before the caller has asked for the end behind them.
+async fn end_that_nobody_asks_for(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let mut peer = open(&client, &arrivals).await;
+    let (response, _) = join(client.get(URL).send(), answer(&mut peer, HELLO)).await;
+    let mut response = response.unwrap();
+    assert_eq!(response.chunk().await.unwrap().unwrap(), b"hello");
+    greet(&client, &mut peer).await;
+    assert_eq!(response.chunk().await, Ok(None));
+
+    let (response, _) = join(client.get(URL).send(), answer(&mut peer, "HTTP/1.1 204 No Content\r\n\r\n")).await;
+    greet(&client, &mut peer).await;
+    assert_eq!(response.unwrap().status(), 204);
+    arrivals.expect_none();
+}
+
+async fn response_dropped_in_the_middle(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let mut peer = open(&client, &arrivals).await;
+    let (response, _) = join(client.get(URL).send(), answer(&mut peer, HALF)).await;
+    let mut response = response.unwrap();
+    assert_eq!(response.chunk().await.unwrap().unwrap(), b"first");
+    drop(response);
+    expect_close(&mut peer).await;
+    open(&client, &arrivals).await;
+}
+
+async fn send_dropped_in_the_middle(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let mut peer = open(&client, &arrivals).await;
+    let head = async {
+        peer.read_until(b"\r\n\r\n").await;
+    };
+    // The race drops the request once its head has come, before any answer.
+    assert!(matches!(race(client.get(URL).send(), head).await, Either::Second(())));
+    expect_close(&mut peer).await;
+    open(&client, &arrivals).await;
+}
+
+async fn bytes_dropped_in_the_middle(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let mut peer = open(&client, &arrivals).await;
+    let (response, _) = join(client.get(URL).send(), answer(&mut peer, HALF)).await;
+    let mut response = response.unwrap();
+    for _ in 0..3 {
+        assert!(poll_once(response.bytes(10)).await.is_none());
+    }
+    peer.send(b" last").await;
+    assert_eq!(response.bytes(10).await.unwrap(), b"first last");
+    greet(&client, &mut peer).await;
+}
+
+async fn responses_that_end_the_connection(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    for reply in [
+        "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 5\r\n\r\nhello",
+        "HTTP/1.0 200 OK\r\ncontent-length: 5\r\n\r\nhello",
+        // A byte behind the response, which answers no request.
+        "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello!",
+    ] {
+        let mut peer = open(&client, &arrivals).await;
+        let (response, _) = join(client.get(URL).send(), answer(&mut peer, reply)).await;
+        assert_eq!(response.unwrap().bytes(5).await.unwrap(), b"hello");
+        expect_close(&mut peer).await;
+    }
+    arrivals.expect_none();
+}
+
+async fn one_connection_at_a_time(handle: Handle) {
+    let mut settings = plain();
+    settings.limits.connections = 1;
+    let (client, arrivals) = dialing(&handle, settings);
+    let mut peer = open(&client, &arrivals).await;
+    let (response, _) = join(client.get(URL).send(), answer(&mut peer, HALF)).await;
+    let mut response = response.unwrap();
+
+    let hurried = client.get(URL).with_deadlines(with_connect(Duration::from_millis(30)));
+    let error = hurried.send().await.err();
+    assert!(matches!(error, Some(Error::TimedOut(Phase::Connect))), "{:?}", error);
+
+    // The second request goes out once the first response is read.
+    let first = async {
+        peer.send(b" last").await;
+        assert_eq!(response.bytes(10).await.unwrap(), b"first last");
+        answer(&mut peer, HELLO).await;
+    };
+    let (second, ()) = join(client.get(URL).send(), first).await;
+    assert_eq!(second.unwrap().bytes(5).await.unwrap(), b"hello");
+    arrivals.expect_none();
+}
+
+async fn limits_of_what_lies_idle(handle: Handle) {
+    let limits = plain().limits;
+    let mut none_idle = limits;
+    none_idle.idle = 0;
+    let mut short_idle = limits;
+    short_idle.idle_time = Duration::from_millis(10);
+    let mut short_life = limits;
+    short_life.life = Duration::from_millis(10);
+    for limits in [none_idle, short_idle, short_life] {
+        let (client, arrivals) = dialing(&handle, Settings { limits, ..plain() });
+        expect_close(&mut open(&client, &arrivals).await).await;
+        open(&client, &arrivals).await;
+    }
+}
+
+async fn one_origin(handle: Handle) {
+    let mut settings = plain();
+    settings.limits.origins = 1;
+    let (client, arrivals) = dialing(&handle, settings);
+    let mut peer = open(&client, &arrivals).await;
+    // Another port is another origin, for which the first one leaves.
+    let (response, _) = join(client.get("http://192.0.2.1:81/").send(), async {
+        let (address, mut other) = arrivals.next_from().await;
+        assert_eq!(address.to_string(), "192.0.2.1:81");
+        answer(&mut other, HELLO).await;
+    })
+    .await;
+    assert!(response.unwrap().is_success());
+    expect_close(&mut peer).await;
+}
+
+/// The client sees that the server has closed the connection before it sends anything, so a POST goes through too.
+async fn connection_that_ended_while_idle(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    drop(open(&client, &arrivals).await);
+    let (response, head) = join(client.post(URL).send(), async {
+        answer(&mut arrivals.next().await, HELLO).await
+    })
+    .await;
+    assert!(response.unwrap().is_success());
+    assert!(head.starts_with("POST / HTTP/1.1\r\n"), "{}", head);
+}
+
+/// The server closes the connection as the next request is on its way.
+async fn stale_connection(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let mut peer = open(&client, &arrivals).await;
+    let (response, mut fresh) = join(client.get(URL).send(), async {
+        peer.read_until(b"\r\n\r\n").await;
+        drop(peer);
+        let mut fresh = arrivals.next().await;
+        answer(&mut fresh, HELLO).await;
+        fresh
+    })
+    .await;
+    assert_eq!(response.unwrap().bytes(5).await.unwrap(), b"hello");
+    greet(&client, &mut fresh).await;
+    arrivals.expect_none();
+}
+
+/// The second try takes no other connection that lay idle, since that one may be as stale.
+async fn stale_connection_beside_another(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let mut first = open(&client, &arrivals).await;
+    let (response, _) = join(client.get(URL).send(), answer(&mut first, HALF)).await;
+    let mut response = response.unwrap();
+    let mut second = open(&client, &arrivals).await;
+    first.send(b" last").await;
+    assert_eq!(response.bytes(10).await.unwrap(), b"first last");
+
+    // The first came back last, so it is the one that goes out next.
+    let (response, _) = join(client.get(URL).send(), async {
+        first.read_until(b"\r\n\r\n").await;
+        drop(first);
+        expect_close(&mut second).await;
+        answer(&mut arrivals.next().await, HELLO).await
+    })
+    .await;
+    assert_eq!(response.unwrap().bytes(5).await.unwrap(), b"hello");
+}
+
+async fn requests_that_go_out_once(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    // The server may have acted on a POST.
+    let peer = open(&client, &arrivals).await;
+    assert_closed_before(error_of_unanswered(client.post(URL).with_body(Body::from("a")), peer).await);
+
+    // A PUT may go out twice, and its streamed body may not.
+    let peer = open(&client, &arrivals).await;
+    let starts = Arc::new(AtomicUsize::new(0));
+    let counted = starts.clone();
+    let body = Body::stream(move |mut writer| async move {
+        counted.fetch_add(1, Ordering::Relaxed);
+        writer.write(b"once".to_vec()).await
+    });
+    assert_closed_before(error_of_unanswered(client.put(URL).with_body(body), peer).await);
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+
+    // A connection that never served was not idle for long, so its end is no accident.
+    let (error, ()) = join(client.get(URL).send(), async {
+        arrivals.next().await.read_until(b"\r\n\r\n").await;
+    })
+    .await;
+    assert_closed_before(error.err());
+
+    // An answer that broke off is no stale connection.
+    let mut peer = open(&client, &arrivals).await;
+    let (error, ()) = join(client.get(URL).send(), async move {
+        answer(&mut peer, "HTTP/1.1 2").await;
+    })
+    .await;
+    let error = error.err();
+    assert!(matches!(error, Some(Error::Response(ResponseError::ClosedInsideResponse))), "{:?}", error);
+    arrivals.expect_none();
+}
+
+async fn no_third_try(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let peer = open(&client, &arrivals).await;
+    let (error, ()) = join(error_of_unanswered(client.get(URL), peer), async {
+        arrivals.next().await.read_until(b"\r\n\r\n").await;
+    })
+    .await;
+    assert_closed_before(error);
+    arrivals.expect_none();
+}
+
+/// The server answers without reading the body, which is far more than the connection holds.
+async fn early_response(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let refusal = "HTTP/1.1 413 Content Too Large\r\ncontent-length: 5\r\n\r\nhello";
+    let (response, mut peer) = join(client.post(URL).with_body(endless()).send(), async {
+        let mut peer = arrivals.next().await;
+        answer(&mut peer, refusal).await;
+        peer
+    })
+    .await;
+    let mut response = response.unwrap();
+    assert_eq!(response.status(), 413);
+    assert_eq!(response.bytes(5).await.unwrap(), b"hello");
+    // What the client sent before it saw the answer, and then the end.
+    peer.read_to_end().await;
+    open(&client, &arrivals).await;
+}
+
+async fn server_that_takes_nothing(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let deadlines = Deadlines { pause: Duration::from_millis(50), ..Deadlines::default() };
+    let sending = client.post(URL).with_body(endless()).with_deadlines(deadlines).send();
+    let (error, mut peer) = join(sending, arrivals.next()).await;
+    let error = error.err();
+    assert!(matches!(error, Some(Error::TimedOut(Phase::Pause))), "{:?}", error);
+    peer.read_to_end().await;
+
+    // A response that stops in its body has the same deadline.
+    let mut peer = open(&client, &arrivals).await;
+    let sending = client.get(URL).with_deadlines(deadlines).send();
+    let (response, _) = join(sending, answer(&mut peer, HALF)).await;
+    assert_eq!(response.unwrap().bytes(10).await, Err(BodyError::TimedOut(Phase::Pause)));
+}
+
+async fn closed_client(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let mut peer = open(&client, &arrivals).await;
+    client.close().await;
+    expect_close(&mut peer).await;
+    let error = client.clone().get(URL).send().await.err();
+    assert!(matches!(error, Some(Error::Closed)), "{:?}", error);
+    arrivals.expect_none();
+}
+
+async fn close_waits_for_a_response(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let mut peer = open(&client, &arrivals).await;
+    let (response, _) = join(client.get(URL).send(), answer(&mut peer, HALF)).await;
+    let mut response = response.unwrap();
+    // Each call waits, the second one too.
+    assert!(poll_once(client.close()).await.is_none());
+    assert!(poll_once(client.close()).await.is_none());
+    peer.send(b" last").await;
+    assert_eq!(response.bytes(10).await.unwrap(), b"first last");
+    within_patience(&handle, "the end of the client", client.close()).await;
+    expect_close(&mut peer).await;
+}
