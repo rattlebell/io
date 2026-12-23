@@ -1,1 +1,356 @@
-pub fn run() {}
+//! The public types of the package as values: what they show, what they default to, and which requests there are.
+
+use std::time::Duration;
+
+use rattlebell__tls_async::ServerNameError;
+use rattlebell__websocket_async::heartbeat::{Beat, Heartbeat};
+use rattlebell__websocket_async::queue::Queue;
+use rattlebell__websocket_async::traffic::Wait;
+use rattlebell__websocket_async::{
+    ClientHandshakeError, CloseCode, CloseReason, Closed, ConnectError, Deadlines, Ending, HeaderError,
+    HttpRequestError, Limits, Message, Offered, Origins, Overflow, Policy, ReasonTooLong, ReceiveError, Refusal,
+    Request, RequestError, ServerHandshakeError, Settings, SharedMessage, SourceError, SubprotocolError, Tally,
+};
+
+use crate::lawful;
+
+pub fn run() {
+    lawful_traits();
+    messages_show_no_content();
+    ending_shows_no_text();
+    request_shows_no_secret();
+    request_error_shows_no_secret();
+    lengths();
+    clone_of_a_shared_message();
+    defaults();
+    urls_taken();
+    urls_refused();
+    headers_refused();
+    header_in_place_of_another();
+    subprotocols();
+    refusal_responses();
+    texts();
+}
+
+fn lawful_traits() {
+    let text = |text: &str| Message::Text(String::from(text));
+    assert!(lawful::holds_laws(&text("a"), &text("a"), &text("b")));
+    let closed_by = |code| Ending::ByPeer(reason(code, ""));
+    let (normal, away) = (CloseCode::NORMAL_CLOSURE, CloseCode::GOING_AWAY);
+    assert!(lawful::holds_laws(&closed_by(normal), &closed_by(normal), &closed_by(away)));
+    let long = |length| ReasonTooLong { length };
+    assert!(lawful::holds_laws(&long(124), &long(124), &long(125)));
+
+    let limits = |message| Limits { message, queue: 1 };
+    assert!(lawful::holds_laws(&limits(1), &limits(1), &limits(2)));
+    let deadlines = |ping| Deadlines { ping: seconds(ping), ..Deadlines::default() };
+    assert!(lawful::holds_laws(&deadlines(1), &deadlines(1), &deadlines(2)));
+    let settings = |message| Settings { limits: limits(message), deadlines: deadlines(1) };
+    assert!(lawful::holds_laws(&settings(1), &settings(1), &settings(2)));
+
+    let only = |origin: &str| Origins::Only(vec![String::from(origin)]);
+    assert!(lawful::holds_laws(&only("a"), &only("a"), &only("b")));
+    let policy = |origin: &str| Policy { origins: only(origin), ..Policy::default() };
+    assert!(lawful::holds_laws(&policy("a"), &policy("a"), &policy("b")));
+    assert!(lawful::holds_laws(&Refusal::NotGet, &Refusal::NotGet, &Refusal::HasBody));
+
+    assert!(lawful::holds_laws(&request("ws://a/"), &request("ws://a/"), &request("ws://b/")));
+    let invalid = |offset| RequestError::InvalidUrl { offset };
+    assert!(lawful::holds_laws(&invalid(1), &invalid(1), &invalid(2)));
+
+    assert!(lawful::holds_laws(&Overflow::Drop, &Overflow::Drop, &Overflow::Close));
+    assert!(lawful::holds_laws(&Offered::Queued, &Offered::Queued, &Offered::Dropped));
+    assert!(lawful::holds_laws(&Wait::Send, &Wait::Send, &Wait::End));
+    let tally = |queued| Tally { queued, ..Tally::default() };
+    assert!(lawful::holds_laws(&tally(1), &tally(1), &tally(2)));
+
+    let queue = |value: u8| {
+        let mut queue = Queue::new(1);
+        queue.push(value, 1);
+        queue
+    };
+    assert!(lawful::holds_laws(&queue(1), &queue(1), &queue(2)));
+    let wait = |time| Beat::Wait(seconds(time));
+    assert!(lawful::holds_laws(&wait(1), &wait(1), &wait(2)));
+    let heartbeat = |ping| Heartbeat::new(seconds(ping), seconds(1));
+    assert!(lawful::holds_laws(&heartbeat(1), &heartbeat(1), &heartbeat(2)));
+
+    // It has one value, so there is no greater one.
+    assert!(lawful::is_same(&Closed, &Closed));
+    assert!(!lawful::is_less(&Closed, &Closed));
+    assert!(lawful::hashes_alike(&Closed, &Closed));
+}
+
+fn messages_show_no_content() {
+    let cases = [
+        (Message::Text(String::from("h\u{e9}llo")), "Text(6 bytes)"),
+        (Message::Binary(vec![7, 7, 7]), "Binary(3 bytes)"),
+        (Message::Text(String::new()), "Text(0 bytes)"),
+    ];
+    for (message, shown) in cases {
+        assert_eq!(format!("{:?}", message), shown);
+        assert_eq!(format!("{:?}", SharedMessage::from(message)), shown);
+    }
+}
+
+fn ending_shows_no_text() {
+    let ending = Ending::ByPeer(reason(CloseCode::GOING_AWAY, "secret"));
+    assert_eq!(format!("{:?}", ending), "ByPeer(1001, a text of 6 bytes)");
+    assert_eq!(ending.to_string(), "the peer closed the connection with the code 1001");
+}
+
+fn request_shows_no_secret() {
+    let request = request("wss://Example.com/secret/room?token=secret")
+        .with_header("X-Plain", "secret")
+        .and_then(|request| request.with_credential("X-Key", "secret"))
+        .and_then(|request| request.with_header("Authorization", "Bearer secret"))
+        .and_then(|request| request.with_subprotocols(&["secret"]))
+        .unwrap();
+    assert_eq!(format!("{:?}", request), "Request(wss://example.com:443)");
+}
+
+fn request_error_shows_no_secret() {
+    let urls = [
+        "ws://user:secret@a/",
+        "ws://user:secret@a:99999/",
+        "ws://user:secret @a/",
+        "http://user:secret@a/",
+        "wss://user:secret@a..b/",
+        "ws://user:secret@a/#",
+        "ws://a/?token=secret%",
+    ];
+    for url in urls {
+        shows_no_secret(&Request::new(url).unwrap_err());
+    }
+    shows_no_secret(&request("ws://a/").with_header("X-Key", "secret\n").unwrap_err());
+    shows_no_secret(&request("ws://a/").with_credential("Host", "secret").unwrap_err());
+    shows_no_secret(&request("ws://a/").with_header("Upgrade", "secret").unwrap_err());
+    shows_no_secret(&request("ws://a/").with_subprotocols(&["secret", "secret"]).unwrap_err());
+}
+
+fn shows_no_secret(error: &RequestError) {
+    let shown = format!("{:?} {}", error, error);
+    assert!(!shown.contains("secret"), "{}", shown);
+}
+
+fn lengths() {
+    let cases = [
+        (Message::Text(String::from("h\u{e9}")), 3),
+        (Message::Binary(vec![0; 5]), 5),
+        (Message::Text(String::new()), 0),
+        (Message::Binary(Vec::new()), 0),
+    ];
+    for (message, length) in cases {
+        let shared = SharedMessage::from(message.clone());
+        assert_eq!((message.len(), message.is_empty()), (length, length == 0));
+        assert_eq!((shared.len(), shared.is_empty()), (length, length == 0));
+    }
+    for shared in [SharedMessage::from("h\u{e9}"), SharedMessage::from(String::from("abc"))] {
+        assert_eq!(format!("{:?}", shared), "Text(3 bytes)");
+    }
+    assert_eq!(format!("{:?}", SharedMessage::from(vec![1, 2])), "Binary(2 bytes)");
+}
+
+fn clone_of_a_shared_message() {
+    let message = SharedMessage::from("abc");
+    let clone = message.clone();
+    drop(message);
+    assert_eq!(format!("{:?}", clone), "Text(3 bytes)");
+}
+
+fn defaults() {
+    let limits = Limits { message: 1024 * 1024, queue: 1024 * 1024 };
+    let deadlines = Deadlines { ping: seconds(30), pong: seconds(20), write: seconds(30), close: seconds(10) };
+    assert_eq!(Settings::default(), Settings { limits, deadlines });
+    assert_eq!(Origins::default(), Origins::Only(Vec::new()));
+    let policy = Policy { origins: Origins::default(), subprotocols: Vec::new(), settings: Settings::default() };
+    assert_eq!(Policy::default(), policy);
+}
+
+/// Each URL with what `Debug` shows of it: whether it asks for TLS, the host, and the port.
+fn urls_taken() {
+    let cases = [
+        ("ws://example.com/chat?room=7", "ws://example.com:80"),
+        ("wss://example.com/chat", "wss://example.com:443"),
+        ("wS://a", "ws://a:80"),
+        ("WSS://a", "wss://a:443"),
+        ("ws://a:8080/", "ws://a:8080"),
+        ("wss://a:80/", "wss://a:80"),
+        ("ws://a:/", "ws://a:80"),
+        ("ws://127.0.0.1:1/", "ws://127.0.0.1:1"),
+        ("wss://127.0.0.1/", "wss://127.0.0.1:443"),
+        ("ws://[::1]:1/", "ws://[::1]:1"),
+        ("wss://[::1]/", "wss://[::1]:443"),
+        // No certificate can hold this host, and without TLS none has to.
+        ("ws://a..b/", "ws://a..b:80"),
+        ("ws://a/%23", "ws://a:80"),
+    ];
+    for (url, shown) in cases {
+        assert_eq!(format!("{:?}", Request::new(url)), format!("Ok(Request({}))", shown), "{}", url);
+    }
+}
+
+fn urls_refused() {
+    let invalid = |offset| RequestError::InvalidUrl { offset };
+    let http = RequestError::Http;
+    let cases = [
+        ("http://a/", RequestError::UnsupportedScheme),
+        ("https://a/", RequestError::UnsupportedScheme),
+        ("wsx://a/", RequestError::UnsupportedScheme),
+        ("//a/", RequestError::UnsupportedScheme),
+        ("/chat", RequestError::UnsupportedScheme),
+        ("", RequestError::UnsupportedScheme),
+        ("ws://a/#b", RequestError::Fragment),
+        ("ws://a/#", RequestError::Fragment),
+        ("ws://user:password@a/", http(HttpRequestError::UserInfoInUrl)),
+        ("wss://user@a/", http(HttpRequestError::UserInfoInUrl)),
+        ("ws:///", http(HttpRequestError::InvalidHost)),
+        ("ws:a", http(HttpRequestError::InvalidHost)),
+        ("ws://a%20b/", http(HttpRequestError::InvalidHost)),
+        // The first digit of a port that is too large, or else the byte that is wrong.
+        ("ws://a:65536/", invalid(7)),
+        ("wss://a:65536/", invalid(8)),
+        ("ws://a:8x/", invalid(8)),
+        ("ws://a/b c", invalid(8)),
+        ("wss://a..b/", RequestError::ServerName(ServerNameError::InvalidLabel)),
+        ("wss://1.2.3/", RequestError::ServerName(ServerNameError::InvalidAddress)),
+    ];
+    for (url, error) in cases {
+        assert_eq!(Request::new(url), Err(error), "{}", url);
+    }
+}
+
+fn headers_refused() {
+    let handshake = |name: &str| RequestError::HandshakeHeader { name: String::from(name) };
+    let reserved = |name: &str| RequestError::Http(HttpRequestError::ReservedHeader { name: String::from(name) });
+    let value = |name: &str| RequestError::Http(HttpRequestError::InvalidHeaderValue { name: String::from(name) });
+    let cases = [
+        ("Upgrade", "a", handshake("upgrade")),
+        ("connection", "a", handshake("connection")),
+        ("Sec-WebSocket-Key", "a", handshake("sec-websocket-key")),
+        ("SEC-WEBSOCKET-ANY", "a", handshake("sec-websocket-any")),
+        ("Host", "a", reserved("host")),
+        ("Content-Length", "1", reserved("content-length")),
+        ("X-A", "a\r\nX-B: b", value("x-a")),
+        ("X-A", "a\nb", value("x-a")),
+        ("X-A", " a", value("x-a")),
+        ("X A", "a", RequestError::Http(HttpRequestError::InvalidHeaderName)),
+        ("", "a", RequestError::Http(HttpRequestError::InvalidHeaderName)),
+    ];
+    for (name, value, error) in cases {
+        assert_eq!(request("ws://a/").with_header(name, value), Err(error.clone()), "{}", name);
+        assert_eq!(request("ws://a/").with_credential(name, value), Err(error), "{}", name);
+    }
+}
+
+fn header_in_place_of_another() {
+    let with_origin = |value| request("ws://a/").with_header("Origin", value).unwrap();
+    assert_eq!(with_origin("b").with_header("origin", "c"), Ok(with_origin("c")));
+    assert!(with_origin("b") != with_origin("c"));
+}
+
+fn subprotocols() {
+    let offer = |subprotocols: &[&str]| request("ws://a/").with_subprotocols(subprotocols);
+    let cases: [(&[&str], SubprotocolError); 5] = [
+        (&["a", "b", "a"], SubprotocolError::Repeated { index: 2 }),
+        (&["a", ""], SubprotocolError::NotAToken { index: 1 }),
+        (&["a b"], SubprotocolError::NotAToken { index: 0 }),
+        (&["a,b"], SubprotocolError::NotAToken { index: 0 }),
+        (&["\u{e9}"], SubprotocolError::NotAToken { index: 0 }),
+    ];
+    for (subprotocols, error) in cases {
+        assert_eq!(offer(subprotocols), Err(RequestError::Subprotocol(error)), "{:?}", subprotocols);
+    }
+    // Two that differ in case are two.
+    let chat = offer(&["chat", "Chat"]).unwrap();
+    assert!(chat != offer(&["Chat", "chat"]).unwrap());
+    // The last offer counts, also an empty one.
+    assert_eq!(chat.clone().with_subprotocols(&["b"]), offer(&["b"]));
+    assert_eq!(chat.with_subprotocols(&[]), Ok(request("ws://a/")));
+}
+
+fn refusal_responses() {
+    let missing = HeaderError::Missing { name: "Upgrade" };
+    let cases: [(Refusal, u16, &[(&str, &str)]); 8] = [
+        (Refusal::NotGet, 405, &[("allow", "GET")]),
+        (Refusal::OldVersion, 400, &[]),
+        (Refusal::HasBody, 400, &[]),
+        (Refusal::Handshake(ServerHandshakeError::ForbiddenOrigin), 403, &[]),
+        // `Connection` is left to the server.
+        (
+            Refusal::Handshake(ServerHandshakeError::UnsupportedVersion),
+            426,
+            &[("upgrade", "websocket"), ("sec-websocket-version", "13")],
+        ),
+        (Refusal::Handshake(ServerHandshakeError::Header(missing)), 400, &[]),
+        (Refusal::Handshake(ServerHandshakeError::InvalidKey), 400, &[]),
+        (
+            Refusal::Handshake(ServerHandshakeError::Subprotocol(SubprotocolError::NotAToken { index: 0 })),
+            400,
+            &[],
+        ),
+    ];
+    for (refusal, status, headers) in cases {
+        let response = refusal.response();
+        assert_eq!(response.status.code(), status, "{:?}", refusal);
+        assert_eq!(response.headers.len(), headers.len(), "{:?}", refusal);
+        for (name, value) in headers {
+            assert_eq!(response.headers.text(name), Some(*value), "{:?}", refusal);
+        }
+    }
+}
+
+fn texts() {
+    let no_random = SourceError::Failed { code: 38 };
+    let cases = [
+        (Closed.to_string(), "the connection is closed"),
+        (ReasonTooLong { length: 124 }.to_string(), "the text of a close has 124 bytes, more than 123"),
+        (Ending::Closed.to_string(), "this side closed the connection"),
+        (Ending::ByPeer(None).to_string(), "the peer closed the connection without a code"),
+        (
+            Ending::Fault(ReceiveError::InvalidUtf8).to_string(),
+            "the peer broke the protocol: text that is not UTF-8",
+        ),
+        (Ending::Silent.to_string(), "the peer did not answer a ping in time"),
+        (Ending::TooSlow.to_string(), "the peer did not take what was sent in time"),
+        (Ending::Lost.to_string(), "the connection broke off"),
+        (
+            Ending::NoRandom(no_random).to_string(),
+            "there are no random bytes for a mask: getrandom failed with the error number 38",
+        ),
+        (RequestError::InvalidUrl { offset: 7 }.to_string(), "the text is no URL from its byte 7 on"),
+        (RequestError::UnsupportedScheme.to_string(), "the URL has no scheme ws or wss"),
+        (RequestError::Fragment.to_string(), "the URL has a fragment"),
+        (
+            RequestError::HandshakeHeader { name: String::from("upgrade") }.to_string(),
+            "the handshake sets the header upgrade itself",
+        ),
+        (RequestError::Http(HttpRequestError::UserInfoInUrl).to_string(), "the URL has user info"),
+        (Refusal::NotGet.to_string(), "the method of the handshake is not GET"),
+        (Refusal::OldVersion.to_string(), "the handshake came over HTTP/1.0"),
+        (Refusal::HasBody.to_string(), "the handshake has a body"),
+        (Refusal::Handshake(ServerHandshakeError::ForbiddenOrigin).to_string(), "origin is not allowed"),
+        (ConnectError::TimedOut.to_string(), "the connection was not open in time"),
+        (ConnectError::NoTlsConfig.to_string(), "the URL asks for TLS, and there is no config for it"),
+        (ConnectError::Lost.to_string(), "the connection broke off during the handshake"),
+        (
+            ConnectError::Handshake(ClientHandshakeError::WrongAccept).to_string(),
+            "the server does not accept the handshake: accept value does not answer the key",
+        ),
+    ];
+    for (shown, text) in cases {
+        assert_eq!(shown, text);
+    }
+}
+
+fn request(url: &str) -> Request {
+    Request::new(url).unwrap()
+}
+
+fn reason(code: CloseCode, text: &str) -> Option<CloseReason> {
+    Some(CloseReason { code, text: String::from(text) })
+}
+
+fn seconds(count: u64) -> Duration {
+    Duration::from_secs(count)
+}
