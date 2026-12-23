@@ -15,6 +15,17 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # The servers redis_async is held against, each image pinned by its digest. scripts/with-redis-peers.sh switches TLS
+    # on at the port 6380, and finds the ports of this machine that both are published at.
+    services:
+      redis:
+        image: redis@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71 # 8.12.2
+        ports: [6379, 6380]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 30
+      valkey:
+        image: valkey/valkey@sha256:4f4df4329a2987d49cc51196136f523cbba2f8bd331cca23a7d85ca058e2d28d # 9.2.2
+        ports: [6379, 6380]
+        options: --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,6 +43,8 @@ jobs:
           path: ~/.rattlebell/toolchains
           key: rattle-toolchain-${{ runner.os }}-${{ hashFiles('tests/rattlebell.lock') }}
       - run: scripts/check.sh
+        env:
+          REDIS_PEER_CONTAINERS: ${{ job.services.redis.id }} ${{ job.services.valkey.id }}
 
   # --timeout bounds each of two runs of Bazel per program, the probe of the version of Bazel and the build, at 900
   # seconds, so 30 minutes per program: an hour for the test program and one example. The limit of the job leaves 15
