@@ -1,0 +1,25 @@
+//! Every command, by group: what a client asks and what it reads out of the answer, and beside it the lines a server
+//! sees and says. The same functions run against the server inside the program and against those beside it.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use rattlebell__redis_async::Client;
+
+use super::server::Exchange;
+
+/// Commands that belong together.
+pub struct Group {
+    /// The part of the module `commands` they are.
+    pub name: &'static str,
+    /// Runs each of them on keys of its own, which it deletes first, and holds each answer.
+    pub run: for<'a> fn(&'a Client) -> Pin<Box<dyn Future<Output = ()> + 'a>>,
+    /// What goes over the wire meanwhile, in its order.
+    pub script: &'static [Exchange],
+}
+
+pub fn groups() -> Vec<Group> {
+    Vec::new()
+}
+
+pub fn run() {}

@@ -1,0 +1,58 @@
+#![dialect(Rust)]
+
+//! What a subscriber wants to hear, whatever its connection has got to.
+
+use std::collections::BTreeMap;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+/// What a subscriber listens to.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Topic {
+    /// One channel, by its name.
+    Channel(Vec<u8>),
+    /// Every channel whose name matches the pattern, such as `news.*`.
+    Pattern(Vec<u8>),
+}
+
+/// The topics that are wanted, each with the last request that asked for it. So the refusal of an earlier request does
+/// not undo a later one.
+#[derive(Default)]
+pub(crate) struct Topics {
+    wanted: BTreeMap<Topic, u64>,
+    /// How many requests there were, which gives each its number.
+    requests: u64,
+}
+
+impl Topics {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.wanted.is_empty()
+    }
+
+    /// Every topic that is wanted, channels first.
+    pub(crate) fn wanted(&self) -> Vec<Topic> {
+        self.wanted.keys().cloned().collect()
+    }
+
+    /// Notes one request for `topics`, and gives its number.
+    pub(crate) fn want(&mut self, topics: &[Topic]) -> u64 {
+        self.requests += 1;
+        self.wanted.extend(topics.iter().map(|topic| (topic.clone(), self.requests)));
+        self.requests
+    }
+
+    pub(crate) fn drop_wish(&mut self, topics: &[Topic]) {
+        for topic in topics {
+            self.wanted.remove(topic);
+        }
+    }
+
+    /// Notes that the server refused `topic` to the request `number`. The topic is wanted no more, unless a later one
+    /// asked for it again. It gives whether that ended a wish.
+    pub(crate) fn refuse(&mut self, topic: &Topic, number: u64) -> bool {
+        let is_last = self.wanted.get(topic) == Some(&number);
+        if is_last {
+            self.wanted.remove(topic);
+        }
+        is_last
+    }
+}

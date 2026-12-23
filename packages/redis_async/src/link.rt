@@ -1,0 +1,216 @@
+#![dialect(Rust)]
+
+//! One open connection: the machine of the protocol and the socket under it. Whoever owns a `Link` drives it by polling
+//! `write_on` beside whatever reads `next_event`.
+
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use beasync::sync::Semaphore;
+use beasync::time::timeout;
+use beasync::{race, yield_now, Either, Handle};
+use rattlebell__net_async::{is_quiet, write_all, Socket};
+use rattlebell__redis::{Connection, ConnectionError, Event, Options, RequestId, SendError};
+
+use crate::error::{Cause, OpenError, ServerFault};
+use crate::request::{slices, Call};
+
+/// How much one read takes from the socket at most.
+const READ_BYTES: usize = 16 * 1024;
+
+/// How long `Link::leave` gives the farewell.
+const LEAVE_SECONDS: u64 = 5;
+
+/// A future behind a pointer, for a trait that is used as an object.
+pub(crate) type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// A socket behind a trait object, so that no type above it names the type of the socket, and a client is one type
+/// whatever it connects through. The boxes cost nothing beside the calls of the kernel they stand for.
+trait Wire: Send + Sync {
+    #[unconfined]
+    fn read<'a>(&'a self, buffer: &'a mut [u8]) -> Boxed<'a, io::Result<usize>>;
+
+    #[unconfined]
+    fn write_all<'a>(&'a self, bytes: &'a [u8]) -> Boxed<'a, io::Result<()>>;
+
+    #[unconfined]
+    fn shutdown(&self) -> Boxed<'_, io::Result<()>>;
+
+    #[unconfined]
+    fn is_quiet(&self) -> bool;
+}
+
+// Each box holds an `async` block, because the verified build takes none around the future a method of `Socket` gives.
+impl<S: Socket> Wire for S {
+    #[unconfined]
+    fn read<'a>(&'a self, buffer: &'a mut [u8]) -> Boxed<'a, io::Result<usize>> {
+        Box::pin(async move { Socket::read(self, buffer).await })
+    }
+
+    #[unconfined]
+    fn write_all<'a>(&'a self, bytes: &'a [u8]) -> Boxed<'a, io::Result<()>> {
+        Box::pin(async move { write_all(self, bytes).await })
+    }
+
+    #[unconfined]
+    fn shutdown(&self) -> Boxed<'_, io::Result<()>> {
+        Box::pin(async move { Socket::shutdown(self).await })
+    }
+
+    #[unconfined]
+    fn is_quiet(&self) -> bool {
+        is_quiet(self)
+    }
+}
+
+/// A connection whose server has accepted the handshake.
+pub(crate) struct Link {
+    wire: Box<dyn Wire>,
+    state: Mutex<State>,
+    /// Gets a permit whenever the machine may have something to write.
+    unwritten: Semaphore,
+}
+
+struct State {
+    machine: Connection,
+    /// A write is under way. One that was dropped there leaves it set, and a part of a command at the server.
+    is_writing: bool,
+}
+
+impl Link {
+    /// Shakes hands over `socket` as `options` say. It has no deadline of its own.
+    #[unconfined]
+    pub(crate) async fn open<S: Socket>(socket: S, options: &Options) -> Result<Link, OpenError> {
+        let link = Link {
+            wire: Box::new(socket),
+            state: Mutex::new(State { machine: Connection::new(options), is_writing: false }),
+            unwritten: Semaphore::new(1),
+        };
+        let mut buffer = new_buffer();
+        let cause = match race(link.next_event(&mut buffer), link.write_on()).await {
+            // `Ready` is the first event of every connection.
+            Either::First(Ok(_)) => return Ok(link),
+            Either::First(Err(cause)) | Either::Second(cause) => cause,
+        };
+        Err(link.refusal().map_or(OpenError::Broken(cause), OpenError::Refused))
+    }
+
+    /// What the server said to refuse the handshake, if that is how the connection ended.
+    #[unconfined]
+    fn refusal(&self) -> Option<ServerFault> {
+        // A machine that failed answers why again.
+        match self.state().machine.next_event() {
+            Err(ConnectionError::Refused(error)) => Some(ServerFault::from(error)),
+            Ok(_) | Err(ConnectionError::Protocol(_) | ConnectionError::TransactionOpen(_)) => None,
+        }
+    }
+
+    #[unconfined]
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    /// Makes one use of the machine, whose output `write_on` then writes. `take` runs under the lock.
+    #[unconfined]
+    pub(crate) fn with_machine<T>(&self, take: impl FnOnce(&mut Connection) -> T) -> T {
+        let output = take(&mut self.state().machine);
+        self.unwritten.add_permits(1);
+        output
+    }
+
+    /// Hands `calls` to the machine, one request for each. A script that stands alone goes by its digest first.
+    #[unconfined]
+    pub(crate) fn send(&self, calls: &[Call]) -> Result<Vec<RequestId>, SendError> {
+        self.with_machine(|machine| match calls {
+            [Call::Script { script, keys, arguments }] => {
+                Ok(vec![machine.send_script(script, &slices(keys), &slices(arguments))?])
+            }
+            calls => calls.iter().map(|call| machine.send(&call.as_one_command())).collect(),
+        })
+    }
+
+    /// Writes what the machine puts out, until the socket fails.
+    #[unconfined]
+    pub(crate) async fn write_on(&self) -> Cause {
+        loop {
+            // The semaphore is never closed, so each round waits for a new permit.
+            if let Ok(permit) = self.unwritten.acquire().await {
+                permit.forget();
+            }
+            let output = {
+                let mut state = self.state();
+                let output = state.machine.take_output();
+                state.is_writing = !output.is_empty();
+                output
+            };
+            if output.is_empty() {
+                continue;
+            }
+            if let Err(error) = self.wire.write_all(&output).await {
+                return Cause::Socket(error.kind());
+            }
+            self.state().is_writing = false;
+        }
+    }
+
+    /// Waits for the next event. A call that is dropped before it is ready loses nothing.
+    #[unconfined]
+    pub(crate) async fn next_event(&self, buffer: &mut [u8]) -> Result<Event, Cause> {
+        loop {
+            let event = self.with_machine(Connection::next_event).map_err(Cause::from)?;
+            if let Some(event) = event {
+                return Ok(event);
+            }
+            let count = self.wire.read(buffer).await.map_err(|error| Cause::Socket(error.kind()))?;
+            if count == 0 {
+                return Err(Cause::Ended);
+            }
+            let received = self.with_machine(|machine| machine.receive(&buffer[..count]));
+            received.map_err(Cause::from)?;
+            // A server that always has more to say does not hold the thread, nor keep a deadline from its turn.
+            yield_now().await;
+        }
+    }
+
+    /// Whether nothing of its last use is left in the connection, and the server has not ended it.
+    #[unconfined]
+    pub(crate) fn is_clean(&self) -> bool {
+        let is_settled = {
+            let mut state = self.state();
+            !state.is_writing && state.machine.pending() == 0 && matches!(state.machine.next_event(), Ok(None))
+        };
+        is_settled && self.wire.is_quiet()
+    }
+
+    /// Ends the connection in the way a server expects. It has no deadline of its own.
+    #[unconfined]
+    pub(crate) async fn close(&self) {
+        // The connection is given up either way.
+        let _ = self.wire.shutdown().await;
+    }
+
+    /// `close` with a deadline, for a task that owns the connection.
+    #[unconfined]
+    pub(crate) async fn leave(&self, handle: &Handle) {
+        let _ = timeout(handle, Duration::from_secs(LEAVE_SECONDS), self.close()).await;
+    }
+}
+
+/// The buffer `Link::next_event` reads into.
+pub(crate) fn new_buffer() -> Vec<u8> {
+    vec![0; READ_BYTES]
+}
+
+/// How the machine failed. A refused handshake reads as an end here, and `Link::open` asks for what the server said.
+impl From<ConnectionError> for Cause {
+    fn from(error: ConnectionError) -> Cause {
+        match error {
+            ConnectionError::Refused(_) => Cause::Ended,
+            ConnectionError::Protocol(error) => Cause::Protocol(error),
+            ConnectionError::TransactionOpen(_) => Cause::TransactionOpen,
+        }
+    }
+}
