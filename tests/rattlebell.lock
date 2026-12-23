@@ -1,10 +1,22 @@
 {
   "formatVersion": 1,
   "packages": {
+    "beasync": {
+      "source": "registry",
+      "version": "0.1.0",
+      "integrity": "sha256-s9uUDkfuYvMRe3ACr1PGNQGgjrJgPivdCyKOCOfdFng=",
+      "dependencies": []
+    },
     "rattlebell__base64": {
       "source": "registry",
       "version": "0.1.0",
       "integrity": "sha256-dmJyObX+tET5+g//ldTIg+IMFq/HR2Nqqo0o3ki2ltU=",
+      "dependencies": []
+    },
+    "rattlebell__datetime": {
+      "source": "registry",
+      "version": "0.1.0",
+      "integrity": "sha256-Eo2unMurVtaLHzzJ70eFYVhOM7FRHEzjg4zk/AuYHSo=",
       "dependencies": []
     },
     "rattlebell__hex": {
@@ -12,6 +24,15 @@
       "version": "0.1.0",
       "integrity": "sha256-g65SAHB8mCTOsJVL1cAmDJfKNoEIr5KmL98QzCfAEB8=",
       "dependencies": []
+    },
+    "rattlebell__http_async": {
+      "source": "path",
+      "path": "../packages/http_async",
+      "dependencies": [
+        "beasync",
+        "rattlebell__datetime",
+        "rattlebell__url"
+      ]
     },
     "rattlebell__rand": {
       "source": "registry",
@@ -27,6 +48,12 @@
         "rattlebell__hex",
         "rattlebell__rand"
       ]
+    },
+    "rattlebell__url": {
+      "source": "registry",
+      "version": "0.1.0",
+      "integrity": "sha256-LQeak8m1s27hIKefP8TTnsqeHrmbSrlLilBX2jImLAw=",
+      "dependencies": []
     }
   },
   "toolchain": {

@@ -6,8 +6,12 @@
   "root": "src/main.rt",
   "private": true,
   "rattle": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
-  "minimumReleaseAgeExclude": ["rattlebell__*"],
+  "minimumReleaseAgeExclude": ["rattlebell__*", "beasync"],
   "dependencies": {
+    "beasync": "0.1.0",
+    "rattlebell__http_async": {
+      "path": "../packages/http_async"
+    },
     "rattlebell__secure_random": {
       "path": "../packages/secure_random"
     }

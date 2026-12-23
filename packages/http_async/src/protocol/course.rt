@@ -1,0 +1,81 @@
+#![dialect(Rust)]
+
+//! What happens around an exchange, a request and its response.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use super::fault::Fault;
+use crate::message::Status;
+
+/// The most bytes of an unread body the server reads and drops to keep a connection.
+const DRAIN_MAX: u64 = 256 * 1024;
+
+/// What became of the body of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RequestBody {
+    /// It was read to its end.
+    Ended,
+    /// Some of it may still come.
+    Unread,
+    /// The peer waited for a `100 Continue` that never went out, so it may send the body or not.
+    Uninvited,
+    /// It broke, came too slowly, or the peer is gone.
+    Broken,
+}
+
+/// What follows an exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Next {
+    /// The next request.
+    Again,
+    /// The next request, once at most so many bytes of the unread body are dropped. A longer one ends the connection.
+    Drain(u64),
+    /// The end of the connection.
+    Close,
+}
+
+/// An answer the handler proposes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Proposal<'a> {
+    /// A response of the status.
+    Reply(Status),
+    /// An upgrade to the protocol.
+    Upgrade(&'a str),
+}
+
+/// What follows an exchange whose peer, or whose answer, keeps the connection or not.
+///
+/// Ask it before the head of the answer goes out, for what the head tells the peer, and again after an answer that went
+/// out whole, with `Encoder::stays` in the place of `Head::keeps_alive`.
+pub fn next(keeps_alive: bool, body: RequestBody, is_stopping: bool) -> Next {
+    if !keeps_alive || is_stopping {
+        return Next::Close;
+    }
+    match body {
+        RequestBody::Ended => Next::Again,
+        RequestBody::Unread => Next::Drain(DRAIN_MAX),
+        RequestBody::Uninvited | RequestBody::Broken => Next::Close,
+    }
+}
+
+/// Whether the answer may go out: no 1xx, which is no response, and an upgrade alone to a protocol the peer offered.
+pub fn admit(proposal: Proposal<'_>, upgrades: &[String]) -> Result<(), Fault> {
+    let is_allowed = match proposal {
+        Proposal::Reply(status) => !status.is_informational(),
+        Proposal::Upgrade(protocol) => upgrades.iter().any(|offered| offered.eq_ignore_ascii_case(protocol)),
+    };
+    if is_allowed {
+        Ok(())
+    } else {
+        Err(Fault::Answer)
+    }
+}
+
+/// What a peer gets whose head is not whole in time: nothing where no byte of it came.
+pub fn find_slow_head_fault(is_untouched: bool) -> Option<Fault> {
+    if is_untouched {
+        None
+    } else {
+        Some(Fault::SlowHead)
+    }
+}

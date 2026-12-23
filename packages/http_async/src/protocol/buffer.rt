@@ -1,0 +1,79 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use super::fault::Fault;
+
+/// The bytes of a peer that no request has taken yet. `Debug` shows their count alone, as they may hold a credential.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct Buffer {
+    bytes: Vec<u8>,
+    /// Where the bytes start that are not taken.
+    start: usize,
+    /// Up to where no line feed stands, so that a line that comes byte by byte is searched once.
+    searched: usize,
+}
+
+impl fmt::Debug for Buffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} bytes", self.bytes.len() - self.start)
+    }
+}
+
+impl Buffer {
+    pub(super) fn new() -> Buffer {
+        Buffer { bytes: Vec::new(), start: 0, searched: 0 }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.start == self.bytes.len()
+    }
+
+    pub(super) fn feed(&mut self, bytes: &[u8]) {
+        self.bytes.drain(..self.start);
+        self.searched -= self.start;
+        self.start = 0;
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    /// The bytes that are there, at most so many.
+    pub(super) fn take(&mut self, most: u64) -> Vec<u8> {
+        let there = self.bytes.len() - self.start;
+        let count = usize::try_from(most).unwrap_or(usize::MAX).min(there);
+        let taken = self.bytes[self.start..self.start + count].to_vec();
+        self.start += count;
+        self.searched = self.start;
+        taken
+    }
+
+    /// The next line without its line break, or `None` until all of it is there. One of more than `most` bytes is the
+    /// fault `too_long`, also before its end came.
+    pub(super) fn take_line(&mut self, most: usize, too_long: Fault) -> Result<Option<&[u8]>, Fault> {
+        let line_feed = self.bytes[self.searched..].iter().position(|byte| *byte == b'\n');
+        let end = match line_feed {
+            Some(offset) => self.searched + offset,
+            None => self.bytes.len(),
+        };
+        // The carriage return comes on top of the line itself.
+        if end - self.start > most.saturating_add(1) {
+            return Err(too_long);
+        }
+        if line_feed.is_none() {
+            self.searched = end;
+            return Ok(None);
+        }
+        let start = self.start;
+        if end == start || self.bytes[end - 1] != b'\r' {
+            return Err(Fault::BareLineFeed);
+        }
+        self.start = end + 1;
+        self.searched = self.start;
+        Ok(Some(&self.bytes[start..end - 1]))
+    }
+
+    pub(super) fn into_unread(mut self) -> Vec<u8> {
+        self.bytes.drain(..self.start);
+        self.bytes
+    }
+}

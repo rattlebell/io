@@ -1,0 +1,80 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use super::error::MessageError;
+use super::headers::find_token_fault;
+
+/// The method of a request. It is case-sensitive: `get` is another method than `GET`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Method {
+    /// `GET`.
+    Get,
+    /// `HEAD`, whose response is the head of the one to `GET`.
+    Head,
+    /// `POST`.
+    Post,
+    /// `PUT`.
+    Put,
+    /// `DELETE`.
+    Delete,
+    /// `CONNECT`, which the server refuses.
+    Connect,
+    /// `OPTIONS`.
+    Options,
+    /// `TRACE`.
+    Trace,
+    /// `PATCH`, of RFC 5789.
+    Patch,
+    /// Any other token.
+    Other(OtherMethod),
+}
+
+/// The name of a method that `Method` has no variant for. `Method::parse` makes one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OtherMethod(String);
+
+impl Method {
+    /// The method of the name, or `MessageError::InvalidMethod` for a text that is no token.
+    pub fn parse(name: &str) -> Result<Method, MessageError> {
+        let method = match name {
+            "GET" => Method::Get,
+            "HEAD" => Method::Head,
+            "POST" => Method::Post,
+            "PUT" => Method::Put,
+            "DELETE" => Method::Delete,
+            "CONNECT" => Method::Connect,
+            "OPTIONS" => Method::Options,
+            "TRACE" => Method::Trace,
+            "PATCH" => Method::Patch,
+            _ => match find_token_fault(name) {
+                Some(offset) => return Err(MessageError::InvalidMethod { offset }),
+                None => Method::Other(OtherMethod(name.to_string())),
+            },
+        };
+        Ok(method)
+    }
+
+    /// The name of the method, such as `GET`.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Method::Get => "GET",
+            Method::Head => "HEAD",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Delete => "DELETE",
+            Method::Connect => "CONNECT",
+            Method::Options => "OPTIONS",
+            Method::Trace => "TRACE",
+            Method::Patch => "PATCH",
+            Method::Other(OtherMethod(name)) => name.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for Method {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}

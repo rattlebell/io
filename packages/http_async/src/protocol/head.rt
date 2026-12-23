@@ -1,0 +1,90 @@
+#![dialect(Rust)]
+
+//! The head of a request: its request line (RFC 9112, section 3) and its headers.
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use super::buffer::Buffer;
+use super::fault::Fault;
+use super::framing::{read_framing, Head};
+use super::limits::Limits;
+use super::section::Section;
+use super::target::{find_authority, parse_target};
+use crate::message::{Authority, Headers, Method, Request, Target, Version};
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct RequestLine {
+    method: Method,
+    target: Target,
+    authority: Option<Authority>,
+    version: Version,
+}
+
+/// The part of a head that came so far.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct PartialHead {
+    request_line: Option<RequestLine>,
+    section: Section,
+    has_skipped_line: bool,
+}
+
+impl PartialHead {
+    pub(super) fn new() -> PartialHead {
+        PartialHead { request_line: None, section: Section::new(), has_skipped_line: false }
+    }
+
+    /// Whether no byte of the request line was read, though an empty line before it may have been.
+    pub(super) fn is_untouched(&self) -> bool {
+        self.request_line.is_none()
+    }
+
+    /// Reads the lines that are there, and gives the head once it is whole.
+    pub(super) fn read(&mut self, buffer: &mut Buffer, limits: &Limits) -> Result<Option<Head>, Fault> {
+        while self.request_line.is_none() {
+            let Some(line) = buffer.take_line(limits.request_line, Fault::RequestLineTooLong)? else {
+                return Ok(None);
+            };
+            // RFC 9112, section 2.2: an old client ends a body with a line break that belongs to no request.
+            if line.is_empty() && !self.has_skipped_line {
+                self.has_skipped_line = true;
+                continue;
+            }
+            self.request_line = Some(parse_request_line(line)?);
+        }
+        let Some(headers) = self.section.read(buffer, limits)? else {
+            return Ok(None);
+        };
+        match self.request_line.take() {
+            Some(request_line) => join_head(request_line, headers, limits).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+fn join_head(request_line: RequestLine, headers: Headers, limits: &Limits) -> Result<Head, Fault> {
+    let RequestLine { method, target, authority, version } = request_line;
+    let authority = find_authority(version, &headers, authority)?;
+    read_framing(Request { method, target, authority, version, headers, body: () }, limits)
+}
+
+fn parse_request_line(line: &[u8]) -> Result<RequestLine, Fault> {
+    let text = std::str::from_utf8(line).map_err(|_| Fault::RequestLine)?;
+    let mut parts = text.split(' ');
+    let (Some(method), Some(target), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(Fault::RequestLine);
+    };
+    let method = Method::parse(method).map_err(|_| Fault::RequestLine)?;
+    let version = parse_version(version)?;
+    let (target, authority) = parse_target(&method, target)?;
+    Ok(RequestLine { method, target, authority, version })
+}
+
+fn parse_version(text: &str) -> Result<Version, Fault> {
+    match text.as_bytes() {
+        b"HTTP/1.0" => Ok(Version::Http10),
+        [b'H', b'T', b'T', b'P', b'/', b'1', b'.', b'1'..=b'9'] => Ok(Version::Http11),
+        [b'H', b'T', b'T', b'P', b'/', b'0'..=b'9', b'.', b'0'..=b'9'] => Err(Fault::Version),
+        _ => Err(Fault::RequestLine),
+    }
+}

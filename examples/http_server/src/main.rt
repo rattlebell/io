@@ -1,0 +1,99 @@
+#![dialect(Rust)]
+
+//! A server of one page, at http://127.0.0.1:8080/, which shows the JSON that `/status` answers. A line on the
+//! standard input, such as from the key Enter, stops it: it takes no further request and lets the running ones end.
+
+use std::future::pending;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use beasync::net::TcpListener;
+use beasync::{block_on, Handle, Runtime};
+use rattlebell__http_async::{
+    serve, Body, Incoming, MessageError, Method, Request, Response, Settings, Status, Target,
+};
+use rattlebell__json::{Object, Value};
+
+rattlebell__http_async::beasync_sockets!(Listening, Stream);
+
+const PORT: u16 = 8080;
+
+const PAGE: &str = "<!doctype html>
+<html lang=\"en\">
+<title>http_server</title>
+<p>This server has run for <b id=\"seconds\">?</b> seconds and answered <b id=\"requests\">?</b> requests.</p>
+<script>
+  fetch('/status').then((answer) => answer.json()).then((status) => {
+    for (const name in status) document.getElementById(name).textContent = status[name]
+  })
+</script>
+</html>
+";
+
+/// What the handler shares between its calls.
+struct Site {
+    begun: Instant,
+    requests: AtomicU64,
+}
+
+/// Every failure becomes a response, since a panic would end the whole server.
+async fn answer(site: Arc<Site>, request: Request<Incoming>) -> Response<Body> {
+    let requests = site.requests.fetch_add(1, Ordering::Relaxed) + 1;
+    match find_answer(&site, requests, &request) {
+        Ok(response) => response,
+        Err(_) => Response::new(Status::INTERNAL_SERVER_ERROR, Body::empty()),
+    }
+}
+
+fn find_answer(site: &Site, requests: u64, request: &Request<Incoming>) -> Result<Response<Body>, MessageError> {
+    let path = match &request.target {
+        Target::Path { path, .. } => path.as_str(),
+        Target::Server => "*",
+    };
+    // The server leaves the body of an answer to HEAD out by itself.
+    let is_read = matches!(request.method, Method::Get | Method::Head);
+    match path {
+        "/" if is_read => {
+            Response::new(Status::OK, Body::from(PAGE)).with_header("content-type", "text/html; charset=utf-8")
+        }
+        "/status" if is_read => {
+            Response::new(Status::OK, Body::from(write_status(site.begun.elapsed().as_secs(), requests)))
+                .with_header("content-type", "application/json")
+        }
+        "/" | "/status" => {
+            Response::new(Status::METHOD_NOT_ALLOWED, Body::empty()).with_header("allow", "GET, HEAD")
+        }
+        _ => Ok(Response::new(Status::NOT_FOUND, Body::from("There is nothing here.\n"))),
+    }
+}
+
+fn write_status(seconds: u64, requests: u64) -> String {
+    let mut status = Object::new();
+    status.insert("seconds".to_string(), Value::from(seconds));
+    status.insert("requests".to_string(), Value::from(requests));
+    Value::Object(status).to_string()
+}
+
+/// Waits for a line on the standard input, and for ever where it ends without one, as that of a service does.
+async fn wait_for_line(handle: &Handle) {
+    let reading = handle.spawn_blocking(|| {
+        let mut line = String::new();
+        io::stdin().read_line(&mut line).is_ok_and(|count| count > 0)
+    });
+    if reading.await != Ok(true) {
+        pending().await
+    }
+}
+
+fn main() -> io::Result<()> {
+    let runtime = Runtime::new()?;
+    let handle = runtime.handle();
+    let listener = TcpListener::bind(handle, SocketAddr::from((Ipv4Addr::LOCALHOST, PORT)))?;
+    println!("listening on http://{}/, and Enter stops it", listener.local_addr()?);
+    let site = Arc::new(Site { begun: Instant::now(), requests: AtomicU64::new(0) });
+    let handler = move |request| answer(site.clone(), request);
+    block_on(serve(handle, Settings::default(), Listening(listener), handler, wait_for_line(handle)))
+}

@@ -1,0 +1,23 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+/// How large a request may be, so that a peer costs a bounded amount of memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Limits {
+    /// The most bytes of the request line, without its line break. A longer one is `Fault::RequestLineTooLong`.
+    pub request_line: usize,
+    /// The most bytes of all headers with their line breaks, and of all trailers. More are `Fault::HeadersTooLarge`.
+    pub headers: usize,
+    /// The most headers, and the most trailers. More are `Fault::HeadersTooLarge`.
+    pub header_count: usize,
+    /// The most bytes of a body. A longer one is `Fault::BodyTooLarge`.
+    pub body: u64,
+}
+
+impl Default for Limits {
+    /// 8 KiB for the request line, 32 KiB and 100 for the headers, 16 MiB for the body.
+    fn default() -> Limits {
+        Limits { request_line: 8 * 1024, headers: 32 * 1024, header_count: 100, body: 16 * 1024 * 1024 }
+    }
+}
