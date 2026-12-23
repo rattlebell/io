@@ -1,0 +1,198 @@
+//! Prepared statements that the server does not hold any more. The call runs once more where nothing of it can happen
+//! twice, and nowhere else.
+
+use beasync::{join, Handle};
+use rattlebell__postgres_async::{Connection, Error, Statement};
+
+use super::messages::{
+    bound, closed, complete, described, done, failure, first_answer, ready, refused, row, row_and_end, FAILED, IDLE,
+    OPEN,
+};
+use super::script::{ask, cut_off, plain_config, Host, Peer, ROOMY};
+use crate::runtime::run_on_runtime;
+
+const SQL: &str = "SELECT * FROM item";
+
+/// The server holds no statement of this name.
+const FORGOTTEN: &str = "26000";
+
+/// The statement answers other columns now.
+const CHANGED: &str = "0A000";
+
+pub fn run() {
+    run_on_runtime(once_more);
+    run_on_runtime(stream_once_more);
+    run_on_runtime(never_twice);
+    run_on_runtime(never_for_another_error);
+    run_on_runtime(never_within_a_transaction);
+    run_on_runtime(never_behind_a_statement_that_started);
+    run_on_runtime(dropped_before_it_runs_once_more);
+}
+
+/// The messages of `sql` where it is prepared as `name`.
+fn first_use(name: &str, sql: &str) -> Vec<String> {
+    [vec![format!("Parse {} {}", name, sql), format!("Describe {}", name)], later_use(name)].concat()
+}
+
+fn later_use(name: &str) -> Vec<String> {
+    vec![format!("Bind {}", name), String::from("Execute 0"), String::from("Sync")]
+}
+
+/// A connection that keeps its statements, and has prepared `SQL` as `s1`.
+async fn prepared(handle: &Handle) -> (Connection, Peer) {
+    let mut config = plain_config();
+    config.cached_statements = 10;
+    let (mut connection, mut peer) = Host::new(handle, ROOMY, config).connected().await;
+    let answering = async {
+        peer.hears(&first_use("s1", SQL)).await;
+        peer.says(&first_answer("first")).await;
+    };
+    assert_eq!(join(ask(&mut connection, SQL), answering).await.0, "first");
+    (connection, peer)
+}
+
+/// The server hears `SQL` prepared as `name`, behind the end of the statements `gone`, and answers `anew`.
+async fn hear_anew(peer: &mut Peer, gone: &[&str], name: &str) {
+    for old in gone {
+        peer.hears(&[format!("Close {}", old)]).await;
+    }
+    peer.hears(&first_use(name, SQL)).await;
+    peer.says(&[closed().repeat(gone.len()), first_answer("anew")].concat()).await;
+}
+
+/// Asks for `SQL` where the server holds it as `name`.
+async fn expect_later_use(connection: &mut Connection, peer: &mut Peer, name: &str) {
+    let answering = async {
+        peer.hears(&later_use(name)).await;
+        peer.says(&[bound(), row_and_end("later", IDLE)].concat()).await;
+    };
+    assert_eq!(join(ask(connection, SQL), answering).await.0, "later");
+}
+
+fn expect_code<T>(result: Result<T, Error>, code: &str) {
+    match result {
+        Err(Error::Server(error)) => assert_eq!(error.diagnostic.code.as_str(), code),
+        Err(error) => panic!("{}", error),
+        Ok(_) => panic!("the server took it"),
+    }
+}
+
+/// A server that forgot one statement has most likely forgotten the others, and one that changed a table has not.
+async fn once_more(handle: Handle) {
+    for (code, gone) in [(FORGOTTEN, &["s2", "s1"][..]), (CHANGED, &["s1"])] {
+        let (mut connection, mut peer) = prepared(&handle).await;
+        let answering = async {
+            peer.hears(&first_use("s2", "SELECT 2")).await;
+            peer.says(&first_answer("other")).await;
+        };
+        assert_eq!(join(ask(&mut connection, "SELECT 2"), answering).await.0, "other");
+        expect_later_use(&mut connection, &mut peer, "s1").await;
+        let answering = async {
+            peer.hears(&later_use("s1")).await;
+            peer.says(&refused(code, IDLE)).await;
+            hear_anew(&mut peer, gone, "s3").await;
+        };
+        assert_eq!(join(ask(&mut connection, SQL), answering).await.0, "anew");
+        expect_later_use(&mut connection, &mut peer, "s3").await;
+    }
+}
+
+async fn stream_once_more(handle: Handle) {
+    let (mut connection, mut peer) = prepared(&handle).await;
+    let answering = async {
+        peer.hears(&["Bind s1", "Execute 5", "Flush"]).await;
+        peer.says(&failure("ERROR", FORGOTTEN)).await;
+        // The server passes over all else up to the end of the sequence.
+        peer.hears(&["Sync"]).await;
+        peer.says(&ready(IDLE)).await;
+        peer.hears(&["Close s1", &format!("Parse s2 {}", SQL), "Describe s2", "Bind s2", "Execute 5", "Flush"]).await;
+        peer.says(&[closed(), described(), bound(), row("anew"), complete("SELECT 1")].concat()).await;
+        peer.hears(&["Sync"]).await;
+        peer.says(&ready(IDLE)).await;
+    };
+    let reading = async {
+        let mut stream = connection.stream(SQL, &[], 5).await.unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap().get_at::<String>(0).unwrap(), "anew");
+        assert!(stream.next().await.unwrap().is_none());
+    };
+    join(reading, answering).await;
+}
+
+/// A server that forgets each statement at once, such as a pooler between two sessions.
+async fn never_twice(handle: Handle) {
+    let (mut connection, mut peer) = prepared(&handle).await;
+    let answering = async {
+        peer.hears(&later_use("s1")).await;
+        peer.says(&refused(FORGOTTEN, IDLE)).await;
+        peer.hears(&["Close s1"]).await;
+        peer.hears(&first_use("s2", SQL)).await;
+        peer.says(&[closed(), described(), refused(FORGOTTEN, IDLE)].concat()).await;
+    };
+    expect_code(join(connection.query(SQL, &[]), answering).await.0, FORGOTTEN);
+    // The next call begins anew.
+    let asking = join(ask(&mut connection, SQL), hear_anew(&mut peer, &["s2"], "s3"));
+    assert_eq!(asking.await.0, "anew");
+}
+
+async fn never_for_another_error(handle: Handle) {
+    let (mut connection, mut peer) = prepared(&handle).await;
+    // The second comes from the run of the statement, which may have done something by then.
+    for (answer, code) in
+        [(refused("22P02", IDLE), "22P02"), ([bound(), refused(FORGOTTEN, IDLE)].concat(), FORGOTTEN)]
+    {
+        let answering = async {
+            peer.hears(&later_use("s1")).await;
+            peer.says(&answer).await;
+        };
+        expect_code(join(connection.query(SQL, &[]), answering).await.0, code);
+        expect_later_use(&mut connection, &mut peer, "s1").await;
+    }
+}
+
+/// The server refuses all that follows in the transaction, so only its owner can run it again.
+async fn never_within_a_transaction(handle: Handle) {
+    let (mut connection, mut peer) = prepared(&handle).await;
+    let asking = async {
+        connection.run_script("BEGIN").await.unwrap();
+        expect_code(connection.query(SQL, &[]).await, FORGOTTEN);
+        connection.run_script("ROLLBACK").await.unwrap();
+        ask(&mut connection, SQL).await
+    };
+    let answering = async {
+        peer.hears(&["Query BEGIN"]).await;
+        peer.says(&done("BEGIN", OPEN)).await;
+        peer.hears(&later_use("s1")).await;
+        peer.says(&refused(FORGOTTEN, FAILED)).await;
+        peer.hears(&["Query ROLLBACK"]).await;
+        peer.says(&done("ROLLBACK", IDLE)).await;
+        hear_anew(&mut peer, &["s1"], "s2").await;
+    };
+    assert_eq!(join(asking, answering).await.0, "anew");
+}
+
+/// The first statement may have done something that no transaction of the server takes back.
+async fn never_behind_a_statement_that_started(handle: Handle) {
+    let (mut connection, mut peer) = prepared(&handle).await;
+    let statement = Statement { sql: SQL, parameters: &[] };
+    let answering = async {
+        peer.hears(&later_use("s1")[..2]).await;
+        peer.hears(&later_use("s1")).await;
+        peer.says(&[bound(), row("one"), complete("SELECT 1"), refused(FORGOTTEN, IDLE)].concat()).await;
+    };
+    expect_code(join(connection.run(&[statement, statement]), answering).await.0, FORGOTTEN);
+    let asking = join(ask(&mut connection, SQL), hear_anew(&mut peer, &["s1"], "s2"));
+    assert_eq!(asking.await.0, "anew");
+}
+
+/// The caller is gone before the server has refused the first run, so there is no second one. The next call knows of
+/// the refusal all the same.
+async fn dropped_before_it_runs_once_more(handle: Handle) {
+    let refusal = refused(FORGOTTEN, IDLE);
+    for cut in 0..refusal.len() {
+        let (mut connection, mut peer) = prepared(&handle).await;
+        cut_off(&mut peer, connection.query(SQL, &[]), &later_use("s1"), &refusal[..cut]).await;
+        peer.says(&refusal[cut..]).await;
+        let asking = join(ask(&mut connection, SQL), hear_anew(&mut peer, &["s1"], "s2"));
+        assert_eq!(asking.await.0, "anew");
+    }
+}
