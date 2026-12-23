@@ -160,7 +160,7 @@ None of them loses a part of a value: what a type cannot hold as a whole is a `R
   `EndedByServer`, `Protocol`, `Socket`, `TimedOut`, `Closed`, and `DatabaseChanged` it has ended, and a statement
   without its answer may have run or not.
 - `ServerError` has `code`, such as 1062 for a duplicate key, and `sql_state`, such as `23000`. Its text can hold a
-  value of the statement, so no `Debug` or `Display` shows it: ask for it by `message()`, and mind where it goes. A
+  value of the statement, so no `Debug` or `Display` shows it: take it from `message`, and mind where it goes. A
   `Warning` does the same.
 - `ConnectError`, of a login; `SetupError`, of `Client::new`; `SettingsError`; `ScriptError`; and `ReadError`, of a
   value that is none of the type asked for.

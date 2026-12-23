@@ -15,7 +15,7 @@ const MAX_METHOD_CHARS: usize = 64;
 
 /// An error of the server.
 ///
-/// The text of the server may repeat a value of the statement, so neither `Debug` nor `Display` shows it. Ask for it by
+/// The text of the server may repeat a value of the statement, so neither `Debug` nor `Display` shows it. Take it from
 /// `message`, and mind where it goes.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ServerError {
@@ -24,14 +24,8 @@ pub struct ServerError {
     /// The SQLSTATE, five characters whose first two name the class of the error, such as `23000`. It is `HY000` where
     /// the server sends none.
     pub sql_state: String,
-    message: String,
-}
-
-impl ServerError {
     /// The text of the server for a person to read. It may hold a value of the statement.
-    pub fn message(&self) -> &str {
-        &self.message
-    }
+    pub message: String,
 }
 
 impl From<mysql::ServerError> for ServerError {
@@ -60,18 +54,8 @@ pub struct Warning {
     pub level: WarningLevel,
     /// Its number, one of those of `ServerError::code`.
     pub code: u16,
-    message: String,
-}
-
-impl Warning {
-    pub(crate) fn new(level: WarningLevel, code: u16, message: String) -> Warning {
-        Warning { level, code, message }
-    }
-
     /// The text of the server for a person to read. It may hold a value of the statement.
-    pub fn message(&self) -> &str {
-        &self.message
-    }
+    pub message: String,
 }
 
 impl fmt::Debug for Warning {

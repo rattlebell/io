@@ -120,7 +120,7 @@ async fn password_of(server: &Server, account: &str, mode: SslMode) {
     match try_connect(server, settings).await {
         Err(ConnectError::Refused(error)) => {
             assert_eq!((error.code, error.sql_state.as_str()), (1045, "28000"));
-            assert!(error.message().contains(account));
+            assert!(error.message.contains(account));
         }
         other => panic!("{} {} {:?}: {:?}", server.known.name, account, mode, other),
     }

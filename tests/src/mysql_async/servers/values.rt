@@ -23,7 +23,7 @@ async fn there_and_back(server: &Server, connection: &mut Connection) {
         let insert = "INSERT INTO kinds VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         match connection.execute(insert, row).await {
             Ok(completion) => assert_eq!(completion.affected_rows, 1),
-            Err(Error::Server(error)) => panic!("{}: {}", server.known.name, error.message()),
+            Err(Error::Server(error)) => panic!("{}: {}", server.known.name, error.message),
             Err(error) => panic!("{}: {:?}", server.known.name, error),
         }
     }

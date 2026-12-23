@@ -121,6 +121,10 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes:
 - **A `join` of `beasync` around a call whose output borrows**, such as one that gives a `Transaction<'_>`. The log says
   that "the proof generated for" the function "doesn't check". `timeout` and `race` around the same call pass, and so
   does a `join` within a function of your own whose output is a type parameter: `T` with `F: Future<Output = T>`.
+- **A task whose future holds a struct with public and with private fields** of another crate. The log says "no proof can
+  be generated yet for sending this future", at the `spawn` of the program and not at the package, whose own check
+  passes. So give a struct that a program holds across an `await`, such as an error, public fields alone or private
+  fields alone.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.

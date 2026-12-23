@@ -33,7 +33,7 @@ async fn changed_rows(connection: &mut Connection) {
     match connection.execute(insert, &[Value::from("new"), Value::from("three")]).await {
         Err(Error::Server(error)) => {
             assert_eq!((error.code, error.sql_state.as_str()), (1062, "23000"));
-            assert!(error.message().contains("'three'"));
+            assert!(error.message.contains("'three'"));
             assert!(!format!("{} {:?}", error, error).contains("three"));
         }
         other => panic!("{:?}", other),
@@ -49,7 +49,7 @@ async fn warnings(connection: &mut Connection) {
     let warnings = connection.warnings().await.unwrap();
     assert_eq!(warnings.len(), 1);
     assert_eq!((warnings[0].level, warnings[0].code), (WarningLevel::Warning, 1265));
-    assert!(warnings[0].message().contains("'title'"), "{}", warnings[0].message());
+    assert!(warnings[0].message.contains("'title'"), "{}", warnings[0].message);
 
     let results = connection.run_text("DROP TABLE IF EXISTS nowhere").await.unwrap();
     assert_eq!(results[0].completion.warnings, 1);

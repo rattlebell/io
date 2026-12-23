@@ -144,7 +144,7 @@ fn refusals() {
                     assert!(text.contains("1045") && text.contains("28000") && !text.contains("denied"), "{}", text);
                     let ConnectError::Refused(error) = error else { panic!("{:?}", error) };
                     assert_eq!((error.code, error.sql_state.as_str()), (1045, "28000"));
-                    assert_eq!(error.message(), "Access denied for user 'app'");
+                    assert_eq!(error.message, "Access denied for user 'app'");
                 }
                 Ok(()) => panic!("no refusal"),
             }

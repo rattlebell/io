@@ -110,7 +110,7 @@ fn read_warning(row: Row) -> Option<Warning> {
         Value::UInt(code) => u16::try_from(code).ok()?,
         _ => return None,
     };
-    Some(Warning::new(level, code, message))
+    Some(Warning { level, code, message })
 }
 
 /// A cursor over the results of one call of `Session::stream`: the rows of the first result, then those of the next one

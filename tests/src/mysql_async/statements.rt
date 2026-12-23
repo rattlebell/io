@@ -83,7 +83,7 @@ fn errors_of_the_server() {
         }
         let fields: Vec<_> = errors.iter().map(|error| (error.code, error.sql_state.as_str())).collect();
         assert_eq!(fields, [(1062, "23000"), (1062, "23000"), (1213, "40001"), (1064, "42000")]);
-        assert!(errors[0].message().contains("secret"));
+        assert!(errors[0].message.contains("secret"));
         assert!(holds_laws(&errors[0], &errors[1], &errors[2]));
         assert!(hashes_alike(&errors[0], &errors[1]));
         let text = format!("{} {:?} {:?}", errors[0], errors[0], Error::Server(errors[0].clone()));
@@ -151,7 +151,7 @@ fn warnings() {
         let warnings = connection.warnings().await.unwrap();
         let fields: Vec<_> = warnings.iter().map(|warning| (warning.level, warning.code)).collect();
         assert_eq!(fields[..3], [(WarningLevel::Note, 1), (WarningLevel::Warning, 1265), (WarningLevel::Error, 1366)]);
-        assert_eq!(warnings[1].message(), "Data 'secret' truncated");
+        assert_eq!(warnings[1].message, "Data 'secret' truncated");
         assert!(!format!("{:?}", warnings).contains("secret"));
         assert!(holds_laws(&warnings[1], &warnings[3], &warnings[2]));
         assert!(holds_laws(&WarningLevel::Note, &WarningLevel::Note, &WarningLevel::Error));
