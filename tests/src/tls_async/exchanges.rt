@@ -8,10 +8,10 @@ use beasync::{join, Handle};
 use rattlebell__net_async::{is_quiet, write_all, Connector, Socket};
 use rattlebell__tls_async::{connect, ChainError, ChainErrorKind, HandshakeError, MaybeTls, ServerName, TlsError};
 
-use super::harness::{connected, sample, trusting, ROOMY};
+use super::harness::{connected, trusting, ROOMY};
 use crate::certificates::{ROOT, STRANGER};
 use crate::memory::pair;
-use crate::runtime::{local, patience, poll_once, port_of_peer, read_to_end, run_on_runtime};
+use crate::runtime::{local, patience, poll_once, port_of_peer, read_to_end, run_on_runtime, sample};
 use crate::tls_server::{Script, Server, ALERT};
 
 rattlebell__net_async::beasync_sockets!(Stream);

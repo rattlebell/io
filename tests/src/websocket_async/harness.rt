@@ -1,24 +1,23 @@
 //! Connections in memory: both sides of one, or one side against a peer that writes raw bytes, so that a test can break
 //! the protocol where it likes. The peer reads frames with a parser of its own, apart from the package.
 
-use std::future::pending;
+use std::future::{pending, ready, Future, Ready};
 use std::lang::rust::native;
-use std::sync::Arc;
+use std::pin::Pin;
 
 use beasync::sync::channel;
 use beasync::{join, Handle};
-use rattlebell__http_async::Answer;
+use rattlebell__http_async::{Answer, Body, Incoming, Request as HttpRequest, Response, Status};
 use rattlebell__net_async::{write_all, Socket};
 use rattlebell__websocket::ServerHandshake;
 use rattlebell__websocket_async::{
-    accept, connect_over, Connection, Deadlines, Ending, Limits, Message, Origins, Policy, Receiver, Request, Sender,
-    Settings,
+    accept, connect_over, CloseCode, CloseReason, Connection, Deadlines, Ending, Limits, Message, Origins, Policy,
+    Receiver, Request, Sender, Settings,
 };
 
-use crate::http_async::server::harness::{far_deadlines as far_http_deadlines, serve_one, with_deadlines, with_state};
+use crate::http_async::server::harness::{far_deadlines as far_http_deadlines, path_of, serve_one, with_deadlines};
 use crate::memory::{pair, MemorySocket};
-use crate::runtime::{patience, read_more, within_patience};
-use crate::tls_async::harness::sample;
+use crate::runtime::{patience, read_more, sample, within_patience};
 
 pub use crate::http_async::server::harness::Stream;
 
@@ -36,6 +35,9 @@ pub const BINARY: u8 = 0x82;
 pub const CLOSE: u8 = 0x88;
 pub const PING: u8 = 0x89;
 pub const PONG: u8 = 0x8a;
+
+/// The code of a Close without a fault.
+pub const NORMAL: u16 = 1000;
 
 /// The request of a client that asks for `/` without subprotocols, with the key of RFC 6455, section 1.3.
 pub const HANDSHAKE: &str = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -70,11 +72,7 @@ pub async fn connected(handle: &Handle, capacity: usize, settings: Settings) -> 
 pub async fn server_side(handle: &Handle, capacity: usize, settings: Settings) -> (Connection, Peer) {
     let (of_server, of_peer) = pair(capacity);
     let mut peer = Peer::over(handle, of_peer, true);
-    let shaking_hands = async {
-        peer.send(HANDSHAKE.as_bytes()).await;
-        peer.read_head().await
-    };
-    let (server, head) = join(accepted(handle, of_server, open_policy(settings)), shaking_hands).await;
+    let (server, head) = join(accepted(handle, of_server, open_policy(settings)), peer.ask_upgrade()).await;
     assert!(head.starts_with("HTTP/1.1 101 "), "{}", head);
     (server, peer)
 }
@@ -89,21 +87,51 @@ pub async fn client_side(handle: &Handle, capacity: usize, settings: Settings) -
     (client.unwrap(), peer)
 }
 
-/// Serves `socket` by HTTP, and gives the connection its one request becomes. The future of the handler has no end, so
-/// the test alone says when the connection closes.
+/// Serves `socket` by HTTP, and gives the connection its one request becomes.
 pub async fn accepted<S: Socket>(handle: &Handle, socket: S, policy: Policy) -> Connection {
+    let (take, opening) = handing_out();
+    serve_one(handle, with_deadlines(far_http_deadlines()), socket, upgrading(handle, policy, take));
+    within_patience(handle, "the connection", opening.recv()).await.unwrap()
+}
+
+/// What `upgrading` takes to hand each connection to the test, and the channel it comes through. Its future has no end,
+/// so the test alone says when the connection closes. The verified build does not decide a function that makes the
+/// whole handler and is generic over the socket.
+pub fn handing_out() -> (impl Fn(Connection) -> Taking + Clone + Send + Sync + 'static, channel::Receiver<Connection>) {
     let (opened, opening) = channel::channel(1);
-    let state = (handle.clone(), Arc::new(policy), opened);
-    let handler = with_state(state, |(handle, policy, opened), request| async move {
-        let take = move |connection| async move {
+    let take = move |connection| -> Taking {
+        let opened = opened.clone();
+        Box::pin(async move {
             opened.try_send(connection).ok().unwrap();
             pending::<()>().await;
-        };
-        let answer: Answer<S> = accept(&handle, &request, &policy, take).unwrap();
-        answer
-    });
-    serve_one(handle, with_deadlines(far_http_deadlines()), socket, handler);
-    within_patience(handle, "the connection", opening.recv()).await.unwrap()
+        })
+    };
+    (take, opening)
+}
+
+type Taking = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// A handler that answers `/plain` by HTTP, and gives every other request to `accept`.
+pub fn upgrading<S, T, F>(
+    handle: &Handle,
+    policy: Policy,
+    take: T,
+) -> impl Fn(HttpRequest<Incoming>) -> Ready<Answer<S>> + Send + Sync + 'static
+where
+    S: Socket,
+    T: Fn(Connection) -> F + Clone + Send + Sync + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let handle = handle.clone();
+    move |request| {
+        if path_of(&request) == "/plain" {
+            return ready(Answer::from(Response::new(Status::OK, Body::from("plain"))));
+        }
+        ready(match accept(&handle, &request, &policy, take.clone()) {
+            Ok(answer) => answer,
+            Err(refusal) => Answer::from(refusal.response()),
+        })
+    }
 }
 
 /// Sends each message back, until either side ends the connection.
@@ -122,6 +150,10 @@ pub async fn next(handle: &Handle, receiver: &mut Receiver) -> Result<Message, E
 
 pub fn text(content: &str) -> Message {
     Message::Text(String::from(content))
+}
+
+pub fn reason(code: u16, text: &str) -> Option<CloseReason> {
+    Some(CloseReason { code: CloseCode::new(code).unwrap(), text: String::from(text) })
 }
 
 /// One side of a connection, and the peer that plays the other.
@@ -187,6 +219,12 @@ pub struct Peer<S = MemorySocket> {
 impl<S: Socket> Peer<S> {
     pub fn over(handle: &Handle, socket: S, is_client: bool) -> Peer<S> {
         Peer { handle: handle.clone(), socket, unread: Vec::new(), is_client }
+    }
+
+    /// Sends `HANDSHAKE`, and gives the head of the answer.
+    pub async fn ask_upgrade(&mut self) -> String {
+        self.send(HANDSHAKE.as_bytes()).await;
+        self.read_head().await
     }
 
     /// Reads the handshake of a client, and accepts it without a subprotocol.

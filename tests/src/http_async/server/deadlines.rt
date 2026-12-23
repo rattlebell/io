@@ -5,15 +5,16 @@ use std::future::pending;
 use std::time::{Duration, Instant};
 
 use beasync::time::sleep;
-use beasync::{join, join_all, race, Either, Handle};
+use beasync::{join, race, Either, Handle};
 use rattlebell__http_async::{Body, Deadlines, Headers, Incoming, Request, Response, Settings, Status};
 
 use super::harness::{
     answer_in_one_chunk, answer_in_two_parts, answer_without_end, far_deadlines, post_chunked, serve_one,
-    with_deadlines, with_state, Client, DropWitness, GreedySocket, Reply, Work, GET, LAST_GET, MORE_THAN_HELD,
+    with_deadlines, with_state, Client, DropWitness, Reply, Work, GET, LAST_GET, MORE_THAN_HELD,
 };
 use crate::http_server::Running;
-use crate::runtime::{read_more, run_on_runtime, within_patience};
+use crate::memory::GreedySocket;
+use crate::runtime::{join_tests, read_more, run_on_runtime, within_patience};
 
 pub fn run() {
     run_on_runtime(slow_and_silent_clients);
@@ -43,9 +44,7 @@ async fn slow_and_silent_clients(handle: Handle) {
         handle.spawn(slow_handler_between_parts(handle.clone())),
         handle.spawn(others_beside_slow_clients(handle.clone())),
     ];
-    for outcome in join_all(tests).await {
-        outcome.unwrap();
-    }
+    join_tests(tests).await;
 }
 
 async fn silent_client(handle: Handle) {

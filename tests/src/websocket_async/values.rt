@@ -7,12 +7,15 @@ use rattlebell__websocket_async::heartbeat::{Beat, Heartbeat};
 use rattlebell__websocket_async::queue::Queue;
 use rattlebell__websocket_async::traffic::Wait;
 use rattlebell__websocket_async::{
-    ClientHandshakeError, CloseCode, CloseReason, Closed, ConnectError, Deadlines, Ending, HeaderError,
-    HttpRequestError, Limits, Message, Offered, Origins, Overflow, Policy, ReasonTooLong, ReceiveError, Refusal,
-    Request, RequestError, ServerHandshakeError, Settings, SharedMessage, SourceError, SubprotocolError, Tally,
+    ClientHandshakeError, Closed, ConnectError, Deadlines, Ending, HeaderError, HttpRequestError, Limits, Message,
+    Offered, Origins, Overflow, Policy, ReasonTooLong, ReceiveError, Refusal, Request, RequestError,
+    ServerHandshakeError, Settings, SharedMessage, SourceError, SubprotocolError, Tally,
 };
 
+use super::harness::{reason, text, NORMAL};
 use crate::lawful;
+
+const GOING_AWAY: u16 = 1001;
 
 pub fn run() {
     lawful_traits();
@@ -33,11 +36,9 @@ pub fn run() {
 }
 
 fn lawful_traits() {
-    let text = |text: &str| Message::Text(String::from(text));
     assert!(lawful::holds_laws(&text("a"), &text("a"), &text("b")));
     let closed_by = |code| Ending::ByPeer(reason(code, ""));
-    let (normal, away) = (CloseCode::NORMAL_CLOSURE, CloseCode::GOING_AWAY);
-    assert!(lawful::holds_laws(&closed_by(normal), &closed_by(normal), &closed_by(away)));
+    assert!(lawful::holds_laws(&closed_by(NORMAL), &closed_by(NORMAL), &closed_by(GOING_AWAY)));
     let long = |length| ReasonTooLong { length };
     assert!(lawful::holds_laws(&long(124), &long(124), &long(125)));
 
@@ -94,7 +95,7 @@ fn messages_show_no_content() {
 }
 
 fn ending_shows_no_text() {
-    let ending = Ending::ByPeer(reason(CloseCode::GOING_AWAY, "secret"));
+    let ending = Ending::ByPeer(reason(GOING_AWAY, "secret"));
     assert_eq!(format!("{:?}", ending), "ByPeer(1001, a text of 6 bytes)");
     assert_eq!(ending.to_string(), "the peer closed the connection with the code 1001");
 }
@@ -345,10 +346,6 @@ fn texts() {
 
 fn request(url: &str) -> Request {
     Request::new(url).unwrap()
-}
-
-fn reason(code: CloseCode, text: &str) -> Option<CloseReason> {
-    Some(CloseReason { code, text: String::from(text) })
 }
 
 fn seconds(count: u64) -> Duration {
