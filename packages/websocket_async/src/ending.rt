@@ -65,7 +65,7 @@ impl fmt::Display for Ending {
     }
 }
 
-/// The connection is over or closing, so it takes no message. `Receiver::receive` tells why.
+/// The connection is over, closing, or broken, so it takes no message. `Receiver::receive` tells why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Closed;
 
@@ -88,15 +88,37 @@ impl fmt::Display for ReasonTooLong {
     }
 }
 
-/// Refuses a reason that fits no Close, so that every one further on does.
-pub(crate) fn check_reason(reason: &Option<CloseReason>) -> Result<(), ReasonTooLong> {
-    match reason {
-        Some(reason) if reason.text.len() > MAX_REASON_BYTES => Err(ReasonTooLong { length: reason.text.len() }),
-        _ => Ok(()),
+/// What a Close of this side says: a reason that fits into one, or none. `Debug` shows no text.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Farewell {
+    reason: Option<CloseReason>,
+}
+
+impl Farewell {
+    /// The farewell with `reason`, whose text may have 123 bytes at most.
+    pub fn new(reason: Option<CloseReason>) -> Result<Farewell, ReasonTooLong> {
+        match &reason {
+            Some(reason) if reason.text.len() > MAX_REASON_BYTES => Err(ReasonTooLong { length: reason.text.len() }),
+            _ => Ok(Farewell { reason }),
+        }
+    }
+
+    /// The farewell with `code` and no text.
+    pub fn with_code(code: CloseCode) -> Farewell {
+        Farewell { reason: Some(CloseReason { code, text: String::new() }) }
+    }
+
+    /// The reason, or `None` for a Close without one.
+    pub fn reason(&self) -> Option<&CloseReason> {
+        self.reason.as_ref()
     }
 }
 
-/// The reason of a Close that the connection sends by itself.
-pub(crate) fn without_text(code: CloseCode) -> Option<CloseReason> {
-    Some(CloseReason { code, text: String::new() })
+impl fmt::Debug for Farewell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.reason {
+            None => write!(f, "Farewell(None)"),
+            Some(reason) => write!(f, "Farewell({}, a text of {} bytes)", reason.code.value(), reason.text.len()),
+        }
+    }
 }

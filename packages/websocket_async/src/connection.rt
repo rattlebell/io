@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rattlebell__websocket::{CloseCode, CloseReason};
 
-use crate::ending::{check_reason, without_text, Closed, Ending, ReasonTooLong};
+use crate::ending::{Closed, Ending, Farewell, ReasonTooLong};
 use crate::message::{Message, SharedMessage};
 use crate::shared::Shared;
 use crate::traffic::{Offered, Overflow, Traffic};
@@ -66,11 +66,11 @@ impl Sender {
     /// `Ending::Closed` once it gave what had come before.
     ///
     /// It returns at once, and the closing handshake goes on behind it for `Deadlines::close` at most. On a connection
-    /// that is over or closing it does nothing.
+    /// that is over, closing, or broken it does nothing.
     #[unconfined]
     pub fn close(&self, reason: Option<CloseReason>) -> Result<(), ReasonTooLong> {
-        check_reason(&reason)?;
-        self.owner.shared.update(|traffic| traffic.close(reason));
+        let farewell = Farewell::new(reason)?;
+        self.owner.shared.update(|traffic| traffic.close(farewell));
         Ok(())
     }
 
@@ -119,5 +119,5 @@ impl Drop for Owner {
 
 /// Closes a connection whose application is done with it.
 pub(crate) fn close_normally(traffic: &mut Traffic) {
-    traffic.close(without_text(CloseCode::NORMAL_CLOSURE));
+    traffic.close(Farewell::with_code(CloseCode::NORMAL_CLOSURE));
 }

@@ -180,7 +180,7 @@ version early" how a project takes a version younger than 72 hours.
 | `deadlines.ping`    | 30 seconds | from one ping to the next, at least 1 millisecond                                   |
 | `deadlines.pong`    | 20 seconds | from a ping to the next byte of the peer, at least 1 millisecond                    |
 | `deadlines.write`   | 30 seconds | for each 16 KiB that go out, until the peer took them                               |
-| `deadlines.close`   | 10 seconds | from the close by either side to the end of the socket                              |
+| `deadlines.close`   | 10 seconds | from the close by either side, or a write that broke, to the end of the socket      |
 
 ### What the types derive
 
@@ -199,7 +199,8 @@ The errors of the packages below are given on, so that a program names one packa
 
 Three modules hold the rules of a connection as decisions over values, without a clock and without IO: `traffic`,
 `queue`, and `heartbeat`. You need them only to drive a connection of another kind. `Traffic` and `Step` hold messages,
-so they have no `Debug` and, as `SharedMessage`, no comparison.
+so they have no `Debug` and, as `SharedMessage`, no comparison. `traffic::Farewell` is the reason of a Close that is
+known to fit into one.
 
 ## How it behaves
 
@@ -222,6 +223,8 @@ so they have no `Debug` and, as `SharedMessage`, no comparison.
   still enters an empty queue, so none is impossible to send.
 - **`Ok` of `send` says that the message is queued**, not that the peer has it. What waits when a connection breaks is
   lost, so a protocol that has to know lets the peer answer.
+- **A write that finds the socket broken ends the connection** within `Deadlines::close`, also where the application
+  takes no messages. From then on `send` gives `Closed`, and what the peer sent before still comes, its Close among it.
 - **A slow application holds its peer up.** Once 64 KiB of messages wait for `receive`, the connection stops reading,
   and TCP slows the peer down. That time counts for no `Deadlines::pong`, since nobody would hear an answer. Drop the
   `Receiver` where you want no messages; they are then read and dropped.
