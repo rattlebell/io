@@ -1,0 +1,77 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+/// Why the kernel gave no random bytes. Nothing weaker stands in for them, so a caller that needs a secret stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SourceError {
+    /// `getrandom` failed.
+    Failed {
+        /// The error number of Linux, such as 38 (`ENOSYS`) where a sandbox forbids the call.
+        code: i32,
+    },
+    /// `getrandom` answered that it wrote no byte and named no error, which Linux never does.
+    NothingWritten,
+}
+
+impl fmt::Display for SourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SourceError::Failed { code } => write!(f, "getrandom failed with the error number {}", code),
+            SourceError::NothingWritten => write!(f, "getrandom wrote nothing and named no error"),
+        }
+    }
+}
+
+/// Why a range holds no value to draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RangeError {
+    /// The half-open range `start..end` is empty, since `start` is not below `end`.
+    Empty {
+        /// The first value of the range, which it includes.
+        start: u64,
+        /// The bound of the range, which it excludes.
+        end: u64,
+    },
+    /// The closed range `low..=high` is reversed, since `low` is above `high`.
+    Reversed {
+        /// The lowest value of the range.
+        low: u64,
+        /// The highest value of the range.
+        high: u64,
+    },
+}
+
+impl fmt::Display for RangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RangeError::Empty { start, end } => write!(f, "the range {}..{} is empty", start, end),
+            RangeError::Reversed { low, high } => write!(f, "the range {}..={} is reversed", low, high),
+        }
+    }
+}
+
+/// Why no token was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TokenError {
+    /// The caller asked for 0 bits, which is the empty token that everyone knows.
+    NoStrength,
+    /// The kernel gave no random bytes.
+    Source(SourceError),
+}
+
+impl From<SourceError> for TokenError {
+    fn from(error: SourceError) -> TokenError {
+        TokenError::Source(error)
+    }
+}
+
+impl fmt::Display for TokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TokenError::NoStrength => write!(f, "a token of 0 bits is no secret"),
+            TokenError::Source(error) => write!(f, "{}", error),
+        }
+    }
+}

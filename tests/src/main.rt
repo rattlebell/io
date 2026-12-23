@@ -4,6 +4,8 @@
 //! its first failed check. Exit 0 means every package passed.
 
 mod lawful;
+mod secure_random;
 
 fn main() {
+    secure_random::run();
 }

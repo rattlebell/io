@@ -1,0 +1,51 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use crate::error::RangeError;
+
+/// A range of `u64` that holds at least one value, each of them as likely in a `draw`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Uniform {
+    low: u64,
+    /// The distance from the lowest to the highest value, since the count of `0..=u64::MAX` fits no `u64`.
+    width: u64,
+}
+
+impl Uniform {
+    /// The half-open range `start..end`. One with `start` not below `end` is `RangeError::Empty`.
+    pub fn new(start: u64, end: u64) -> Result<Uniform, RangeError> {
+        if start >= end {
+            return Err(RangeError::Empty { start, end });
+        }
+        Ok(Uniform { low: start, width: end - start - 1 })
+    }
+
+    /// The closed range `low..=high`. One with `low` above `high` is `RangeError::Reversed`.
+    pub fn new_inclusive(low: u64, high: u64) -> Result<Uniform, RangeError> {
+        if low > high {
+            return Err(RangeError::Reversed { low, high });
+        }
+        Ok(Uniform { low, width: high - low })
+    }
+
+    /// The value the random `word` stands for, or `None` for a word that would favour some values: draw another.
+    ///
+    /// This is the multiply and reject of Lemire (2019): the high word of `word * count`, unless the low word falls
+    /// below `2^64 mod count`, which leaves each value the same count of words. Less than half of all words are
+    /// rejected, whatever the range is. `draw` does this with words of the kernel.
+    pub fn pick(&self, word: u64) -> Option<u64> {
+        if self.width == u64::MAX {
+            return Some(word);
+        }
+        let count = self.width + 1;
+        // `wrapping_neg` gives `2^64 - count`, which leaves `2^64 mod count` after `% count`.
+        let rejected_below = count.wrapping_neg() % count;
+        let product = word as u128 * count as u128;
+        let low_word = (product & u64::MAX as u128) as u64;
+        if low_word < rejected_below {
+            return None;
+        }
+        Some(self.low + (product >> 64) as u64)
+    }
+}

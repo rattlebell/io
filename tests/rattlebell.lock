@@ -1,6 +1,27 @@
 {
   "formatVersion": 1,
-  "packages": {},
+  "packages": {
+    "rattlebell__base64": {
+      "source": "registry",
+      "version": "0.1.0",
+      "integrity": "sha256-dmJyObX+tET5+g//ldTIg+IMFq/HR2Nqqo0o3ki2ltU=",
+      "dependencies": []
+    },
+    "rattlebell__hex": {
+      "source": "registry",
+      "version": "0.1.0",
+      "integrity": "sha256-g65SAHB8mCTOsJVL1cAmDJfKNoEIr5KmL98QzCfAEB8=",
+      "dependencies": []
+    },
+    "rattlebell__secure_random": {
+      "source": "path",
+      "path": "../packages/secure_random",
+      "dependencies": [
+        "rattlebell__base64",
+        "rattlebell__hex"
+      ]
+    }
+  },
   "toolchain": {
     "rattle": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
     "target": "x86_64-linux",
