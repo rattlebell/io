@@ -157,8 +157,8 @@ enum CopyIn {
     Closed,
     /// The statement is sent, and its caller has data once the server asks.
     Expected,
-    /// The statement is sent, and nobody has data. A server that asks gets the word that there is none, and takes nothing
-    /// else at that point, so what is sent next waits for its `Ready`.
+    /// The statement is sent, and nobody has data. A server that asks gets the word that there is none, and takes
+    /// nothing else at that point, so what is sent next waits for its `Ready`.
     Unwanted,
     Open,
 }

@@ -689,8 +689,8 @@ fn debts() {
     assert_eq!(sent(&mut session), [copy_failure(), query("ROLLBACK")].concat());
 }
 
-/// A server that is about to ask for data takes nothing but data next, and ends the connection at a statement. So a debt
-/// waits for the end of a COPY that may still ask.
+/// A server that is about to ask for data takes nothing but data next, and ends the connection at a statement. So a
+/// debt waits for the end of a COPY that may still ask.
 fn debts_behind_a_copy() {
     let debts = [query("ROLLBACK TO SAVEPOINT sp_1; RELEASE SAVEPOINT sp_1"), query("ROLLBACK")].concat();
     for (has_data, answers) in [
