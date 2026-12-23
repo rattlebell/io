@@ -4,6 +4,7 @@ use crate::connection::Connection;
 use crate::copy_protocol::CopyMessage;
 use crate::error::{Error, ServerError};
 use crate::session::SessionEvent;
+use crate::wire::AnswerProgress;
 
 /// The data of a `COPY ... FROM STDIN` on its way to the server, which takes the rows once `finish` says so.
 ///
@@ -20,7 +21,7 @@ pub struct CopyIn<'a> {
 /// cancel request cuts that short.
 pub struct CopyOut<'a> {
     connection: &'a mut Connection,
-    is_over: bool,
+    progress: AnswerProgress,
 }
 
 impl Connection {
@@ -38,7 +39,7 @@ impl Connection {
     #[unconfined]
     pub async fn copy_out(&mut self, sql: &str) -> Result<CopyOut<'_>, Error> {
         self.call_deadline().hold(self.start_copy(sql, CopyMessage::SendsData)).await?;
-        Ok(CopyOut { connection: self, is_over: false })
+        Ok(CopyOut { connection: self, progress: AnswerProgress::UnderWay })
     }
 
     /// Runs the COPY `sql` up to its first message, which has to be `awaited`, the one that says which way the data
@@ -46,7 +47,8 @@ impl Connection {
     #[unconfined]
     async fn start_copy(&mut self, sql: &str, awaited: CopyMessage) -> Result<(), Error> {
         self.wire.start_copy(sql).await?;
-        while let Some(event) = self.wire.next_answer().await? {
+        let mut progress = AnswerProgress::UnderWay;
+        while let Some(event) = progress.next(&mut self.wire).await? {
             match event {
                 SessionEvent::Copy(message) if message == awaited => return Ok(()),
                 SessionEvent::Copy(_) => break,
@@ -113,8 +115,8 @@ impl Drop for CopyIn<'_> {
 }
 
 impl CopyOut<'_> {
-    /// The next bytes of the data, cut anywhere, or `None` at the end and after an `Err`. A call that is dropped before
-    /// it is ready loses none.
+    /// The next bytes of the data, cut anywhere, or `None` at the end. An error of the server ends the data too: it
+    /// comes once, and `None` behind it. A call that is dropped before it is ready loses neither data nor that error.
     #[unconfined]
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, Error> {
         self.connection.call_deadline().hold(self.read_data()).await
@@ -122,10 +124,8 @@ impl CopyOut<'_> {
 
     #[unconfined]
     async fn read_data(&mut self) -> Result<Option<Vec<u8>>, Error> {
-        while !self.is_over {
-            let answer = self.connection.wire.next_answer().await;
-            self.is_over = matches!(answer, Ok(None) | Err(Error::Server(_)));
-            if let Some(SessionEvent::Copy(CopyMessage::Data(data))) = answer? {
+        while let Some(event) = self.progress.next(&mut self.connection.wire).await? {
+            if let SessionEvent::Copy(CopyMessage::Data(data)) = event {
                 return Ok(Some(data));
             }
         }

@@ -11,7 +11,7 @@ use crate::channel::Channel;
 use crate::error::Error;
 use crate::row::Row;
 use crate::session::{Owed, Sequence, SessionEvent, Statement};
-use crate::wire::Wire;
+use crate::wire::{AnswerProgress, Wire};
 
 /// What the server answered to one statement.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -157,7 +157,8 @@ impl Connection {
         let mut answers = Vec::with_capacity(statements.len());
         let mut rows = Vec::new();
         let mut size = 0usize;
-        while let Some(event) = self.wire.next_answer().await? {
+        let mut progress = AnswerProgress::UnderWay;
+        while let Some(event) = progress.next(&mut self.wire).await? {
             match event {
                 SessionEvent::Row(row) => {
                     size = size.saturating_add(row.size());

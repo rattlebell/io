@@ -8,7 +8,7 @@ use super::script::{answered, beside, connected, cut_off, drip, expect_own_answe
 use crate::memory::ROOMY;
 use crate::postgres_async::harness::code_of;
 use crate::postgres_async::messages::{
-    complete, copy_asks, copy_data, copy_done, copy_sends, done, notice, ready, refused, FAILED, IDLE, OPEN,
+    complete, copy_asks, copy_data, copy_done, copy_sends, done, error, notice, ready, refused, FAILED, IDLE, OPEN,
 };
 use crate::runtime::{poll_now, poll_once, run_on_runtime};
 
@@ -22,6 +22,7 @@ pub fn run() {
     run_on_runtime(data_refused);
     run_on_runtime(data_against_a_server_that_speaks);
     run_on_runtime(next_dropped);
+    run_on_runtime(next_dropped_behind_an_error);
     run_on_runtime(copy_out_refused_halfway);
     run_on_runtime(several_copies_in_one_statement);
     run_on_runtime(dropped_with_its_transaction);
@@ -116,6 +117,23 @@ async fn next_dropped(handle: Handle) {
     let read: Vec<u8> = read.into_iter().flat_map(|next| next.unwrap().unwrap()).collect();
     assert_eq!(read, b"onetwo");
     peer.says(&done("COPY 2", IDLE)).await;
+    assert!(copy.next().await.unwrap().is_none());
+    drop(copy);
+    expect_own_answer(&mut connection, &mut peer).await;
+}
+
+/// `CopyOut::next` is dropped behind each byte of data that breaks off with an error, also while it waits for the
+/// server to be ready again. The error still comes, so the data before it does not pass for all of it.
+async fn next_dropped_behind_an_error(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    let copying = connection.copy_out(FROM_SERVER);
+    let mut copy = answered(&mut peer, copying, &["Query COPY item TO STDOUT"], &copy_sends()).await.unwrap();
+    let data = [copy_data("one"), error("22012")].concat();
+    let read = drip(&mut peer, &data, || poll_now(copy.next())).await;
+    let read: Vec<u8> = read.into_iter().flat_map(|next| next.unwrap().unwrap()).collect();
+    assert_eq!(read, b"one");
+    peer.says(&ready(IDLE)).await;
+    assert_eq!(code_of(copy.next().await), "22012");
     assert!(copy.next().await.unwrap().is_none());
     drop(copy);
     expect_own_answer(&mut connection, &mut peer).await;

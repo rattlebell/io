@@ -12,7 +12,7 @@ use rattlebell__net_async::{is_quiet, Socket};
 use rattlebell__tls_async::MaybeTls;
 
 use crate::dialing::Dialed;
-use crate::error::Error;
+use crate::error::{Error, ServerError};
 use crate::session::{AfterError, Completion, Owed, Sequence, Session, SessionEvent};
 
 /// How many bytes one read of the socket takes at most.
@@ -79,17 +79,6 @@ impl Wire {
                 return Ok(event);
             }
             self.exchange().await?;
-        }
-    }
-
-    /// Waits for the next event of the answer to what is open, or gives `None` at its end. An error of the server
-    /// comes back as the `Err`, settled.
-    #[unconfined]
-    pub(crate) async fn next_answer(&mut self) -> Result<Option<SessionEvent>, Error> {
-        match self.next_event().await? {
-            SessionEvent::Ready => Ok(None),
-            SessionEvent::Failed { error, .. } => Err(self.settle_after(Error::Server(error)).await),
-            event => Ok(Some(event)),
         }
     }
 
@@ -167,7 +156,8 @@ impl Wire {
     #[unconfined]
     pub(crate) async fn finish(&mut self) -> Result<Completion, Error> {
         let mut last = Completion::default();
-        while let Some(event) = self.next_answer().await? {
+        let mut progress = AnswerProgress::UnderWay;
+        while let Some(event) = progress.next(self).await? {
             if let SessionEvent::Complete(completion) = event {
                 last = completion;
             }
@@ -285,6 +275,41 @@ impl Wire {
     fn fail(&mut self, error: io::Error) -> Error {
         self.session.end();
         Error::Socket(error)
+    }
+}
+
+/// How far a caller has read the answer to what it started.
+///
+/// The caller holds it and not the `Wire`, so it outlives a call that is dropped, and never reaches the next caller.
+pub(crate) enum AnswerProgress {
+    /// The server has more to say.
+    UnderWay,
+    /// The server ended the answer with this error, which the caller has yet to get.
+    Refused(ServerError),
+    /// The caller has got all of it.
+    Over,
+}
+
+impl AnswerProgress {
+    /// Waits for the next event of the answer, or gives `None` at its end and from then on. An error of the server
+    /// comes back once, as the `Err`, with the connection settled. A call that is dropped before it is ready loses
+    /// nothing.
+    #[unconfined]
+    pub(crate) async fn next(&mut self, wire: &mut Wire) -> Result<Option<SessionEvent>, Error> {
+        if let AnswerProgress::UnderWay = self {
+            match wire.next_event().await? {
+                SessionEvent::Ready => *self = AnswerProgress::Over,
+                // The session gives it only once, and the call may be dropped in the wait below, so it is noted first.
+                SessionEvent::Failed { error, .. } => *self = AnswerProgress::Refused(error),
+                event => return Ok(Some(event)),
+            }
+        }
+        let AnswerProgress::Refused(error) = self else {
+            return Ok(None);
+        };
+        let error = wire.settle_after(Error::Server(error.clone())).await;
+        *self = AnswerProgress::Over;
+        Err(error)
     }
 }
 
