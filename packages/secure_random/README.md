@@ -50,7 +50,8 @@ These do no IO:
 The errors, with `Display` and the lawful `Eq`, `Ord`, and `Hash`:
 
 - `SourceError`: `Failed { code }`, the error number of Linux, and `NothingWritten`, an answer Linux never gives.
-- `RangeError`: `Empty { start, end }` and `Reversed { low, high }`.
+- `RangeError`: `Empty { start, end }` and `Reversed { low, high }`. It is the type of `@rattlebell/rand`, the one thing
+  this package takes from there: no number comes from its generator.
 - `TokenError`: `NoStrength`, for 0 bits, and `Source(SourceError)`.
 
 ## How strong a token has to be

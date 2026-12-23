@@ -167,8 +167,6 @@ fn errors() {
     let failed = SourceError::Failed { code: 38 };
     assert_eq!(failed.to_string(), "getrandom failed with the error number 38");
     assert_eq!(SourceError::NothingWritten.to_string(), "getrandom wrote nothing and named no error");
-    assert_eq!(RangeError::Empty { start: 5, end: 3 }.to_string(), "the range 5..3 is empty");
-    assert_eq!(RangeError::Reversed { low: 5, high: 3 }.to_string(), "the range 5..=3 is reversed");
     assert_eq!(TokenError::NoStrength.to_string(), "a token of 0 bits is no secret");
     assert_eq!(TokenError::from(failed), TokenError::Source(failed));
     assert_eq!(TokenError::Source(failed).to_string(), failed.to_string());
@@ -179,7 +177,5 @@ fn lawful_traits() {
     assert!(lawful::holds_laws(&uniform(1), &uniform(1), &uniform(2)));
     let failed = |code: i32| SourceError::Failed { code };
     assert!(lawful::holds_laws(&failed(1), &failed(1), &SourceError::NothingWritten));
-    let empty = |start: u64| RangeError::Empty { start, end: 0 };
-    assert!(lawful::holds_laws(&empty(1), &empty(1), &RangeError::Reversed { low: 1, high: 0 }));
     assert!(lawful::holds_laws(&TokenError::NoStrength, &TokenError::NoStrength, &TokenError::Source(failed(1))));
 }

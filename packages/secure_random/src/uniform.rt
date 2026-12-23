@@ -2,7 +2,7 @@
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
-use crate::error::RangeError;
+use rattlebell__rand::RangeError;
 
 /// A range of `u64` that holds at least one value, each of them as likely in a `draw`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -30,14 +30,13 @@ impl Uniform {
     }
 
     /// The value the random `word` stands for, or `None` for a word that would favour some values: draw another.
-    ///
-    /// This is the multiply and reject of Lemire (2019): the high word of `word * count`, unless the low word falls
-    /// below `2^64 mod count`, which leaves each value the same count of words. Less than half of all words are
-    /// rejected, whatever the range is. `draw` does this with words of the kernel.
+    /// Less than half of all words are rejected, whatever the range is.
     pub fn pick(&self, word: u64) -> Option<u64> {
         if self.width == u64::MAX {
             return Some(word);
         }
+        // The multiply and reject of Lemire (2019): the high word of `word * count`, unless the low word falls below
+        // `2^64 mod count`, which leaves each value the same count of words.
         let count = self.width + 1;
         // `wrapping_neg` gives `2^64 - count`, which leaves `2^64 mod count` after `% count`.
         let rejected_below = count.wrapping_neg() % count;

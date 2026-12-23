@@ -24,34 +24,6 @@ impl fmt::Display for SourceError {
     }
 }
 
-/// Why a range holds no value to draw.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RangeError {
-    /// The half-open range `start..end` is empty, since `start` is not below `end`.
-    Empty {
-        /// The first value of the range, which it includes.
-        start: u64,
-        /// The bound of the range, which it excludes.
-        end: u64,
-    },
-    /// The closed range `low..=high` is reversed, since `low` is above `high`.
-    Reversed {
-        /// The lowest value of the range.
-        low: u64,
-        /// The highest value of the range.
-        high: u64,
-    },
-}
-
-impl fmt::Display for RangeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            RangeError::Empty { start, end } => write!(f, "the range {}..{} is empty", start, end),
-            RangeError::Reversed { low, high } => write!(f, "the range {}..={} is reversed", low, high),
-        }
-    }
-}
-
 /// Why no token was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TokenError {
