@@ -1,0 +1,70 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::io;
+
+use rattlebell__datetime::RangeError;
+use rattlebell__secure_random::SourceError;
+use rattlebell__tls::{ConfigError, TlsError};
+
+/// Why no TLS connection came about. It may hold an error of the kernel, which has no comparison and no hash, so it has
+/// none. No variant holds a secret.
+#[derive(Debug)]
+pub enum HandshakeError {
+    /// The deadline passed before the server had proved itself.
+    TimedOut,
+    /// The handshake failed: the server did not prove itself, refused the client, broke the protocol, or ended the
+    /// connection.
+    Tls(TlsError),
+    /// The socket failed.
+    Socket(io::Error),
+    /// The config fits no ClientHello, as with too many ALPN protocols.
+    Config(ConfigError),
+    /// The kernel gave no random bytes, so there is no secret to start with.
+    Random(SourceError),
+    /// The clock of the system stands outside the years 0000 to 9999, so no certificate can be judged.
+    Clock(RangeError),
+}
+
+impl fmt::Display for HandshakeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HandshakeError::TimedOut => write!(f, "the TLS handshake did not end in time"),
+            HandshakeError::Tls(error) => write!(f, "the TLS handshake failed: {}", error),
+            HandshakeError::Socket(error) => write!(f, "the socket failed during the TLS handshake: {}", error),
+            HandshakeError::Config(error) => write!(f, "the TLS config does not hold: {}", error),
+            HandshakeError::Random(error) => write!(f, "there are no random bytes for a TLS handshake: {}", error),
+            HandshakeError::Clock(error) => write!(f, "the clock of the system is of no use: {}", error),
+        }
+    }
+}
+
+/// Why there are no roots. It may hold an error of the kernel, which has no comparison and no hash, so it has none.
+#[derive(Debug)]
+pub enum RootsError {
+    /// The file could not be read.
+    Read(io::Error),
+    /// The file is longer than 16 MiB.
+    TooLong,
+    /// The file holds no certificate that could be read.
+    NoRoot {
+        /// How many it holds that could not.
+        left_out: usize,
+    },
+    /// None of the places `system_roots` looks at exists on this machine.
+    NoStore,
+}
+
+impl fmt::Display for RootsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RootsError::Read(error) => write!(f, "the file of the roots could not be read: {}", error),
+            RootsError::TooLong => write!(f, "the file of the roots is longer than 16 MiB"),
+            RootsError::NoRoot { left_out: 0 } => write!(f, "the file of the roots holds no certificate"),
+            RootsError::NoRoot { left_out } => {
+                write!(f, "none of the {} certificates in the file of the roots could be read", left_out)
+            }
+            RootsError::NoStore => write!(f, "this machine has no store of roots in a known place"),
+        }
+    }
+}

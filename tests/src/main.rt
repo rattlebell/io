@@ -10,10 +10,12 @@ mod net_async;
 mod pool_async;
 mod runtime;
 mod secure_random;
+mod tls_async;
 
 fn main() {
     http_async::run();
     net_async::run();
     pool_async::run();
     secure_random::run();
+    tls_async::run();
 }

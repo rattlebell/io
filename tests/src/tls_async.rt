@@ -1,0 +1,21 @@
+mod certificates;
+mod dropping;
+mod endings;
+mod exchanges;
+mod handshakes;
+mod harness;
+mod keys;
+mod pem;
+mod roots;
+mod server;
+mod sockets;
+
+pub fn run() {
+    pem::run();
+    roots::run();
+    exchanges::run();
+    handshakes::run();
+    dropping::run();
+    keys::run();
+    endings::run();
+}
