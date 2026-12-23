@@ -98,7 +98,9 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes:
   its own without that parameter, as `upgrade` beside `accept` in `websocket_async` does.
 - **A function with an `impl Future` in what it returns and type parameters behind two traits**, seen in
   `websocket_async` with `Socket` as one of them. The log says "expected type" and a generated name that ends in
-  `ByLifetimes`. Return a struct with an `async` method in its place, as the `Driver` there.
+  `ByLifetimes`. Return a struct with an `async` method in its place, as the `Driver` there. A test helper generic over
+  a `Socket` that returned a handler as `impl Fn` beside a channel failed the same way; return the part that names no
+  socket, as `handing_out` in the tests of `websocket_async`.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.
