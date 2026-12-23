@@ -317,26 +317,31 @@ async fn client_that_resets_a_waiting_stream(handle: Handle) {
 
 async fn client_that_resets_before_its_answer(handle: Handle) {
     let work = Work::new();
-    let running = Running::start(&handle, single_seat(), with_state(work.clone(), |work, request| async move {
+    let running = Running::start(&handle, single_seat(), with_state(work.clone(), |work, mut request| async move {
         if path_of(&request) == "/slow" {
             work.reach_gate().await;
-            work.log("end");
+            let body = request.body.bytes(100).await;
+            work.log(&format!("{:?}", body));
         }
         fine()
     }));
-    let client = running.connect().await;
-    client.send(&[get("/fine"), get("/slow")].concat()).await;
-    client.read_one_byte().await;
-    work.wait_for_arrival(&handle).await;
-    drop(client);
+    // The second one asks for a 100, which finds the client gone.
+    let expecting = b"PUT /slow HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n".to_vec();
+    for slow in [get("/slow"), expecting] {
+        let client = running.connect().await;
+        client.send(&[get("/fine"), slow].concat()).await;
+        client.read_one_byte().await;
+        work.wait_for_arrival(&handle).await;
+        drop(client);
 
-    let mut next = running.connect().await;
-    next.send(&get("/fine")).await;
-    // The handler keeps the only seat.
-    assert!(timeout(&handle, a_while(), next.stream.read(&mut [0; 1])).await.is_err());
-    work.gate.add_permits(1);
-    assert_eq!(next.read_reply(false).await.body, b"fine");
-    assert_eq!(work.logged(), ["end"]);
+        let mut next = running.connect().await;
+        next.send(&get("/fine")).await;
+        // The handler keeps the only seat.
+        assert!(timeout(&handle, a_while(), next.stream.read(&mut [0; 1])).await.is_err());
+        work.gate.add_permits(1);
+        assert_eq!(next.read_reply(false).await.body, b"fine");
+    }
+    assert_eq!(work.logged(), ["Ok([])", "Err(Gone)"]);
 }
 
 async fn garbage(handle: Handle) {

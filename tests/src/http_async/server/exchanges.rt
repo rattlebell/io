@@ -43,6 +43,7 @@ pub fn run() {
     run_on_runtime(unread_bodies);
     run_on_runtime(body_dropped_in_the_middle);
     run_on_runtime(dropped_chunk_calls);
+    run_on_runtime(dropped_bytes_calls);
     run_on_runtime(client_held_back);
     run_on_runtime(writer_held_back);
     run_on_runtime(deadline_beside_a_held_back_write);
@@ -554,6 +555,32 @@ async fn dropped_chunk_calls(handle: Handle) {
             client.send(&[*byte]).await;
         }
         assert_eq!(client.read_reply(false).await.body, body);
+    }
+}
+
+async fn dropped_bytes_calls(handle: Handle) {
+    let work = Work::new();
+    let handler = with_state((work.clone(), handle.clone()), |(work, handle), mut request| async move {
+        // The first piece has come by then, and the second one comes only after this call is dropped.
+        assert!(timeout(&handle, a_while(), request.body.bytes(100)).await.is_err());
+        work.arrived.send(()).await.unwrap();
+        if path_of(&request) == "/bytes" {
+            return ok(request.body.bytes(100).await.unwrap());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = request.body.chunk().await.unwrap() {
+            body.extend_from_slice(&chunk);
+        }
+        ok(body)
+    });
+    let running = Running::start(&handle, Settings::default(), handler);
+    let mut client = running.connect().await;
+    for path in ["/bytes", "/chunk"] {
+        let request = post(path, b"first second");
+        let (start, end) = request.split_at(request.len() - 6);
+        client.send(start).await;
+        work.wait_for_arrival(&handle).await;
+        client.expect_ok(end, b"first second").await;
     }
 }
 

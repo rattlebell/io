@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,8 @@ pub(super) struct Link<S> {
     calls: AtomicUsize,
     /// When the peer last took a byte, or the start of the connection.
     taken_at: Mutex<Instant>,
+    /// Whether a write runs, or has failed, which leaves it so.
+    is_writing: AtomicBool,
 }
 
 /// The longest wait for room to write. Linux tells of room only once a third of its buffer is free, which a slow but
@@ -45,8 +47,14 @@ pub(super) struct Cut;
 impl<S: Socket> Link<S> {
     #[unconfined]
     pub(super) fn new(handle: &Handle, deadlines: Deadlines, socket: S) -> Link<S> {
-        let taken_at = Mutex::new(Instant::now());
-        Link { handle: handle.clone(), deadlines, socket, calls: AtomicUsize::new(0), taken_at }
+        Link {
+            handle: handle.clone(),
+            deadlines,
+            socket,
+            calls: AtomicUsize::new(0),
+            taken_at: Mutex::new(Instant::now()),
+            is_writing: AtomicBool::new(false),
+        }
     }
 
     /// Reads at least one byte within `most`. A call that is dropped before it is ready loses none.
@@ -68,8 +76,13 @@ impl<S: Socket> Link<S> {
         }
     }
 
+    /// Writes `bytes`, one call at a time. After an `Err` it gives one for good, since a part of them may have gone
+    /// out, and the peer would read what follows as the rest of it.
     #[unconfined]
     pub(super) async fn write_all(&self, bytes: &[u8], pace: &mut Pace) -> Result<(), Cut> {
+        if self.is_writing.swap(true, Ordering::Relaxed) {
+            return Err(Cut);
+        }
         let mut written = 0;
         while written < bytes.len() {
             self.take_turn().await;
@@ -90,6 +103,7 @@ impl<S: Socket> Link<S> {
             pace.count(begun.elapsed(), count);
             written += count;
         }
+        self.is_writing.store(false, Ordering::Relaxed);
         Ok(())
     }
 
