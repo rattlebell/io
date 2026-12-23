@@ -152,7 +152,7 @@ fn refusals() {
         let server = Server::new();
         server.answers(KNOWN_STATE, Answer::Fails(1231, "42000", "no such mode"));
         let result = try_connect(&handle, &server, Server::settings()).await;
-        assert!(matches!(result, Err(ConnectError::Failed(Error::Server(error))) if error.code == 1231));
+        assert!(matches!(result, Err(ConnectError::Failed(Error::EndedByServer(error))) if error.code == 1231));
     });
 }
 

@@ -1,7 +1,7 @@
 #![dialect(Rust)]
 
-//! The books of a session, as decisions over values: which transaction is open, what a dropped guard left behind, and
-//! when that is paid.
+//! The books of a session, as decisions over values: whether it is in the known state, which transaction is open, what
+//! a dropped guard left behind, and when that is paid.
 //!
 //! A guard cannot wait in its drop, so it writes a debt into the `Ledger`, and the session pays each debt before the
 //! next statement of a caller. A debt that was sent stands as the payment on its way until its answer was judged, since
@@ -9,11 +9,15 @@
 
 use rattlebell__mysql::{TransactionState, Value};
 
-/// The error of a command on a savepoint that is gone, as after a deadlock, or that never was.
+use crate::session_state::KNOWN_STATE;
+
+/// The error of a command on a savepoint that is gone or never was.
 const UNKNOWN_SAVEPOINT: u16 = 1305;
 
 /// What a session owes the server.
 pub struct Ledger {
+    /// Whether the session is still in the state the server gives it, and not in the known one.
+    owes_known_state: bool,
     transaction: Transaction,
     /// The depth of the savepoint that was rolled back to. The server keeps it set, and a later one at this depth has
     /// its name, so it has to go before anything else runs.
@@ -22,8 +26,8 @@ pub struct Ledger {
     asked_lock: Option<String>,
     /// The names of the locks to release.
     locks: Vec<String>,
-    /// The debt whose command was sent and whose answer is due.
-    paying: Option<Debt>,
+    /// The payment that was sent and whose answer is due.
+    paying: Option<Payment>,
 }
 
 /// The transaction as the guards of the session tell it. A depth counts the savepoints: 0 is the transaction itself,
@@ -37,10 +41,12 @@ enum Transaction {
     Owed { depth: u32 },
 }
 
-enum Debt {
-    Rollback { depth: u32 },
-    ForgetSavepoint { depth: u32 },
-    Release { lock: String },
+/// What an error in answer to a payment means.
+enum Payment {
+    /// A command on a savepoint, which may be gone, as after a deadlock. What came after it went with it.
+    OnSavepoint,
+    /// Any other one, without which nobody can rely on the session.
+    Needed,
 }
 
 /// Whether a statement may run, by what the server said about the transaction last.
@@ -53,15 +59,21 @@ pub enum Verdict {
 }
 
 impl Ledger {
-    /// The books of a session that owes nothing.
+    /// The books of a session as the login leaves it, which owes the known state alone.
     pub fn new() -> Ledger {
         Ledger {
+            owes_known_state: true,
             transaction: Transaction::None,
             stale_savepoint: None,
             asked_lock: None,
             locks: Vec::new(),
             paying: None,
         }
+    }
+
+    /// Those of a session whose reset was sent. It ends all that was owed before, and the known state with it.
+    pub fn of_reset() -> Ledger {
+        Ledger { paying: Some(Payment::Needed), ..Ledger::new() }
     }
 
     /// Notes that the command was sent that opens the transaction, for the depth 0, or that sets the savepoint at
@@ -108,25 +120,26 @@ impl Ledger {
         self.locks.push(lock);
     }
 
-    /// The command that pays the next debt, which is on its way from now on: the rollback first, so that nobody gets a
-    /// lock while the work under it is undone, then the locks, the last one first.
+    /// The command that pays the next debt, which is on its way from now on: the known state, then the rollback, so that
+    /// nobody gets a lock while the work under it is undone, then the locks, the last one first.
     pub fn pay(&mut self) -> Option<String> {
-        let debt = if let Transaction::Owed { depth } = self.transaction {
+        let (payment, command) = if self.owes_known_state {
+            self.owes_known_state = false;
+            (Payment::Needed, String::from(KNOWN_STATE))
+        } else if let Transaction::Owed { depth } = self.transaction {
             self.transaction = below(depth);
-            self.stale_savepoint = (depth > 0).then_some(depth);
-            Debt::Rollback { depth }
+            if depth == 0 {
+                (Payment::Needed, String::from("ROLLBACK"))
+            } else {
+                self.stale_savepoint = Some(depth);
+                (Payment::OnSavepoint, format!("ROLLBACK TO SAVEPOINT {}", savepoint_name(depth)))
+            }
         } else if let Some(depth) = self.stale_savepoint.take() {
-            Debt::ForgetSavepoint { depth }
+            (Payment::OnSavepoint, format!("RELEASE SAVEPOINT {}", savepoint_name(depth)))
         } else {
-            Debt::Release { lock: self.locks.pop()? }
+            (Payment::Needed, format!("DO RELEASE_LOCK({})", text_literal(&self.locks.pop()?)))
         };
-        let command = match &debt {
-            Debt::Rollback { depth: 0 } => String::from("ROLLBACK"),
-            Debt::Rollback { depth } => format!("ROLLBACK TO SAVEPOINT {}", savepoint_name(*depth)),
-            Debt::ForgetSavepoint { depth } => format!("RELEASE SAVEPOINT {}", savepoint_name(*depth)),
-            Debt::Release { lock } => format!("DO RELEASE_LOCK({})", text_literal(lock)),
-        };
-        self.paying = Some(debt);
+        self.paying = Some(payment);
         Some(command)
     }
 
@@ -136,11 +149,8 @@ impl Ledger {
         self.asked_lock = None;
         match (self.paying.take(), answer) {
             (None, _) | (Some(_), Ok(())) => true,
-            // The savepoint went with its transaction, and what came after it with the savepoint.
-            (Some(Debt::Rollback { depth: 1.. } | Debt::ForgetSavepoint { .. }), Err(code)) => {
-                code == UNKNOWN_SAVEPOINT
-            }
-            (Some(Debt::Rollback { .. } | Debt::Release { .. }), Err(_)) => false,
+            (Some(Payment::OnSavepoint), Err(code)) => code == UNKNOWN_SAVEPOINT,
+            (Some(Payment::Needed), Err(_)) => false,
         }
     }
 
@@ -154,10 +164,10 @@ impl Ledger {
         }
     }
 
-    /// Whether nothing is owed and no payment is on its way.
+    /// Whether nothing is owed any more. A payment on its way counts as paid; its answer keeps the link busy.
     pub fn is_clear(&self) -> bool {
         let owes_rollback = matches!(self.transaction, Transaction::Owed { .. }) || self.stale_savepoint.is_some();
-        !owes_rollback && self.locks.is_empty() && self.paying.is_none()
+        !self.owes_known_state && !owes_rollback && self.locks.is_empty()
     }
 }
 

@@ -3,13 +3,13 @@
 use std::mem::forget;
 use std::time::Duration;
 
-use beasync::{yield_now, Handle};
+use beasync::Handle;
 use rattlebell__mysql_async::{
     ConnectError, Error, Pool, PoolLimits, PooledConnection, Session, Settings, Socket, SslMode, TakeError,
     TransactionOptions, Value,
 };
 
-use super::dropping::run_for;
+use super::dropping::{let_run, run_for};
 use super::server::{error, ok, Answer, Server};
 use crate::memory::MemorySocket;
 use crate::runtime::{poll_once, run_on_runtime, wait_until, within_patience};
@@ -178,13 +178,6 @@ async fn take_until_asked(server: &Server, pool: &Pool<MemorySocket>) -> PooledC
     }
 }
 
-/// Gives the other tasks `turns` turns.
-async fn let_run(turns: usize) {
-    for _ in 0..turns {
-        yield_now().await;
-    }
-}
-
 fn connection_the_server_ended() {
     run_on_runtime(|handle| async move {
         // It ends in idle, which the pool sees without a word to the server.
@@ -237,6 +230,20 @@ fn server_that_falls_silent() {
             assert_eq!(server.logins().len(), 2);
         };
         beasync::join(after_a_reset, after_a_ping).await;
+
+        // Where a call may wait for less than a new connection may take, that is the end of it.
+        let server = Server::new();
+        server.answers("ping", Answer::Silence);
+        let mut settings = Server::settings();
+        settings.ping_after = Duration::ZERO;
+        let short = PoolLimits { wait: Duration::from_secs(1), ..limits(1) };
+        let pool = Pool::new(short, server.client(&handle, settings));
+        for turns in 0.. {
+            let_run(turns).await;
+            if matches!(pool.take().await, Err(TakeError::TimedOut)) {
+                break;
+            }
+        }
     });
 }
 

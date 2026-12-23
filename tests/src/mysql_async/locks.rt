@@ -9,10 +9,14 @@ use super::server::{error, Answer, Server};
 use crate::memory::MemorySocket;
 use crate::runtime::{poll_once, run_on_runtime, within_patience};
 
-/// The statements for the lock `it's` with a wait of 3 seconds. Its name goes in hexadecimal digits.
+/// The statements for the lock `it's` with a wait of `three_seconds`. Its name goes in hexadecimal digits.
 const ASK: &str = "SELECT GET_LOCK(_utf8mb4 x'69742773', 3)";
 const RELEASE: &str = "DO RELEASE_LOCK(_utf8mb4 x'69742773')";
-const WAIT: Duration = Duration::from_secs(3);
+
+/// A function, since the verified build takes no constant that a function computes.
+fn three_seconds() -> Duration {
+    Duration::from_secs(3)
+}
 
 pub fn run() {
     ends();
@@ -29,7 +33,7 @@ fn ends() {
         let server = Server::new();
         let mut connection = server.connect(&handle).await;
         for is_dropped in [false, true] {
-            let mut lock = connection.lock("it's", WAIT).await.unwrap().unwrap();
+            let mut lock = connection.lock("it's", three_seconds()).await.unwrap().unwrap();
             lock.run_text("INSERT").await.unwrap();
             if is_dropped {
                 drop(lock);
@@ -41,11 +45,14 @@ fn ends() {
             assert_eq!(server.take_log(), expected);
         }
         // Nested, each is given back once.
-        let mut outer = connection.lock("it's", WAIT).await.unwrap().unwrap();
-        outer.lock("it's", WAIT).await.unwrap().unwrap().release().await.unwrap();
+        let mut outer = connection.lock("it's", three_seconds()).await.unwrap().unwrap();
+        outer.lock("it's", three_seconds()).await.unwrap().unwrap().release().await.unwrap();
         outer.release().await.unwrap();
         let expected = [ASK, ASK, RELEASE, RELEASE].map(|sql| format!("query {}", sql));
         assert_eq!(server.take_log(), expected);
+        // Nobody has to use the connection again for the release to be sent.
+        drop(connection.lock("it's", three_seconds()).await.unwrap().unwrap());
+        server.wait_for(&handle, &format!("query {}", RELEASE)).await;
     });
 }
 
@@ -73,11 +80,12 @@ fn refusals() {
         let row = |value| Answer::Rows(vec!["lock"], vec![vec![value]]);
         let mut connection = server.connect(&handle).await;
         server.answers(ASK, row(Value::Int(0)));
-        assert!(connection.lock("it's", WAIT).await.unwrap().is_none());
+        assert!(connection.lock("it's", three_seconds()).await.unwrap().is_none());
         server.answers(ASK, row(Value::Null));
-        assert!(matches!(connection.lock("it's", WAIT).await, Err(Error::LockRefused)));
+        assert!(matches!(connection.lock("it's", three_seconds()).await, Err(Error::LockRefused)));
         server.answers(ASK, Answer::Fails(3057, "42000", "Incorrect user-level lock name"));
-        assert!(matches!(connection.lock("it's", WAIT).await, Err(Error::Server(error)) if error.code == 3057));
+        let refused = connection.lock("it's", three_seconds()).await.map(drop);
+        assert!(matches!(refused, Err(Error::Server(error)) if error.code == 3057));
         connection.ping().await.unwrap();
         // A later row that looks like that of a lock is none.
         server.answers("SELECT 1", row(Value::Int(1)));
@@ -89,7 +97,7 @@ fn refusals() {
         for answer in [row(Value::Int(2)), row(Value::from("1")), two_columns] {
             let mut connection = server.connect(&handle).await;
             server.answers(ASK, answer);
-            assert!(matches!(connection.lock("it's", WAIT).await, Err(Error::Protocol(_))));
+            assert!(matches!(connection.lock("it's", three_seconds()).await, Err(Error::Protocol(_))));
             assert!(matches!(connection.ping().await, Err(Error::Closed)));
         }
     });
@@ -101,7 +109,7 @@ fn transaction_under_a_lock() {
         let server = Server::new();
         let mut connection = server.connect(&handle).await;
         for is_released in [true, false] {
-            let mut lock = connection.lock("it's", WAIT).await.unwrap().unwrap();
+            let mut lock = connection.lock("it's", three_seconds()).await.unwrap().unwrap();
             let mut transaction = lock.begin().await.unwrap();
             server.answers("INSERT", Answer::Held(Box::new(Answer::Done(1, 0, 0))));
             // Its answer is due when both guards go.
@@ -121,7 +129,7 @@ fn transaction_under_a_lock() {
             let log = server.take_log();
             assert!(log[..5] == expected && log[5] == "ping", "{:?}", log);
         }
-        let mut lock = connection.lock("it's", WAIT).await.unwrap().unwrap();
+        let mut lock = connection.lock("it's", three_seconds()).await.unwrap().unwrap();
         lock.begin().await.unwrap().commit().await.unwrap();
         lock.release().await.unwrap();
         assert!(server.take_log().contains(&String::from("query COMMIT")));
@@ -149,7 +157,7 @@ fn calls_dropped_anywhere() {
 }
 
 async fn work_under_a_lock(connection: &mut Connection<MemorySocket>) {
-    let mut lock = connection.lock("it's", WAIT).await.unwrap().unwrap();
+    let mut lock = connection.lock("it's", three_seconds()).await.unwrap().unwrap();
     lock.begin().await.unwrap().commit().await.unwrap();
     lock.release().await.unwrap();
 }
@@ -165,7 +173,7 @@ fn lock_that_comes_after_the_drop() {
             let server = Server::new();
             server.answers(ASK, Answer::Held(Box::new(answer)));
             let mut connection = server.connect(&handle).await;
-            assert!(poll_once(connection.lock("it's", WAIT)).await.is_none());
+            assert!(poll_once(connection.lock("it's", three_seconds())).await.is_none());
             server.wait_for(&handle, &format!("query {}", ASK)).await;
             server.release();
             connection.ping().await.unwrap();
@@ -185,7 +193,7 @@ fn longer_than_an_answer() {
             beasync::time::sleep(&handle, Duration::from_millis(50)).await;
             server.release();
         };
-        let (lock, ()) = beasync::join(connection.lock("it's", WAIT), waiting).await;
+        let (lock, ()) = beasync::join(connection.lock("it's", three_seconds()), waiting).await;
         assert!(lock.unwrap().is_some());
 
         server.answers("SELECT GET_LOCK(_utf8mb4 x'61', 0)", Answer::Silence);

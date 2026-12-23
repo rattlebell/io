@@ -4,7 +4,9 @@
 use std::future::Future;
 use std::time::Duration;
 
-use beasync::{race, yield_now, Either, Handle};
+use beasync::time::sleep;
+use beasync::{join, race, yield_now, Either, Handle};
+use rattlebell__mysql_async::session_state::KNOWN_STATE;
 use rattlebell__mysql_async::{Connection, Error, SslMode, Value};
 
 use super::server::{Answer, Server};
@@ -110,16 +112,25 @@ fn dropped_prepare() {
     });
 }
 
-/// The server has forgotten the statements at a reset nobody waited for, so none of them is used again.
+/// The server has forgotten the statements and the known state at a reset nobody waited for, wherever that was dropped.
 fn dropped_reset() {
     run_on_runtime(|handle| async move {
         let server = Server::new();
+        server.holds(30);
         let mut connection = server.connect(&handle).await;
         connection.execute("DO 1", &[]).await.unwrap();
         server.take_log();
-        assert!(poll_once(connection.reset()).await.is_none());
-        connection.execute("DO 1", &[]).await.unwrap();
-        assert_eq!(server.take_log(), ["reset", "prepare DO 1", "execute DO 1"]);
+        let known_state = format!("query {}", KNOWN_STATE);
+        for turns in 0.. {
+            let ended = run_for(turns, connection.reset()).await;
+            within_patience(&handle, "the next answer", connection.execute("DO 1", &[])).await.unwrap();
+            let mut log = server.take_log();
+            log.retain(|line| line != "query SELECT DATABASE()");
+            assert_eq!(log, ["reset", known_state.as_str(), "prepare DO 1", "execute DO 1"]);
+            if ended.is_some() {
+                break;
+            }
+        }
     });
 }
 
@@ -134,6 +145,22 @@ fn answer_that_never_ends() {
         assert!(matches!(connection.ping().await, Err(Error::TimedOut)));
         assert!(matches!(connection.ping().await, Err(Error::Closed)));
         assert_eq!(server.take_log(), ["query SELECT SLEEP(9)"]);
+
+        // All that is left has it together: the answer that comes late, and the one to the rollback, which never does.
+        server.answers("SELECT 1", Answer::Held(Box::new(Answer::Done(0, 0, 0))));
+        server.answers("ROLLBACK", Answer::Silence);
+        let mut connection = server.connect(&handle).await;
+        let mut transaction = connection.begin().await.unwrap();
+        transaction.set_answer_timeout(Duration::from_millis(50));
+        assert!(poll_once(transaction.run_text("SELECT 1")).await.is_none());
+        drop(transaction);
+        let releasing = async {
+            sleep(&handle, Duration::from_millis(30)).await;
+            server.release();
+        };
+        let (result, ()) = join(connection.ping(), releasing).await;
+        assert!(matches!(result, Err(Error::TimedOut)));
+        assert!(matches!(connection.ping().await, Err(Error::Closed)));
     });
 }
 
@@ -143,13 +170,15 @@ fn rows_of(number: i64) -> Answer {
 
 /// Polls `call` until the other tasks had `turns` turns, and drops it then. It gives the output where there was one.
 pub async fn run_for<F: Future>(turns: usize, call: F) -> Option<F::Output> {
-    let waiting = async {
-        for _ in 0..turns {
-            yield_now().await;
-        }
-    };
-    match race(call, waiting).await {
+    match race(call, let_run(turns)).await {
         Either::First(output) => Some(output),
         Either::Second(()) => None,
+    }
+}
+
+/// Gives the other tasks `turns` turns.
+pub async fn let_run(turns: usize) {
+    for _ in 0..turns {
+        yield_now().await;
     }
 }

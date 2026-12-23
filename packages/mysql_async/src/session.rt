@@ -16,7 +16,6 @@ use rattlebell__tls_async::MaybeTls;
 use crate::error::{Error, Fault};
 use crate::ledger::{Ledger, Verdict};
 use crate::link::Link;
-use crate::session_state::KNOWN_STATE;
 use crate::statement_cache::StatementCache;
 
 /// Runs statements on a connection, one at a time. `Connection`, `Transaction`, `NamedLock`, and `PooledConnection` are
@@ -86,10 +85,10 @@ impl<S: Socket> Session<S> {
         &mut self.ledger
     }
 
-    /// Puts a session into the known state after its login, and notes its database.
+    /// Notes the database of a session after its login. As the first statement it brings the known state with it, which
+    /// the ledger owes.
     #[unconfined]
     pub(crate) async fn set_up(&mut self) -> Result<(), Error> {
-        self.complete(|machine| machine.query(KNOWN_STATE)).await?;
         self.database = self.ask_database().await?;
         Ok(())
     }
@@ -100,12 +99,11 @@ impl<S: Socket> Session<S> {
     pub(crate) async fn reset(&mut self) -> Result<(), Error> {
         self.read_rest_in_time().await?;
         self.link.start_reset().map_err(|error| self.refuse(error))?;
-        // The server has forgotten all of it once it reads the command, whatever becomes of this call.
-        self.ledger = Ledger::new();
+        // The server has forgotten all of it once it reads the command, whatever becomes of this call. The next
+        // statement, here or of the next caller, finds the known state owed.
+        self.ledger = Ledger::of_reset();
         self.statements.clear();
         self.answer_timeout = self.bounds.answer_timeout;
-        self.read_completion().await?;
-        self.complete(|machine| machine.query(KNOWN_STATE)).await?;
         if self.ask_database().await? != self.database {
             self.link.end();
             return Err(Error::DatabaseChanged);

@@ -100,8 +100,9 @@ pub enum WarningLevel {
 pub enum Error {
     /// The server refused the statement or gave it up.
     Server(ServerError),
-    /// The server ended the connection with this error, as with 1153 for a statement above its `max_allowed_packet`, or
-    /// refused to take back what a dropped guard left behind.
+    /// The server ended the connection with this error, as with 1153 for a statement above its `max_allowed_packet`. Or
+    /// it refused a reset, the known state, or to take back what a dropped guard left behind, without which nobody can
+    /// rely on the session.
     EndedByServer(ServerError),
     /// The server sent what is not the protocol, or a part of it that is always refused, such as the request for a
     /// file of this machine.

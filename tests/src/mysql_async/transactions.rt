@@ -9,7 +9,7 @@ use super::dropping::run_for;
 use super::server::{Answer, Server};
 use crate::lawful::holds_laws;
 use crate::memory::MemorySocket;
-use crate::runtime::{poll_once, run_on_runtime, within_patience};
+use crate::runtime::{poll_once, run_on_runtime, wait_until, within_patience};
 
 pub fn run() {
     options();
@@ -272,6 +272,28 @@ fn rollback_that_fails() {
                 assert!(matches!(connection.run_text("SELECT 1").await, Err(Error::Closed)));
                 assert!(!server.take_log().contains(&String::from("query SELECT 1")));
             }
+        }
+
+        // So it is with a savepoint. Where the drop of the outer guard meets the end, it can tell nobody, so the next
+        // call does.
+        let expected: [(Answer, fn(&Error) -> bool); 2] = [
+            (Answer::Fails(1105, "HY000", "no"), |error| matches!(error, Error::EndedByServer(_))),
+            (Answer::Hangup, |error| matches!(error, Error::Socket(_))),
+        ];
+        for (answer, is_expected) in expected {
+            let is_hangup = matches!(answer, Answer::Hangup);
+            let server = Server::new();
+            server.answers("ROLLBACK TO SAVEPOINT sp1", answer);
+            let mut connection = server.connect(&handle).await;
+            let mut transaction = connection.begin().await.unwrap();
+            drop(transaction.savepoint().await.unwrap());
+            if is_hangup {
+                wait_until(&handle, "the end of the connection", || server.standing() == 0).await;
+            }
+            drop(transaction);
+            let error = connection.run_text("SELECT 1").await.unwrap_err();
+            assert!(is_expected(&error), "{:?}", error);
+            assert!(matches!(connection.run_text("SELECT 1").await, Err(Error::Closed)));
         }
     });
 }
