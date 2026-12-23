@@ -6,6 +6,7 @@ use std::lang::rust::native;
 use std::pin::Pin;
 
 use beasync::sync::channel;
+use beasync::time::timeout;
 use beasync::{join, yield_now, Handle};
 use rattlebell__http_async::{Answer, Body, Incoming, Request as HttpRequest, Response, Status};
 use rattlebell__net_async::{write_all, Socket};
@@ -17,7 +18,7 @@ use rattlebell__websocket_async::{
 
 use crate::http_async::server::harness::{far_deadlines as far_http_deadlines, path_of, serve_one, with_deadlines};
 use crate::memory::{pair, MemorySocket};
-use crate::runtime::{patience, read_more, sample, within_patience};
+use crate::runtime::{a_while, patience, read_more, sample, within_patience};
 
 pub use crate::http_async::server::harness::Stream;
 
@@ -207,6 +208,33 @@ pub async fn send_until_closed(handle: &Handle, sender: &Sender) {
         }
     };
     within_patience(handle, "the refusal of a message", sending).await;
+}
+
+/// What the socket holds before a peer that is held up.
+pub const HOLDING: usize = 1024;
+
+/// Far more messages than may wait for an application.
+pub const TOO_MANY: usize = 300;
+
+pub fn numbered(index: usize) -> Vec<u8> {
+    [&index.to_be_bytes(), sample(1000).as_slice()].concat()
+}
+
+/// Sends of `TOO_MANY` numbered messages as many bytes as the connection takes while its application takes none, over a
+/// socket of `HOLDING` bytes, and gives those that are left.
+pub async fn send_until_held_up(handle: &Handle, peer: &Peer, is_server: bool) -> Vec<u8> {
+    let mut stream: Vec<u8> = (0..TOO_MANY).flat_map(|index| frame(BINARY, &numbered(index), is_server)).collect();
+    // The connection reads until 64 KiB wait, and each message counts 64 bytes more. So much goes through however slow
+    // the machine is, and once it has, the connection has read the message that holds the peer up.
+    let waiting = (64 * 1024usize).div_ceil(numbered(0).len() + 64);
+    let mut taken = waiting * (stream.len() / TOO_MANY) + HOLDING;
+    peer.send(&stream[..taken]).await;
+    while let Ok(count) = timeout(handle, a_while(), peer.socket.write(&stream[taken..])).await {
+        taken += count.unwrap();
+        // What the last read had beyond that message comes on top.
+        assert!(taken < 80 * 1024, "the peer could write {} bytes", taken);
+    }
+    stream.split_off(taken)
 }
 
 /// A frame as the other side of the connection reads it, without its mask.

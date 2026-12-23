@@ -16,11 +16,11 @@ use rattlebell__websocket_async::{
 
 use super::harness::{
     accepted, close_payload, far_deadlines, far_settings, frame, next, one_side, open_policy, send_until_closed,
-    upgrading, Peer, Side, BINARY, CLOSE, HANDSHAKE, PING, PONG, ROOMY,
+    send_until_held_up, upgrading, Peer, Side, BINARY, CLOSE, HANDSHAKE, HOLDING, PING, PONG, ROOMY,
 };
-use crate::http_async::server::harness::{far_deadlines as far_http_deadlines, with_deadlines, Running};
-use crate::memory::MemorySocket;
-use crate::runtime::{a_while, run_on_runtime, run_on_workers, sample, within_patience};
+use crate::http_async::server::harness::{far_deadlines as far_http_deadlines, serve_scripted, with_deadlines};
+use crate::memory::{pair, MemorySocket};
+use crate::runtime::{run_on_runtime, run_on_workers, sample, within_patience};
 
 pub fn run() {
     run_on_runtime(break_before_untaken_messages);
@@ -69,21 +69,23 @@ async fn seat_of_a_broken_connection(handle: Handle) {
     let of_take = handle.clone();
     let take = move |connection| offer_until_closed(of_take.clone(), connection);
     let one_seat = HttpSettings { connections: 1, ..with_deadlines(far_http_deadlines()) };
-    let running = Running::start(&handle, one_seat, upgrading(&handle, open_policy(settings), take));
-    let mut first = Peer::over(&handle, running.connect().await.stream, true);
+    let handler = upgrading(&handle, open_policy(settings), take);
+    let (of_server, of_peer) = pair(HOLDING);
+    let (arrivals, _serving) = serve_scripted(&handle, one_seat, of_server, handler, pending::<()>());
+    let mut first = Peer::over(&handle, of_peer, true);
     first.ask_upgrade().await;
-    for _ in 0..100 {
-        first.send_frame(BINARY, &sample(1000)).await;
-    }
+    send_until_held_up(&handle, &first, true).await;
     drop(first);
-    let mut second = Peer::over(&handle, running.connect().await.stream, true);
+    let (of_server, of_peer) = pair(HOLDING);
+    within_patience(&handle, "room for the second socket", arrivals.send(Ok(of_server))).await.ok().unwrap();
+    let mut second = Peer::over(&handle, of_peer, true);
     assert!(second.ask_upgrade().await.starts_with("HTTP/1.1 101 "));
 }
 
+/// Takes no message, so the connection stops reading once enough of them wait. When the peer goes after that, only the
+/// write of a tick finds the socket broken.
 async fn offer_until_closed(handle: Handle, connection: Connection) {
     let (sender, _untaken) = connection.split();
-    // Before that the reading might see the reset that the first message brings, and not only the writing.
-    sleep(&handle, a_while()).await;
     while sender.offer("tick", Overflow::Drop) != Err(Closed) {
         sleep(&handle, Duration::from_millis(1)).await;
     }
