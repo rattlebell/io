@@ -1,0 +1,149 @@
+#![dialect(Rust)]
+
+//! Which statements a connection has prepared at the server, and what to do for the next one, without IO.
+
+use std::sync::Arc;
+
+use rattlebell__postgres::{Column, DataType, Format, Value};
+
+use crate::row::is_readable;
+
+/// The prepared statements of one connection, at most as many as its limit. With the limit 0 it stores nothing, and each
+/// statement goes by the unnamed one.
+///
+/// A name is never used twice, so an answer that comes late can not meet another statement.
+pub struct StatementCache {
+    limit: usize,
+    /// How many names were given.
+    named: u64,
+    /// The least recently used first.
+    entries: Vec<Entry>,
+    /// The names the server still holds and this side has given up, which the next use closes.
+    unclosed: Vec<String>,
+}
+
+struct Entry {
+    sql: String,
+    plan: Plan,
+}
+
+/// How to run a statement.
+#[derive(Clone)]
+pub struct Plan {
+    /// Its name at the server.
+    pub name: String,
+    /// The type each parameter is declared with. `DataType::UNSPECIFIED` leaves it to the server.
+    pub types: Vec<DataType>,
+    /// Whether the server has it, or will have by the requests before this one.
+    pub is_prepared: bool,
+    /// What it answers, each column with the format to ask for, or `None` until the server has said it.
+    pub columns: Option<Arc<Vec<Column>>>,
+}
+
+impl StatementCache {
+    /// A cache for at most `limit` statements.
+    pub fn new(limit: usize) -> StatementCache {
+        StatementCache { limit, named: 0, entries: Vec::new(), unclosed: Vec::new() }
+    }
+
+    /// How to run `sql` with `parameters`, and counts it as prepared from now on, so the caller prepares it if the plan
+    /// says that it is not.
+    ///
+    /// A statement whose parameters have other types than before is prepared anew in the place of the old one. NULL fits
+    /// every type.
+    pub fn plan(&mut self, sql: &str, parameters: &[Value]) -> Plan {
+        let types: Vec<Option<DataType>> = parameters.iter().map(declared_type).collect();
+        let position = self.entries.iter().position(|entry| entry.sql == sql);
+        let known = position.map(|index| self.entries.remove(index));
+        let known_types = known.as_ref().map(|entry| entry.plan.types.clone()).unwrap_or_default();
+        if let Some(entry) = known {
+            if fits(&entry.plan.types, &types) {
+                let plan = entry.plan.clone();
+                self.entries.push(entry);
+                return plan;
+            }
+            self.unclosed.push(entry.plan.name);
+        }
+        // A NULL says nothing of its type, so what an earlier use said stays.
+        let known_type = |index: usize| known_types.get(index).copied().unwrap_or(DataType::UNSPECIFIED);
+        let types = types.iter().enumerate().map(|(index, wanted)| wanted.unwrap_or(known_type(index))).collect();
+        if self.limit == 0 {
+            return Plan { name: String::new(), types, is_prepared: false, columns: None };
+        }
+        if self.entries.len() >= self.limit {
+            self.unclosed.push(self.entries.remove(0).plan.name);
+        }
+        self.named += 1;
+        let plan = Plan { name: format!("s{}", self.named), types, is_prepared: false, columns: None };
+        self.entries.push(Entry { sql: sql.to_string(), plan: Plan { is_prepared: true, ..plan.clone() } });
+        plan
+    }
+
+    /// The names to close at the server, each given once.
+    pub fn take_unclosed(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.unclosed)
+    }
+
+    /// The server passed over the close of `name`.
+    pub fn close_again(&mut self, name: String) {
+        self.unclosed.push(name);
+    }
+
+    /// The server said what the statement `name` answers. Later uses ask for the binary form where `Value` reads it.
+    pub fn describe(&mut self, name: &str, columns: &[Column]) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.plan.name == name) {
+            entry.plan.columns = Some(Arc::new(with_formats(columns, |column| {
+                if is_readable(column.data_type) { Format::Binary } else { Format::Text }
+            })));
+        }
+    }
+
+    /// The server did not take the statement `name`, so it holds nothing to close.
+    pub fn forget(&mut self, name: &str) {
+        self.entries.retain(|entry| entry.plan.name != name);
+    }
+
+    /// The plan of the statement `name` does not hold any more, such as after a change of its table. Gives whether it is
+    /// stored here.
+    pub fn discard(&mut self, name: &str) -> bool {
+        let is_known = self.entries.iter().any(|entry| entry.plan.name == name);
+        if is_known {
+            self.forget(name);
+            self.unclosed.push(name.to_string());
+        }
+        is_known
+    }
+
+    /// The server holds none of the statements any more, such as after a `DEALLOCATE ALL` or behind a pooler.
+    pub fn forget_all(&mut self) {
+        self.entries.clear();
+        self.unclosed.clear();
+    }
+}
+
+/// `columns` with the format of each.
+pub(crate) fn with_formats(columns: &[Column], decide_format: impl Fn(&Column) -> Format) -> Vec<Column> {
+    columns.iter().map(|column| Column { format: Some(decide_format(column)), ..column.clone() }).collect()
+}
+
+/// The type to declare a parameter with, or `None` for NULL.
+///
+/// A text goes without a type, as a literal in quotes does, so the server reads it as what stands at its place, such as
+/// an enum or an `inet`. An array of texts goes alike.
+fn declared_type(value: &Value) -> Option<DataType> {
+    match value {
+        Value::Null => None,
+        Value::Text(_) => Some(DataType::UNSPECIFIED),
+        Value::Array(array) if is_text(array.element_type()) => Some(DataType::UNSPECIFIED),
+        value => Some(value.data_type()),
+    }
+}
+
+fn is_text(data_type: DataType) -> bool {
+    matches!(data_type, DataType::TEXT | DataType::VARCHAR | DataType::BPCHAR | DataType::NAME)
+}
+
+fn fits(declared: &[DataType], wanted: &[Option<DataType>]) -> bool {
+    declared.len() == wanted.len()
+        && declared.iter().zip(wanted).all(|(declared, wanted)| wanted.is_none_or(|wanted| wanted == *declared))
+}

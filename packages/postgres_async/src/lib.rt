@@ -1,0 +1,54 @@
+//! A PostgreSQL client over any socket of `rattlebell__net_async`, on the protocol machine `rattlebell__postgres`.
+//!
+//! A `Database` is one server and one login: `Database::connect` opens a `Connection`, `Database::pool` keeps several of
+//! them for many callers, and `Database::subscribe` listens to the messages of NOTIFY. A `Connection` runs statements
+//! with bound parameters, streams rows, and holds transactions, COPY, and advisory locks. A call that is dropped or out
+//! of time leaves the connection in order, and its answer reaches no later call.
+
+mod advisory_lock;
+mod channel;
+mod connecting;
+mod connection;
+mod copying;
+mod database;
+mod debtor;
+mod dialing;
+mod error;
+mod pool;
+mod row;
+mod row_stream;
+mod subscription;
+mod transaction;
+mod transaction_options;
+mod url;
+mod wire;
+
+pub mod config;
+pub mod copy_protocol;
+pub mod listening;
+pub mod session;
+pub mod statements;
+
+pub use advisory_lock::AdvisoryLock;
+pub use channel::{Channel, Notification};
+pub use config::{Config, Deadlines, ResponseLimits, RootsSource, TlsMode};
+pub use connection::{Answer, CancelRequest, Connection};
+pub use copying::{CopyIn, CopyOut};
+pub use database::Database;
+pub use error::{ChannelError, ColumnError, ConnectError, Error, ServerError, UrlError};
+pub use pool::{Pool, PooledConnection, PoolSettings};
+pub use rattlebell__net_async::ConnectError as ReachError;
+pub use rattlebell__pool_async::{Limits as PoolLimits, TakeError};
+pub use rattlebell__postgres::{
+    Array, ArrayError, Column, ConnectionError, DataType, Date, DateError, DecodeError, Diagnostic, Dimension,
+    MessageError, Numeric, NumericError, OptionsError, ProtocolErrorKind, Severity, SqlState, Timestamptz,
+    TlsAnswerError, Value,
+};
+pub use rattlebell__secure_random::SourceError;
+pub use rattlebell__tls_async::{HandshakeError, RootsError, ServerNameError, TrustAnchor};
+pub use row::{FromValue, Row};
+pub use row_stream::RowStream;
+pub use session::Statement;
+pub use subscription::{Heard, Subscription};
+pub use transaction::Transaction;
+pub use transaction_options::{IsolationLevel, TransactionOptions};

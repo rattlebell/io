@@ -1,0 +1,127 @@
+#![dialect(Rust)]
+
+//! The connector of the program and its sockets, each behind a `dyn`.
+//!
+//! So `Connection`, `Pool`, and the others are types without a parameter. One with a parameter under the bound `Socket`
+//! could stand in no struct of a program, since the verified build takes no type that rests on an impl whose methods
+//! give futures. It costs one allocation for each call of the socket.
+
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+
+use beasync::Handle;
+use rattlebell__net_async::{Connector, Socket};
+
+/// A future whose type is hidden.
+pub(crate) type Hidden<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The connector of the program.
+pub(crate) struct Dialer(Box<dyn HiddenConnector>);
+
+impl Dialer {
+    #[unconfined]
+    pub(crate) fn new<C: Connector>(connector: C) -> Dialer {
+        Dialer(Box::new(connector))
+    }
+}
+
+impl Connector for Dialer {
+    type Socket = Dialed;
+
+    #[unconfined]
+    async fn connect(&self, handle: &Handle, address: SocketAddr) -> io::Result<Dialed> {
+        Ok(Dialed { socket: self.0.connect(handle, address).await?, address })
+    }
+}
+
+/// A socket of the program, with the address that answered, which `connect` of `rattlebell__net_async` does not tell.
+pub(crate) struct Dialed {
+    socket: Box<dyn HiddenSocket>,
+    pub(crate) address: SocketAddr,
+}
+
+impl Socket for Dialed {
+    #[unconfined]
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.socket.read(buffer).await
+    }
+
+    #[unconfined]
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.socket.write(bytes).await
+    }
+
+    #[unconfined]
+    async fn shutdown(&self) -> io::Result<()> {
+        self.socket.shutdown().await
+    }
+
+    #[unconfined]
+    fn flush(&self) -> Hidden<'_, io::Result<()>> {
+        self.socket.flush()
+    }
+}
+
+/// `Connector` in a form a `dyn` takes.
+trait HiddenConnector: Send + Sync {
+    #[unconfined]
+    fn connect<'a>(
+        &'a self,
+        handle: &'a Handle,
+        address: SocketAddr,
+    ) -> Hidden<'a, io::Result<Box<dyn HiddenSocket>>>;
+}
+
+impl<C: Connector> HiddenConnector for C {
+    #[unconfined]
+    fn connect<'a>(
+        &'a self,
+        handle: &'a Handle,
+        address: SocketAddr,
+    ) -> Hidden<'a, io::Result<Box<dyn HiddenSocket>>> {
+        Box::pin(async move {
+            let socket: Box<dyn HiddenSocket> = Box::new(Connector::connect(self, handle, address).await?);
+            Ok(socket)
+        })
+    }
+}
+
+/// `Socket` in a form a `dyn` takes. The futures of `Socket` stand within others, since the verified build takes none of
+/// them behind a `dyn` by itself.
+trait HiddenSocket: Send + Sync {
+    #[unconfined]
+    fn read<'a>(&'a self, buffer: &'a mut [u8]) -> Hidden<'a, io::Result<usize>>;
+
+    #[unconfined]
+    fn write<'a>(&'a self, bytes: &'a [u8]) -> Hidden<'a, io::Result<usize>>;
+
+    #[unconfined]
+    fn shutdown(&self) -> Hidden<'_, io::Result<()>>;
+
+    #[unconfined]
+    fn flush(&self) -> Hidden<'_, io::Result<()>>;
+}
+
+impl<S: Socket> HiddenSocket for S {
+    #[unconfined]
+    fn read<'a>(&'a self, buffer: &'a mut [u8]) -> Hidden<'a, io::Result<usize>> {
+        Box::pin(async move { Socket::read(self, buffer).await })
+    }
+
+    #[unconfined]
+    fn write<'a>(&'a self, bytes: &'a [u8]) -> Hidden<'a, io::Result<usize>> {
+        Box::pin(async move { Socket::write(self, bytes).await })
+    }
+
+    #[unconfined]
+    fn shutdown(&self) -> Hidden<'_, io::Result<()>> {
+        Box::pin(async move { Socket::shutdown(self).await })
+    }
+
+    #[unconfined]
+    fn flush(&self) -> Hidden<'_, io::Result<()>> {
+        Socket::flush(self)
+    }
+}

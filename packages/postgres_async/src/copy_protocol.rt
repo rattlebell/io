@@ -1,0 +1,165 @@
+#![dialect(Rust)]
+
+//! COPY in both directions, which `rattlebell__postgres` does not speak, without IO.
+//!
+//! The bytes of the server pass through here on their way to that protocol machine. While a COPY is asked for, its four
+//! messages are taken out: `G` and `H`, which start it, `d` with its data, and `c`, which ends it. So the machine sees a
+//! simple query that completes. All else goes on as it came, those messages at any other time among it, and the machine
+//! ends the connection at them.
+
+use std::collections::VecDeque;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+/// The bytes of a message before its body: its tag, and its length, which counts itself.
+const HEADER_LENGTH: usize = 5;
+const LENGTH_BYTES: usize = 4;
+
+/// The most bytes of data in one message to the server, which holds each as a whole in its memory.
+const DATA_MAX: usize = 64 * 1024;
+
+/// Why a COPY to the server ends without its data. It stands in the log of the server.
+const GIVEN_UP: &[u8] = b"the client gave the copy up\0";
+
+/// What the server says about a COPY.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CopyMessage {
+    /// It waits for the data.
+    AsksForData,
+    /// It sends its data next.
+    SendsData,
+    /// A piece of its data, cut anywhere.
+    Data(Vec<u8>),
+    /// All of its data came.
+    Done,
+}
+
+/// The reading of the messages of the server, and what of a COPY came out of them.
+pub struct CopyProtocol {
+    /// The header of the message under way, of which `header_length` bytes came.
+    header: [u8; HEADER_LENGTH],
+    header_length: usize,
+    /// How many bytes of its body are still to come.
+    body_left: usize,
+    course: Course,
+    is_expected: bool,
+    messages: VecDeque<CopyMessage>,
+}
+
+/// What becomes of the body under way.
+#[derive(Clone, Copy)]
+enum Course {
+    ToMachine,
+    ToData,
+    /// It says in which format the data is, which the statement of the caller has said before.
+    Nowhere,
+}
+
+impl CopyProtocol {
+    /// The reading at the start of a connection, with no COPY asked for.
+    pub fn new() -> CopyProtocol {
+        CopyProtocol {
+            header: [0; HEADER_LENGTH],
+            header_length: 0,
+            body_left: 0,
+            course: Course::ToMachine,
+            is_expected: false,
+            messages: VecDeque::new(),
+        }
+    }
+
+    /// Whether a COPY is asked for from now on. It is from its statement to the `Ready` behind it.
+    pub fn expect(&mut self, is_expected: bool) {
+        self.is_expected = is_expected;
+    }
+
+    /// Takes the next bytes of the server, cut anywhere, and gives those for the machine.
+    pub fn receive(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut passed = Vec::with_capacity(bytes.len());
+        let mut left = bytes;
+        while !left.is_empty() {
+            if self.body_left == 0 {
+                self.header[self.header_length] = left[0];
+                self.header_length += 1;
+                left = &left[1..];
+                if self.header_length == HEADER_LENGTH {
+                    self.header_length = 0;
+                    self.read_header(&mut passed);
+                }
+                continue;
+            }
+            let (body, rest) = left.split_at(self.body_left.min(left.len()));
+            match self.course {
+                Course::ToMachine => passed.extend_from_slice(body),
+                Course::ToData => self.push_data(body),
+                Course::Nowhere => {}
+            }
+            self.body_left -= body.len();
+            left = rest;
+        }
+        passed
+    }
+
+    /// The next message of a COPY that came.
+    pub fn next_message(&mut self) -> Option<CopyMessage> {
+        self.messages.pop_front()
+    }
+
+    fn read_header(&mut self, passed: &mut Vec<u8>) {
+        let [tag, length @ ..] = self.header;
+        let length = u32::from_be_bytes(length) as usize;
+        let message = match tag {
+            _ if !self.is_expected || length < LENGTH_BYTES => None,
+            b'G' => Some(CopyMessage::AsksForData),
+            b'H' => Some(CopyMessage::SendsData),
+            b'c' => Some(CopyMessage::Done),
+            b'd' => Some(CopyMessage::Data(Vec::new())),
+            _ => None,
+        };
+        // The machine refuses a length that does not count itself, so what follows such a one reaches nobody.
+        self.body_left = length.saturating_sub(LENGTH_BYTES);
+        self.course = match message {
+            None => {
+                passed.extend_from_slice(&self.header);
+                Course::ToMachine
+            }
+            // It joins the data before it.
+            Some(CopyMessage::Data(_)) => Course::ToData,
+            Some(message) => {
+                self.messages.push_back(message);
+                Course::Nowhere
+            }
+        };
+    }
+
+    fn push_data(&mut self, bytes: &[u8]) {
+        if let Some(CopyMessage::Data(data)) = self.messages.back_mut() {
+            data.extend_from_slice(bytes);
+            return;
+        }
+        self.messages.push_back(CopyMessage::Data(bytes.to_vec()));
+    }
+}
+
+/// Appends the messages that carry `data` to the server.
+pub fn write_data(data: &[u8], output: &mut Vec<u8>) {
+    for piece in data.chunks(DATA_MAX) {
+        write_message(b'd', piece, output);
+    }
+}
+
+/// Appends the message that ends the data.
+pub fn write_done(output: &mut Vec<u8>) {
+    write_message(b'c', &[], output);
+}
+
+/// Appends the message that has the server drop the data it got.
+pub fn write_failure(output: &mut Vec<u8>) {
+    write_message(b'f', GIVEN_UP, output);
+}
+
+fn write_message(tag: u8, body: &[u8], output: &mut Vec<u8>) {
+    output.push(tag);
+    // No body here is longer than `DATA_MAX`.
+    output.extend_from_slice(&((body.len() + LENGTH_BYTES) as u32).to_be_bytes());
+    output.extend_from_slice(body);
+}

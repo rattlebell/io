@@ -1,0 +1,60 @@
+#![dialect(Rust)]
+
+use crate::connection::Connection;
+use crate::error::Error;
+use crate::session::{Completion, Owed};
+
+/// A connection that owes the server the end of what one statement began. Dropped before it is paid, it leaves the debt
+/// to the next call on the connection.
+pub(crate) struct Debtor<'a> {
+    pub(crate) connection: &'a mut Connection,
+    debt: Option<Owed>,
+}
+
+impl<'a> Debtor<'a> {
+    /// Runs `statement`, which begins what `debt` ends, on a settled connection.
+    ///
+    /// The debt stands from the moment the statement is queued, so a call that is dropped or out of time leaves nothing
+    /// behind that the server began. A statement the server refuses began nothing.
+    #[unconfined]
+    pub(crate) async fn begin(
+        connection: &'a mut Connection,
+        statement: &str,
+        debt: Owed,
+    ) -> Result<(Debtor<'a>, Completion), Error> {
+        connection.wire.session.run_script(statement)?;
+        let mut debtor = Debtor { connection, debt: Some(debt) };
+        match debtor.connection.wire.finish().await {
+            Ok(completion) => Ok((debtor, completion)),
+            Err(error) => {
+                if matches!(error, Error::Server(_)) {
+                    debtor.release();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Nothing is owed any more.
+    pub(crate) fn release(&mut self) {
+        self.debt = None;
+    }
+
+    /// Pays at once, and waits for the end of it. A payment the server refuses ends the connection.
+    #[unconfined]
+    pub(crate) async fn pay(&mut self) -> Result<(), Error> {
+        if let Some(debt) = self.debt.take() {
+            self.connection.wire.session.owe(debt);
+        }
+        self.connection.wire.settle().await
+    }
+}
+
+impl Drop for Debtor<'_> {
+    #[unconfined]
+    fn drop(&mut self) {
+        if let Some(debt) = self.debt.take() {
+            self.connection.wire.abandon(Some(debt));
+        }
+    }
+}
