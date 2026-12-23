@@ -1,0 +1,641 @@
+//! The session between what a server says and what a client sends. Its events and its messages stand here as lines.
+
+mod copies;
+mod stale;
+
+use rattlebell__postgres::{Options, TransactionStatus};
+use rattlebell__postgres_async::session::{AfterError, Owed, Sequence, Session, SessionEvent, Statement};
+use rattlebell__postgres_async::{
+    AuthenticationError, ConnectionError, DataType, Error, MessageError, OptionsError, ProtocolError,
+    ProtocolErrorKind, Value,
+};
+
+use super::samples::ENUM_OID;
+use crate::messages::{
+    authentication, bound, cancel_key, closed, columns_of, complete, copy_data, copy_done, copy_sends, data,
+    described_as, done, empty_query, error, failure, message, message_claiming, no_columns, notice, notification,
+    parameters, parsed, ready, refused, row, setting, started, suspended, FAILED, IDLE, KEY, OPEN,
+};
+use crate::requests::{close, described_use, first_use, in_one_go, later_use, read_lines};
+
+/// The one column of the statements that `prepare` knows.
+const ID: [(&str, DataType); 1] = [("id", DataType::INT4)];
+
+pub fn run() {
+    logins();
+    logins_that_fail();
+    first_and_later_uses();
+    several_statements();
+    statements_without_columns();
+    cursors_of_one_name();
+    portions();
+    scripts();
+    skipped_statements();
+    statements_that_fit_no_message();
+    winding_up();
+    debts();
+    refused_debts();
+    ends();
+    every_cut();
+    hostile_answers();
+    errors_at_the_login();
+    stale::run();
+    copies::run();
+}
+
+/// All bytes that wait for the socket, which takes them.
+fn take_unsent(session: &mut Session) -> Vec<u8> {
+    let bytes = session.unsent().to_vec();
+    session.mark_sent(bytes.len());
+    assert!(session.unsent().is_empty());
+    bytes
+}
+
+/// The same as the lines of whole messages.
+fn sent(session: &mut Session) -> Vec<String> {
+    read_lines(&take_unsent(session))
+}
+
+/// Every event of `bytes` in a line of its own, and last the reason if the session gives no more.
+fn receive(session: &mut Session, bytes: &[u8]) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    if let Err(error) = session.receive(bytes) {
+        return vec![outline_end(&error)];
+    }
+    loop {
+        match session.next_event() {
+            Ok(None) => return lines,
+            Ok(Some(event)) => lines.push(outline(event)),
+            Err(error) => {
+                lines.push(outline_end(&error));
+                return lines;
+            }
+        }
+    }
+}
+
+fn outline_end(error: &Error) -> String {
+    match error {
+        Error::Ended(error) => format!("ended: {}", error),
+        error => panic!("{} is no end", error),
+    }
+}
+
+fn outline(event: SessionEvent) -> String {
+    match event {
+        SessionEvent::Bound => String::from("bound"),
+        SessionEvent::Row(row) => {
+            let values: Vec<String> = (0..row.columns().len())
+                .map(|index| match row.get_at::<Value>(index) {
+                    Ok(value) => format!("{}={:?}", row.columns()[index].name, value),
+                    Err(error) => error.to_string(),
+                })
+                .collect();
+            format!("row {}", values.join(" "))
+        }
+        SessionEvent::Complete(completion) if completion.is_rollback => String::from("rolled back"),
+        SessionEvent::Complete(completion) => format!("complete {}", completion.changed),
+        SessionEvent::Suspended => String::from("suspended"),
+        SessionEvent::Failed { error, then } => {
+            let then = match then {
+                AfterError::GoesOn => "",
+                AfterError::MayRunAgain => " repeatable",
+                AfterError::HasEnded => " final",
+            };
+            format!("failed {}{}", error.diagnostic.code, then)
+        }
+        SessionEvent::Ready => String::from("ready"),
+        SessionEvent::Copy(message) => format!("copy {:?}", message),
+        SessionEvent::Notification(heard) => format!("heard {}={}", heard.channel, heard.payload),
+    }
+}
+
+/// The answer to the startup message of a login by trust.
+fn trusting_start() -> Vec<u8> {
+    [authentication(0), setting("TimeZone", "UTC"), cancel_key(), ready(IDLE)].concat()
+}
+
+/// A session behind its login, with nothing to send.
+fn open(cached_statements: usize) -> Session {
+    let mut session = Session::new(Options::new("app"), [7; 15], cached_statements).unwrap();
+    take_unsent(&mut session);
+    assert_eq!(receive(&mut session, &trusting_start()), ["ready"]);
+    assert!(session.is_settled() && session.unsent().is_empty());
+    session
+}
+
+fn plain(sql: &str) -> Statement<'_> {
+    Statement { sql, parameters: &[] }
+}
+
+fn run_whole(session: &mut Session, statements: &[Statement<'_>]) -> Vec<String> {
+    session.run(Sequence::Whole(statements)).unwrap();
+    assert!(!session.is_settled());
+    sent(session)
+}
+
+/// Runs `sql`, which answers the number 7 as `id`, for the first time, and leaves the session settled.
+fn prepare(session: &mut Session, sql: &str) {
+    run_whole(session, &[plain(sql)]);
+    let answer = [described_as(&ID), bound(), row("7"), done("SELECT 1", IDLE)].concat();
+    assert_eq!(receive(session, &answer), ["bound", "row id=Int4(7)", "complete 1", "ready"]);
+    assert!(session.is_settled());
+}
+
+fn logins() {
+    let options = Options::new("app").with_database("shop").with_parameter("application_name", "till");
+    let mut session = Session::new(options, [7; 15], 100).unwrap();
+    let start = take_unsent(&mut session);
+    assert_eq!(start[..8], [&(start.len() as u32).to_be_bytes()[..], &[0, 3, 0, 0]].concat());
+    let settings = String::from_utf8(start[8..].to_vec()).unwrap();
+    assert!(settings.contains("user\0app\0database\0shop\0") && settings.contains("application_name\0till\0"));
+
+    assert!(session.cancel_request().is_none());
+    assert!(receive(&mut session, &authentication(0)).is_empty());
+    assert_eq!(receive(&mut session, &[cancel_key(), ready(IDLE)].concat()), ["ready"]);
+    assert_eq!(session.status(), TransactionStatus::Idle);
+    let cancel = [[0, 0, 0, 16, 4, 210, 22, 46].as_slice(), &KEY].concat();
+    assert_eq!(session.cancel_request(), Some(cancel));
+
+    // The socket may take less than it was given.
+    session.run_script("SELECT 1").unwrap();
+    let query = session.unsent().to_vec();
+    session.mark_sent(3);
+    assert_eq!(session.unsent(), &query[3..]);
+    session.run_script("SELECT 2").unwrap();
+    let whole = [&query[..3], &take_unsent(&mut session)].concat();
+    assert_eq!(read_lines(&whole), ["Query SELECT 1", "Query SELECT 2"]);
+}
+
+fn logins_that_fail() {
+    let session = |options: Options| Session::new(options, [7; 15], 100);
+    let mut trusted = session(Options::new("app").with_password(b"marker")).unwrap();
+    assert!(!String::from_utf8_lossy(trusted.unsent()).contains("marker"));
+    trusted.receive(&trusting_start()).unwrap();
+    for _ in 0..2 {
+        match trusted.next_event() {
+            Err(Error::Ended(error)) => {
+                assert_eq!(error, ConnectionError::Authentication(AuthenticationError::UnprovenServer));
+            }
+            _ => panic!("a server without a proof is taken"),
+        }
+    }
+
+    let mut refused = session(Options::new("app")).unwrap();
+    let lines = receive(&mut refused, &failure("FATAL", "28000"));
+    assert_eq!(lines, ["failed 28000 final", "ended: session ended"]);
+
+    let zero_byte = OptionsError::Message(MessageError::ZeroByte);
+    for options in [Options::new("a\0b"), Options::new("app").with_password(b"marker\0")] {
+        match session(options) {
+            Err(error) => assert_eq!(error, zero_byte),
+            Ok(_) => panic!("a zero byte is taken"),
+        }
+    }
+}
+
+/// The first use reads text, since it binds before it knows the columns, and each later one the binary form where there
+/// is a reader for it.
+fn first_and_later_uses() {
+    let mut session = open(100);
+    let sql = "SELECT id, mood FROM item WHERE id = $1 AND name = $2 AND at = $3";
+    let statement = Statement { sql, parameters: &[Value::Int4(5), Value::from("a"), Value::Null] };
+    let parse = format!("Parse s1 {} of [{}, 0, 0]", sql, DataType::INT4.oid());
+    let bind = "Bind s1 with binary [0, 0, 0, 5], text \"a\", text NULL";
+    let first = [parse.as_str(), "Describe s1", bind, "Execute 0", "Sync"];
+    assert_eq!(run_whole(&mut session, &[statement]), first);
+
+    let named = [("id", DataType::INT4), ("mood", DataType::from_oid(ENUM_OID))];
+    let answers = [
+        (parsed(), vec![]),
+        (parameters(&[DataType::INT4]), vec![]),
+        (columns_of(&named), vec![]),
+        (bound(), vec!["bound"]),
+        (data(&[Some(b"7"), Some(b"glad")]), vec!["row id=Int4(7) mood=Text(\"glad\")"]),
+        (
+            data(&[Some(b"seven"), None]),
+            vec!["row column 0: text value of the type with the OID 23: malformed mood=Null"],
+        ),
+        (complete("SELECT 2"), vec!["complete 2"]),
+        (ready(IDLE), vec!["ready"]),
+    ];
+    for (answer, lines) in answers {
+        assert!(!session.is_settled());
+        assert_eq!(receive(&mut session, &answer), lines);
+    }
+    assert!(session.is_settled());
+
+    let later = format!("{} as binary, text", bind);
+    assert_eq!(run_whole(&mut session, &[statement]), [later.as_str(), "Execute 0", "Sync"]);
+    let answer = [bound(), data(&[Some(&[0, 0, 0, 7]), Some(b"glad")]), done("SELECT 1", IDLE)].concat();
+    let lines = ["bound", "row id=Int4(7) mood=Text(\"glad\")", "complete 1", "ready"];
+    assert_eq!(receive(&mut session, &answer), lines);
+}
+
+fn several_statements() {
+    let mut session = open(100);
+    let (a, b) = (plain("SELECT a"), plain("SELECT b"));
+    prepare(&mut session, a.sql);
+    // The first use of `b` stands between two of `a`, and each has its own columns.
+    let lines = run_whole(&mut session, &[a, b, b, a]);
+    let uses = [later_use("s1"), first_use("s2", b.sql), described_use("s2"), later_use("s1")];
+    assert_eq!(lines, in_one_go(&[], &uses));
+
+    let id = [bound(), data(&[Some(&[0, 0, 0, 7])]), complete("SELECT 1")].concat();
+    let named = [("name", DataType::TEXT)];
+    let name = [row("n"), complete("UPDATE 3")].concat();
+    let first = [described_as(&named), bound(), name.clone()].concat();
+    let described = [bound(), columns_of(&named), name].concat();
+    let answer = [id.clone(), first, described, id, ready(IDLE)].concat();
+    let (of_a, of_b) = (["bound", "row id=Int4(7)", "complete 1"], ["bound", "row name=Text(\"n\")", "complete 3"]);
+    assert_eq!(receive(&mut session, &answer), [&of_a[..], &of_b, &of_b, &of_a, &["ready"]].concat());
+
+    assert_eq!(run_whole(&mut session, &[]), ["Sync"]);
+    assert_eq!(receive(&mut session, &ready(IDLE)), ["ready"]);
+}
+
+fn statements_without_columns() {
+    let mut session = open(100);
+    let quiet = [parsed(), parameters(&[]), no_columns(), bound()].concat();
+    // The server holds to it that the first one answers nothing, and says of the second one at each use.
+    for (name, sql, later) in [
+        ("s1", "DELETE FROM item", vec!["Bind s1", "Execute 0", "Sync"]),
+        ("s2", "SET x = 1", vec!["Bind s2", "Describe portal", "Execute 0", "Sync"]),
+    ] {
+        assert_eq!(run_whole(&mut session, &[plain(sql)]), first_use(name, sql));
+        let answer = [quiet.clone(), done("DELETE 3", IDLE)].concat();
+        assert_eq!(receive(&mut session, &answer), ["bound", "complete 3", "ready"]);
+        assert_eq!(run_whole(&mut session, &[plain(sql)]), later);
+        let described = if later.len() > 3 { no_columns() } else { Vec::new() };
+        let answer = [bound(), described, done("DELETE 0", IDLE)].concat();
+        assert_eq!(receive(&mut session, &answer), ["bound", "complete 0", "ready"]);
+    }
+
+    // A text without a statement has an end of its own.
+    run_whole(&mut session, &[plain("")]);
+    let answer = [quiet, empty_query(), ready(IDLE)].concat();
+    assert_eq!(receive(&mut session, &answer), ["bound", "complete 0", "ready"]);
+}
+
+/// The columns belong to the cursor that has the name now, and the server says nothing of a change by itself. So each
+/// use asks for them, and for text, which reads right whatever they are.
+fn cursors_of_one_name() {
+    let mut session = open(100);
+    let sql = "FETCH 1 FROM c";
+    prepare(&mut session, sql);
+    let two = [("id", DataType::INT4), ("name", DataType::TEXT)];
+    for (named, row, line) in [
+        (&two[1..], data(&[Some(b"n")]), "row name=Text(\"n\")"),
+        (&two[..], data(&[Some(b"8"), Some(b"n")]), "row id=Int4(8) name=Text(\"n\")"),
+        (&two[..1], data(&[Some(b"9")]), "row id=Int4(9)"),
+    ] {
+        assert_eq!(run_whole(&mut session, &[plain(sql)]), described_use("s1"));
+        let answer = [bound(), columns_of(named), row, done("FETCH 1", IDLE)].concat();
+        assert_eq!(receive(&mut session, &answer), ["bound", line, "complete 1", "ready"]);
+    }
+}
+
+fn portions() {
+    let mut session = open(100);
+    let statement = plain("SELECT a");
+    prepare(&mut session, statement.sql);
+    let portion = |max_rows| Sequence::Portion { statement, max_rows };
+    session.run(portion(1)).unwrap();
+    assert_eq!(sent(&mut session), ["Bind s1 as binary", "Execute 1", "Flush"]);
+    let row = data(&[Some(&[0, 0, 0, 7])]);
+    let answer = [bound(), row.clone(), suspended()].concat();
+    assert_eq!(receive(&mut session, &answer), ["bound", "row id=Int4(7)", "suspended"]);
+    // Nothing is under way, and yet the sequence has to end before the next one.
+    assert!(!session.is_settled());
+    session.resume(2).unwrap();
+    assert_eq!(sent(&mut session), ["Execute 2", "Flush"]);
+    assert_eq!(receive(&mut session, &[row, complete("SELECT 1")].concat()), ["row id=Int4(7)", "complete 1"]);
+    session.sync().unwrap();
+    assert_eq!(sent(&mut session), ["Sync"]);
+    assert_eq!(receive(&mut session, &ready(IDLE)), ["ready"]);
+    assert!(session.is_settled());
+
+    // The protocol says the count with a sign.
+    session.run(portion(u32::MAX)).unwrap();
+    assert_eq!(sent(&mut session), ["Bind s1 as binary", &format!("Execute {}", i32::MAX), "Flush"]);
+}
+
+fn scripts() {
+    let mut session = open(100);
+    session.run_script("BEGIN; SELECT 1; ;").unwrap();
+    assert_eq!(sent(&mut session), ["Query BEGIN; SELECT 1; ;"]);
+    let answer = [
+        complete("BEGIN"),
+        columns_of(&[("it", DataType::INT4)]),
+        row("1"),
+        complete("SELECT 1"),
+        notification("orders", "new"),
+        notice(),
+        empty_query(),
+        ready(OPEN),
+    ];
+    let lines = ["complete 0", "row it=Int4(1)", "complete 1", "heard orders=new", "complete 0", "ready"];
+    assert_eq!(receive(&mut session, &answer.concat()), lines);
+    assert_eq!(session.status(), TransactionStatus::Open);
+
+    session.run_script("SELECT 1 / 0").unwrap();
+    assert_eq!(receive(&mut session, &error("22012")), ["failed 22012"]);
+    assert!(!session.is_settled());
+    assert_eq!(receive(&mut session, &ready(FAILED)), ["ready"]);
+    assert_eq!(session.status(), TransactionStatus::Failed);
+    session.run_script("COMMIT").unwrap();
+    assert_eq!(receive(&mut session, &done("ROLLBACK", IDLE)), ["rolled back", "ready"]);
+    // A message may come while nothing is open.
+    assert_eq!(receive(&mut session, &notification("orders", "")), ["heard orders="]);
+    assert!(session.is_settled());
+}
+
+fn skipped_statements() {
+    let mut session = open(1);
+    let [a, b, c] = ["SELECT a", "SELECT b", "SELECT c"];
+    // `b` takes the place of `a`, and `c` the one of `b`.
+    let lines = run_whole(&mut session, &[plain(a), plain(b), plain(c)]);
+    let (close_a, close_b) = (vec![close("s1")], vec![close("s2")]);
+    let uses = [first_use("s1", a), close_a, first_use("s2", b), close_b, first_use("s3", c)];
+    assert_eq!(lines, in_one_go(&[], &uses));
+    let answer = [described_as(&ID), bound(), complete("SELECT 0"), closed(), refused("42601", IDLE)].concat();
+    assert_eq!(receive(&mut session, &answer), ["bound", "complete 0", "failed 42601", "ready"]);
+    // The server passed over the close, and holds neither of the other two.
+    assert_eq!(run_whole(&mut session, &[plain(c)]), in_one_go(&["s2"], &[first_use("s4", c)]));
+
+    // A statement that was parsed is kept, though nobody has heard yet what it answers.
+    let mut session = open(100);
+    run_whole(&mut session, &[plain(a)]);
+    let answer = [parsed(), refused("42P01", IDLE)].concat();
+    assert_eq!(receive(&mut session, &answer), ["failed 42P01", "ready"]);
+    assert_eq!(run_whole(&mut session, &[plain(a)]), described_use("s1"));
+}
+
+fn statements_that_fit_no_message() {
+    let mut session = open(100);
+    let many = vec![Value::Null; 65_536];
+    let good = plain("SELECT a");
+    for (bad, fault) in [
+        (plain("SELECT '\0'"), MessageError::ZeroByte),
+        (Statement { sql: "SELECT b", parameters: &many }, MessageError::TooManyValues),
+    ] {
+        for sequence in [Sequence::Whole(&[good, bad]), Sequence::Portion { statement: bad, max_rows: 1 }] {
+            assert!(matches!(session.run(sequence), Err(Error::Request(error)) if error == fault));
+            assert!(session.is_settled() && session.unsent().is_empty());
+        }
+    }
+    assert!(matches!(session.run_script("\0"), Err(Error::Request(MessageError::ZeroByte))));
+    assert!(matches!(session.copy("\0"), Err(Error::Request(MessageError::ZeroByte))));
+    assert!(session.is_settled() && session.unsent().is_empty());
+    // The good one was not counted as prepared.
+    assert_eq!(run_whole(&mut session, &[good]), first_use("s1", good.sql));
+
+    let mut session = open(100);
+    session.run(Sequence::Whole(&[Statement { sql: "SELECT b", parameters: &many[1..] }])).unwrap();
+    assert!(!session.is_settled());
+}
+
+fn winding_up() {
+    let mut session = open(100);
+    session.wind_up().unwrap();
+    assert!(session.unsent().is_empty() && session.is_settled());
+
+    // The end of the sequence is owed, and sent once.
+    session.run(Sequence::Portion { statement: plain("SELECT a"), max_rows: 1 }).unwrap();
+    sent(&mut session);
+    session.wind_up().unwrap();
+    session.wind_up().unwrap();
+    assert_eq!(sent(&mut session), ["Sync"]);
+    let answer = [described_as(&ID), bound(), suspended(), ready(IDLE)].concat();
+    assert_eq!(receive(&mut session, &answer), ["bound", "suspended", "ready"]);
+    assert!(session.is_settled());
+}
+
+fn debts() {
+    for (debt, statement) in [
+        (Owed::Rollback, "ROLLBACK"),
+        (Owed::RollbackTo { depth: 1 }, "ROLLBACK TO SAVEPOINT sp_1; RELEASE SAVEPOINT sp_1"),
+        (
+            Owed::RollbackTo { depth: u32::MAX },
+            "ROLLBACK TO SAVEPOINT sp_4294967295; RELEASE SAVEPOINT sp_4294967295",
+        ),
+        (Owed::Unlock { key: -7 }, "SELECT pg_advisory_unlock('-7'::int8)"),
+        // Without its quotes the least key would be a sign before a number that fits no `int8`.
+        (Owed::Unlock { key: i64::MIN }, "SELECT pg_advisory_unlock('-9223372036854775808'::int8)"),
+    ] {
+        assert_eq!(debt.statement(), statement);
+        let mut session = open(100);
+        session.run(Sequence::Portion { statement: plain("SELECT a"), max_rows: 1 }).unwrap();
+        sent(&mut session);
+        session.owe(debt);
+        // The sequence ends first, or its error would swallow the debt.
+        assert_eq!(sent(&mut session), ["Sync", &format!("Query {}", statement)]);
+        let answer = [refused("42601", FAILED), done("ROLLBACK", IDLE)].concat();
+        assert_eq!(receive(&mut session, &answer), ["failed 42601", "ready", "rolled back", "ready"]);
+        assert!(session.is_settled());
+    }
+}
+
+fn refused_debts() {
+    let mut session = open(100);
+    session.owe(Owed::Rollback);
+    session.owe(Owed::Unlock { key: 1 });
+    sent(&mut session);
+    let lines = receive(&mut session, &[done("ROLLBACK", IDLE), refused("57014", IDLE)].concat());
+    assert_eq!(lines, ["rolled back", "ready", "failed 57014 final", "ended: session ended"]);
+    assert_eq!(sent(&mut session), ["Terminate"]);
+    assert_ended(session);
+}
+
+/// Every call of a session that ended gives an `Err` or does nothing.
+fn assert_ended(mut session: Session) {
+    fn is_end<T>(result: Result<T, Error>) -> bool {
+        matches!(result, Err(Error::Ended(_)))
+    }
+    let statement = plain("SELECT a");
+    for _ in 0..2 {
+        assert!(is_end(session.next_event()));
+        assert!(is_end(session.receive(&ready(IDLE))));
+        assert!(is_end(session.run(Sequence::Whole(&[statement]))));
+        assert!(is_end(session.run(Sequence::Portion { statement, max_rows: 1 })));
+        assert!(is_end(session.resume(1)));
+        assert!(is_end(session.sync()));
+        assert!(is_end(session.run_script("SELECT 1")));
+        assert!(is_end(session.copy("COPY item FROM STDIN")));
+        session.owe(Owed::Rollback);
+        session.end();
+        assert!(session.cancel_request().is_none());
+        assert!(session.unsent().is_empty(), "{:?}", session.unsent());
+    }
+}
+
+fn ends() {
+    let mut session = open(100);
+    prepare(&mut session, "SELECT a");
+    // What waits is not sent any more.
+    session.run_script("SELECT 1").unwrap();
+    session.end();
+    session.end();
+    assert_eq!(sent(&mut session), ["Terminate"]);
+    assert_ended(session);
+
+    // Behind a part of a message the server would read the word as the rest of it.
+    let mut session = open(100);
+    session.run_script("SELECT 1").unwrap();
+    session.mark_sent(3);
+    session.end();
+    assert_ended(session);
+
+    // The server ends it, within a statement and while nothing is open.
+    let mut session = open(100);
+    run_whole(&mut session, &[plain("SELECT a")]);
+    let lines = receive(&mut session, &failure("FATAL", "57P01"));
+    assert_eq!(lines, ["failed 57P01 final", "ended: session ended"]);
+    assert_ended(session);
+    let mut session = open(100);
+    let lines = receive(&mut session, &failure("PANIC", "XX000"));
+    assert_eq!(lines, ["failed XX000 final", "ended: session ended"]);
+    assert_ended(session);
+}
+
+/// A session with a sequence and a debt under way.
+fn busy_session() -> Session {
+    let mut session = open(1);
+    run_whole(&mut session, &[plain("SELECT a"), plain("SELECT a"), plain("SELECT b")]);
+    session.owe(Owed::Rollback);
+    session
+}
+
+/// What the server answers to a `busy_session`.
+fn busy_answer() -> Vec<u8> {
+    let named = [("id", DataType::INT4), ("ids", DataType::INT4_ARRAY)];
+    let answer = [
+        described_as(&named),
+        bound(),
+        data(&[Some(b"7"), Some(b"{1,NULL}")]),
+        data(&[None, Some(b"{}")]),
+        complete("SELECT 2"),
+        bound(),
+        columns_of(&named),
+        complete("SELECT 0"),
+        closed(),
+        notification("orders", "new"),
+        described_as(&named),
+        refused("0A000", IDLE),
+        done("ROLLBACK", IDLE),
+    ];
+    answer.concat()
+}
+
+/// What the server answers to a COPY of one row, whose data has one byte so that no cut parts it.
+fn copy_answer() -> Vec<u8> {
+    [copy_sends(), copy_data("1"), copy_done(), done("COPY 1", IDLE)].concat()
+}
+
+fn every_cut() {
+    let read = |length| {
+        let mut session = busy_session();
+        let mut lines = Vec::new();
+        for piece in busy_answer().chunks(length) {
+            lines.extend(receive(&mut session, piece));
+        }
+        assert!(session.is_settled());
+        // A COPY is asked for once the answers before it are read, as the callers of a session do.
+        session.copy("COPY item TO STDOUT").unwrap();
+        for piece in copy_answer().chunks(length) {
+            lines.extend(receive(&mut session, piece));
+        }
+        assert!(session.is_settled());
+        lines
+    };
+    let whole = read(usize::MAX);
+    let expected = [
+        "bound",
+        "row id=Int4(7) ids=Array",
+        "row id=Null ids=Array",
+        "complete 2",
+        "bound",
+        "complete 0",
+        "heard orders=new",
+        "failed 0A000",
+        "ready",
+        "rolled back",
+        "ready",
+        "copy SendsData",
+        "copy Data(1 bytes)",
+        "copy Done",
+        "complete 1",
+        "ready",
+    ];
+    assert_eq!(whole.len(), expected.len(), "{:?}", whole);
+    for (line, start) in whole.iter().zip(expected) {
+        assert!(line.starts_with(start), "{} in the place of {}", line, start);
+    }
+    for length in 1..80 {
+        assert_eq!(read(length), whole, "in pieces of {}", length);
+    }
+}
+
+/// Whatever a server sends, the session gives events or an `Err`, and stays at the `Err` once it gave one.
+fn hostile_answers() {
+    let check = |bytes: &[u8]| {
+        let mut session = busy_session();
+        session.copy("COPY item TO STDOUT").unwrap();
+        let lines = receive(&mut session, bytes);
+        if lines.last().is_some_and(|line| line.starts_with("ended")) {
+            session.mark_sent(session.unsent().len());
+            assert_ended(session);
+        }
+        let mut login = Session::new(Options::new("app"), [7; 15], 1).unwrap();
+        receive(&mut login, bytes);
+    };
+    let answer = [busy_answer(), copy_answer()].concat();
+    for index in 0..answer.len() {
+        check(&answer[index..]);
+        for change in [0x01, 0x20, 0x80, 0xff] {
+            let mut changed = answer.clone();
+            changed[index] ^= change;
+            check(&changed);
+        }
+    }
+
+    let idle = || open(100);
+    let asked = || {
+        let mut session = open(100);
+        run_whole(&mut session, &[plain("SELECT a")]);
+        session
+    };
+    let row_behind_the_end = [started(), row("x"), complete("SELECT 1"), row("y")].concat();
+    for (mut session, bytes, tag, kind) in [
+        (idle(), message_claiming(b'Z', 3, b""), b'Z', ProtocolErrorKind::InvalidLength),
+        (idle(), message_claiming(b'Z', u32::MAX, b""), b'Z', ProtocolErrorKind::InvalidLength),
+        (idle(), message_claiming(b'D', i32::MAX as u32, b""), b'D', ProtocolErrorKind::TooLong),
+        (idle(), message(b'Z', b"X"), b'Z', ProtocolErrorKind::Malformed),
+        (idle(), message(0, b""), 0, ProtocolErrorKind::Unknown),
+        // An answer that nobody asked for could else reach the next caller.
+        (idle(), row("7"), b'D', ProtocolErrorKind::Unexpected),
+        (idle(), ready(IDLE), b'Z', ProtocolErrorKind::Unexpected),
+        (idle(), error("22012"), b'E', ProtocolErrorKind::Unexpected),
+        (idle(), setting("client_encoding", "LATIN1"), b'S', ProtocolErrorKind::ClientEncoding),
+        (asked(), message(b'1', b"more"), b'1', ProtocolErrorKind::Malformed),
+        // It says that it has a value, and ends before it.
+        (asked(), [started(), message(b'D', &[0, 1, 0, 0])].concat(), b'D', ProtocolErrorKind::Malformed),
+        // Each of these has its place, and not here.
+        (asked(), bound(), b'2', ProtocolErrorKind::Unexpected),
+        (asked(), [parsed(), row("x")].concat(), b'D', ProtocolErrorKind::Unexpected),
+        (asked(), [started(), ready(IDLE)].concat(), b'Z', ProtocolErrorKind::Unexpected),
+        (asked(), row_behind_the_end, b'D', ProtocolErrorKind::Unexpected),
+    ] {
+        receive(&mut session, &bytes);
+        let fault = ConnectionError::Protocol(ProtocolError { tag, kind });
+        assert!(matches!(session.next_event(), Err(Error::Ended(error)) if error == fault), "{:?}", bytes);
+        assert_ended(session);
+    }
+}
+
+/// Any error at the login ends the session, also one that a pooler calls no `FATAL`.
+fn errors_at_the_login() {
+    let mut session = Session::new(Options::new("app"), [7; 15], 100).unwrap();
+    let lines = receive(&mut session, &error("08P01"));
+    assert_eq!(lines, ["failed 08P01 final", "ended: session ended"]);
+}

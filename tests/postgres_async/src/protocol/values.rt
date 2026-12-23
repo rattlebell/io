@@ -1,0 +1,174 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use rattlebell__postgres_async::config::Way;
+use rattlebell__postgres_async::copy_protocol::CopyMessage;
+use rattlebell__postgres_async::listening::{Listening, Patience, Silence};
+use rattlebell__postgres_async::session::{AfterError, Completion, Owed};
+use rattlebell__postgres_async::statements::{Plan, StatementCache};
+use rattlebell__postgres_async::{
+    Answer, Channel, ChannelError, ColumnError, DataType, Deadlines, Error, Heard, IsolationLevel, Notification,
+    OpenError, PoolLimits, PoolSettings, ResponseLimits, RootsSource, Row, ServerError, TlsMode, TransactionOptions,
+    UrlError, Value,
+};
+
+use super::samples::{column, server_error};
+use crate::lawful::holds_laws;
+
+pub fn run() {
+    lawful_settings();
+    lawful_events();
+    lawful_statements();
+    lawful_errors();
+    debug_without_data();
+    channels();
+    beginnings();
+    errors_of_the_server();
+}
+
+fn lawful_settings() {
+    let (short, long) = (Duration::ZERO, Duration::MAX);
+    let deadlines = |silence| Deadlines { connect: short, call: short, silence };
+    assert!(holds_laws(&deadlines(short), &deadlines(short), &deadlines(long)));
+    let limits = |result| ResponseLimits { message: 1, result };
+    assert!(holds_laws(&limits(1), &limits(1), &limits(2)));
+    let file = |path: &str| RootsSource::File(path.to_string());
+    assert!(holds_laws(&file("a"), &file("a"), &file("b")));
+    assert!(holds_laws(&TlsMode::Prefer, &TlsMode::default(), &TlsMode::Require));
+    assert!(holds_laws(&Way::Plain, &Way::Plain, &Way::Tls));
+    assert!(holds_laws(&IsolationLevel::ReadCommitted, &IsolationLevel::ReadCommitted, &IsolationLevel::Serializable));
+    let options = |is_read_only| TransactionOptions { isolation: None, is_read_only };
+    assert!(holds_laws(&options(false), &TransactionOptions::default(), &options(true)));
+    let settings = |check_after| PoolSettings { limits: PoolLimits::default(), check_after };
+    assert!(holds_laws(&settings(short), &settings(short), &settings(long)));
+    let channel = |name| Channel::new(name).unwrap();
+    assert!(holds_laws(&channel("a"), &channel("a"), &channel("b")));
+}
+
+fn lawful_events() {
+    let row = |value: &[u8]| Row::new(Arc::new(vec![column("it", DataType::TEXT)]), vec![Some(value.to_vec())]);
+    assert!(holds_laws(&row(b"a"), &row(b"a"), &row(b"b")));
+    let answer = |changed| Answer { rows: vec![row(b"a")], changed };
+    assert!(holds_laws(&answer(1), &answer(1), &answer(2)));
+    let notification = |process_id| Notification { channel: String::from("a"), payload: String::from("b"), process_id };
+    assert!(holds_laws(&notification(1), &notification(1), &notification(2)));
+    let heard = |process_id| Heard::Notification(notification(process_id));
+    assert!(holds_laws(&heard(1), &heard(1), &heard(2)));
+    assert!(holds_laws(&CopyMessage::AsksForData, &CopyMessage::AsksForData, &CopyMessage::Data(Vec::new())));
+    let completion = |is_rollback| Completion { changed: 0, is_rollback };
+    assert!(holds_laws(&completion(false), &Completion::default(), &completion(true)));
+    assert!(holds_laws(&Owed::Rollback, &Owed::Rollback, &Owed::Unlock { key: i64::MIN }));
+
+    let listening = || Listening::new(Duration::ZERO, Duration::ZERO);
+    let mut failed = listening();
+    failed.fail();
+    assert!(holds_laws(&listening(), &listening(), &failed));
+    let patience = |then| Patience { until: Duration::ZERO, then };
+    assert!(holds_laws(&patience(Silence::Ask), &patience(Silence::Ask), &patience(Silence::GiveUp)));
+    assert!(holds_laws(&Silence::Ask, &Silence::Ask, &Silence::GiveUp));
+}
+
+fn lawful_statements() {
+    let plan = |is_prepared| Plan { name: String::from("s1"), types: Vec::new(), is_prepared, columns: None };
+    assert!(holds_laws(&plan(false), &plan(false), &plan(true)));
+    let cache = |sql: &str| {
+        let mut cache = StatementCache::new(1);
+        cache.plan(sql, &[]);
+        cache
+    };
+    assert!(holds_laws(&cache("a"), &cache("a"), &cache("b")));
+}
+
+/// The text of a statement and the data of a COPY may hold values, so no `Debug` shows them.
+fn debug_without_data() {
+    let data = CopyMessage::Data(b"marker\t1\n".to_vec());
+    assert_eq!(format!("{:?}", data), "Data(9 bytes)");
+    let others = [CopyMessage::AsksForData, CopyMessage::SendsData, CopyMessage::Done];
+    assert_eq!(format!("{:?}", others), "[AsksForData, SendsData, Done]");
+
+    let mut cache = StatementCache::new(2);
+    let sql = "SELECT 'marker'";
+    let name = cache.plan(sql, &[Value::from("marker")]).name;
+    cache.describe(&name, &[column("it", DataType::TEXT)]);
+    for shown in [format!("{:?} {:#?}", cache, cache), format!("{:?}", cache.plan(sql, &[Value::from("marker")]))] {
+        assert!(shown.contains("s1") && !shown.contains("marker"), "{}", shown);
+    }
+}
+
+fn lawful_errors() {
+    assert!(holds_laws(&AfterError::GoesOn, &AfterError::GoesOn, &AfterError::MayRunAgain));
+    assert!(holds_laws(&AfterError::MayRunAgain, &AfterError::MayRunAgain, &AfterError::HasEnded));
+    assert!(holds_laws(&ColumnError::Missing, &ColumnError::Missing, &ColumnError::Null { column: 0 }));
+    assert!(holds_laws(&UrlError::Scheme, &UrlError::Scheme, &UrlError::NoUser));
+    assert!(holds_laws(&ChannelError::Empty, &ChannelError::Empty, &ChannelError::ZeroByte));
+    assert!(holds_laws(&server_error("23503"), &server_error("23503"), &server_error("23505")));
+}
+
+fn channels() {
+    // The server counts bytes, and the last sign here has two of them.
+    let longest = format!("{}\u{fc}", "a".repeat(61));
+    for (name, statement) in [
+        ("orders", "LISTEN \"orders\"".to_string()),
+        ("Or\"d;--", "LISTEN \"Or\"\"d;--\"".to_string()),
+        ("\"", "LISTEN \"\"\"\"".to_string()),
+        (longest.as_str(), format!("LISTEN \"{}\"", longest)),
+    ] {
+        let channel = Channel::new(name).unwrap();
+        assert_eq!((channel.as_str(), channel.listen_statement()), (name, statement));
+    }
+    assert_eq!(Channel::new(""), Err(ChannelError::Empty));
+    assert_eq!(Channel::new(&format!("a{}", longest)), Err(ChannelError::TooLong));
+    assert_eq!(Channel::new("a\0"), Err(ChannelError::ZeroByte));
+
+    let notification =
+        Notification { channel: String::from("orders"), payload: String::from("marker"), process_id: 7 };
+    assert_eq!(format!("{:?}", notification), "Notification { channel: \"orders\", process_id: 7, .. }");
+    assert!(!format!("{:?}", Heard::Notification(notification)).contains("marker"));
+}
+
+fn beginnings() {
+    for (isolation, is_read_only, statement) in [
+        (None, false, "BEGIN"),
+        (None, true, "BEGIN READ ONLY"),
+        (Some(IsolationLevel::ReadCommitted), false, "BEGIN ISOLATION LEVEL READ COMMITTED"),
+        (Some(IsolationLevel::RepeatableRead), true, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"),
+        (Some(IsolationLevel::Serializable), false, "BEGIN ISOLATION LEVEL SERIALIZABLE"),
+    ] {
+        assert_eq!(TransactionOptions { isolation, is_read_only }.begin_statement(), statement);
+    }
+}
+
+/// An error whose every text that may repeat a value holds the word `marker`.
+fn telling_error() -> ServerError {
+    let mut error = server_error("23505");
+    let marker = || Some(String::from("marker"));
+    error.diagnostic.message = String::from("marker");
+    error.diagnostic.detail = marker();
+    error.diagnostic.hint = marker();
+    error.diagnostic.context = marker();
+    error.diagnostic.internal_query = marker();
+    error.diagnostic.table = Some(String::from("item"));
+    error.diagnostic.constraint = Some(String::from("item\nkey"));
+    error.diagnostic.position = Some(8);
+    error
+}
+
+fn errors_of_the_server() {
+    let shown = "the server answered ERROR with the SQLSTATE 23505, constraint \"item\\nkey\", table \"item\", \
+                 at character 8 of the statement";
+    let error = telling_error();
+    assert_eq!(error.to_string(), shown);
+    assert_eq!(format!("{:?}", error), format!("ServerError({})", shown));
+    assert_eq!(server_error("42601").to_string(), "the server answered ERROR with the SQLSTATE 42601");
+
+    let error = Error::Server(telling_error());
+    let refused = OpenError::Refused(telling_error());
+    let nested = Error::from(OpenError::Refused(telling_error()));
+    for text in [
+        format!("{} {:?} {:#?}", error, error, error),
+        format!("{} {:?} {:#?}", refused, refused, refused),
+        format!("{} {:?} {:#?}", nested, nested, nested),
+    ] {
+        assert!(text.contains("23505") && !text.contains("marker"), "{}", text);
+    }
+}

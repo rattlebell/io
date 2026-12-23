@@ -1,0 +1,180 @@
+//! COPY in both directions, dropped while its data is on the way, and refused by the server in the middle of it.
+
+use beasync::Handle;
+use rattlebell__postgres_async::{Connection, CopyIn};
+
+use super::dropping::{begin, begin_within, UNDO_SAVEPOINT};
+use super::script::{answered, beside, connected, cut_off, drip, expect_own_answer, recover, Peer};
+use crate::harness::code_of;
+use crate::memory::ROOMY;
+use crate::messages::{
+    complete, copy_asks, copy_data, copy_done, copy_sends, done, error, notice, ready, refused, FAILED, IDLE, OPEN,
+};
+use crate::runtime::{poll_now, poll_once, run_on_runtime};
+
+const TO_SERVER: &str = "COPY item FROM STDIN";
+const FROM_SERVER: &str = "COPY item TO STDOUT";
+
+pub fn run() {
+    run_on_runtime(send_dropped);
+    run_on_runtime(copy_dropped_behind_its_data);
+    run_on_runtime(finish_dropped);
+    run_on_runtime(data_refused);
+    run_on_runtime(data_against_a_server_that_speaks);
+    run_on_runtime(next_dropped);
+    run_on_runtime(next_dropped_behind_an_error);
+    run_on_runtime(copy_out_refused_halfway);
+    run_on_runtime(several_copies_in_one_statement);
+    run_on_runtime(dropped_with_its_transaction);
+}
+
+async fn open<'a>(connection: &'a mut Connection, peer: &mut Peer) -> CopyIn<'a> {
+    answered(peer, connection.copy_in(TO_SERVER), &["Query COPY item FROM STDIN"], &copy_asks()).await.unwrap()
+}
+
+/// The bytes of a call that was dropped go out before those of the next one, whole and once.
+async fn send_dropped(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, 4).await;
+    let mut copy = open(&mut connection, &mut peer).await;
+    assert!(poll_once(copy.send(b"dropped")).await.is_none());
+    let sending = async {
+        copy.send(b"sent").await.unwrap();
+        copy.finish().await.unwrap()
+    };
+    let sent = ["CopyData dropped", "CopyData sent", "CopyDone"];
+    assert_eq!(answered(&mut peer, sending, &sent, &done("COPY 2", IDLE)).await, 2);
+}
+
+async fn copy_dropped_behind_its_data(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, 4).await;
+    let mut copy = open(&mut connection, &mut peer).await;
+    assert!(poll_once(copy.send(b"dropped")).await.is_none());
+    drop(copy);
+    let taking = async {
+        peer.answers(&["CopyData dropped", "CopyFail"], &refused("57014", IDLE)).await;
+        peer.answers(&["Query "], &ready(IDLE)).await;
+    };
+    beside(connection.ping(), taking).await.unwrap();
+}
+
+/// Once the end of the data went out, the server decides, and the word that there is none would come too late.
+async fn finish_dropped(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    let answer = done("COPY 1", IDLE);
+    for cut in 0..=answer.len() {
+        let copy = open(&mut connection, &mut peer).await;
+        cut_off(&mut peer, copy.finish(), &["CopyDone"], &answer[..cut]).await;
+        recover(&mut connection, &mut peer, &answer[cut..], None).await;
+    }
+}
+
+/// The server refuses the data while more of it is on the way. Each later call says so too, and sends nothing.
+async fn data_refused(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, 64).await;
+    let mut copy = open(&mut connection, &mut peer).await;
+    let data = [b'x'; 10_000];
+    let sending = async {
+        for _ in 0..2 {
+            assert_eq!(code_of(copy.send(&data).await), "22P04");
+        }
+        assert_eq!(code_of(copy.finish().await), "22P04");
+    };
+    beside(sending, peer.says(&refused("22P04", IDLE))).await;
+    // The message under way has to come to its end. The server passes over it and over the word that no data follows.
+    let hearing = async {
+        assert_eq!(peer.hear().await.len(), "CopyData ".len() + data.len());
+        peer.answers(&["CopyFail", "Query "], &ready(IDLE)).await;
+    };
+    beside(connection.ping(), hearing).await.unwrap();
+}
+
+/// A server may say something that needs no answer while the client sends, and wait until it is read.
+async fn data_against_a_server_that_speaks(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, 16).await;
+    let mut copy = open(&mut connection, &mut peer).await;
+    let data = [b'x'; 5000];
+    let sending = async {
+        copy.send(&data).await.unwrap();
+        copy.finish().await.unwrap()
+    };
+    let speaking = async {
+        for _ in 0..100 {
+            peer.says(&notice()).await;
+        }
+        assert_eq!(peer.hear().await.len(), "CopyData ".len() + data.len());
+        peer.answers(&["CopyDone"], &done("COPY 1", IDLE)).await;
+    };
+    assert_eq!(beside(sending, speaking).await, 1);
+}
+
+/// `CopyOut::next` is dropped behind each byte, and no byte of the data is lost.
+async fn next_dropped(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    let copying = connection.copy_out(FROM_SERVER);
+    let mut copy = answered(&mut peer, copying, &["Query COPY item TO STDOUT"], &copy_sends()).await.unwrap();
+    let data = [copy_data("one"), copy_data(""), copy_data("two"), copy_done()].concat();
+    let read = drip(&mut peer, &data, || poll_now(copy.next())).await;
+    let read: Vec<u8> = read.into_iter().flat_map(|next| next.unwrap().unwrap()).collect();
+    assert_eq!(read, b"onetwo");
+    peer.says(&done("COPY 2", IDLE)).await;
+    assert!(copy.next().await.unwrap().is_none());
+    drop(copy);
+    expect_own_answer(&mut connection, &mut peer).await;
+}
+
+/// `CopyOut::next` is dropped behind each byte of data that breaks off with an error, also while it waits for the
+/// server to be ready again. The error still comes, so the data before it does not pass for all of it.
+async fn next_dropped_behind_an_error(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    let copying = connection.copy_out(FROM_SERVER);
+    let mut copy = answered(&mut peer, copying, &["Query COPY item TO STDOUT"], &copy_sends()).await.unwrap();
+    let data = [copy_data("one"), error("22012")].concat();
+    let read = drip(&mut peer, &data, || poll_now(copy.next())).await;
+    let read: Vec<u8> = read.into_iter().flat_map(|next| next.unwrap().unwrap()).collect();
+    assert_eq!(read, b"one");
+    peer.says(&ready(IDLE)).await;
+    assert_eq!(code_of(copy.next().await), "22012");
+    assert!(copy.next().await.unwrap().is_none());
+    drop(copy);
+    expect_own_answer(&mut connection, &mut peer).await;
+}
+
+async fn copy_out_refused_halfway(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    let answer = [copy_sends(), copy_data("one"), refused("22012", IDLE)].concat();
+    let copying = connection.copy_out(FROM_SERVER);
+    let mut copy = answered(&mut peer, copying, &["Query COPY item TO STDOUT"], &answer).await.unwrap();
+    assert_eq!(copy.next().await.unwrap().unwrap(), b"one");
+    assert_eq!(code_of(copy.next().await), "22012");
+    assert!(copy.next().await.unwrap().is_none());
+    drop(copy);
+    expect_own_answer(&mut connection, &mut peer).await;
+}
+
+/// The caller has data for one COPY, so the server learns that there is none for the second.
+async fn several_copies_in_one_statement(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    let copy = open(&mut connection, &mut peer).await;
+    let asking = async {
+        peer.answers(&["CopyDone"], &[complete("COPY 0"), copy_asks()].concat()).await;
+        peer.answers(&["CopyFail"], &refused("57014", IDLE)).await;
+    };
+    assert_eq!(code_of(beside(copy.finish(), asking).await), "57014");
+    expect_own_answer(&mut connection, &mut peer).await;
+}
+
+/// The savepoint and the transaction go with the COPY in them before the server has asked for the data. Where it asks,
+/// the server takes no other message than the answer: PostgreSQL ends the session at a Query in its place. So the
+/// answer goes ahead, and at once, so that no server waits for data until the next call.
+async fn dropped_with_its_transaction(handle: Handle) {
+    let (mut connection, mut peer) = connected(&handle, ROOMY).await;
+    let mut transaction = begin(&mut connection, &mut peer).await;
+    let mut savepoint = begin_within(&mut transaction, &mut peer).await;
+    cut_off(&mut peer, savepoint.copy_in(TO_SERVER), &["Query COPY item FROM STDIN"], &[]).await;
+    drop(savepoint);
+    drop(transaction);
+    peer.hears(&["CopyFail", UNDO_SAVEPOINT, "Query ROLLBACK"]).await;
+    let undone = [complete("ROLLBACK"), done("RELEASE", OPEN), done("ROLLBACK", IDLE)].concat();
+    let rest = [copy_asks(), refused("57014", FAILED), undone].concat();
+    recover(&mut connection, &mut peer, &rest, None).await;
+}

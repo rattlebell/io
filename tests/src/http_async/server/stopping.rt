@@ -1,13 +1,13 @@
 //! How a server ends: the stop, the seats of its connections, and a listener or a socket that misbehaves.
 
-use std::future::{pending, ready, Future};
+use std::future::{pending, ready};
 use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use beasync::net::TcpStream;
 use beasync::sync::{channel, oneshot};
-use beasync::{race, yield_now, Either, Handle, Runtime};
+use beasync::{yield_now, Handle, Runtime};
 use rattlebell__http_async::protocol::Limits;
 use rattlebell__http_async::{
     serve, Aborted, Answer, Body, Deadlines, Headers, Incoming, Request, Response, Settings, Status,
@@ -19,7 +19,7 @@ use super::harness::{
 };
 use crate::http_server::{Listening, Running, Stream};
 use crate::memory::{pair, GreedySocket};
-use crate::runtime::{bind, run_on_runtime, within_patience};
+use crate::runtime::{bind, run_on_runtime, until_ready, within_patience};
 
 const UPGRADE: &[u8] = b"GET /upgrade HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n";
 
@@ -205,7 +205,7 @@ async fn dropped_server(handle: Handle) {
     let handler = with_state(work.clone(), hang);
     let serving = serve(&handle, patient_settings(), Listening(listener), handler, pending::<()>());
     // The race drops the server once the clients are ready.
-    let mut clients = until_ready(connecting, serving).await;
+    let mut clients = until_ready(serving, connecting).await;
     for _ in &clients {
         work.wait_for_drop(&handle).await;
     }
@@ -311,7 +311,7 @@ async fn passing_errors_of_the_listener(handle: Handle) {
         client.send(LAST_GET).await;
         client.read_to_end().await
     };
-    let answer = until_ready(asking, serving).await;
+    let answer = until_ready(serving, asking).await;
     assert!(answer.starts_with(b"HTTP/1.1 200 "));
 }
 
@@ -412,14 +412,6 @@ async fn answer(_request: Request<Incoming>) -> Response<Body> {
 /// Settings under which only the stop ends what waits.
 fn patient_settings() -> Settings {
     with_deadlines(far_deadlines())
-}
-
-/// The output of `client`, for which a server that does not end by itself runs beside it.
-async fn until_ready<F: Future>(client: F, serving: impl Future<Output = io::Result<()>>) -> F::Output {
-    match race(client, serving).await {
-        Either::First(output) => output,
-        Either::Second(outcome) => panic!("the server ended by itself: {:?}", outcome),
-    }
 }
 
 /// Connects until the kernel refuses it, which shows that the listener is closed.

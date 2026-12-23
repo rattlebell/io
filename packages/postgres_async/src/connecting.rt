@@ -1,0 +1,75 @@
+#![dialect(Rust)]
+
+//! The steps on the way to a connection behind the socket: the request for TLS, and the login. Which of them come, and
+//! in which order, is decided in `database`.
+
+use std::io;
+use std::net::SocketAddr;
+
+use beasync::Handle;
+use rattlebell__net_async::{write_all, Socket};
+use rattlebell__postgres::{read_tls_answer, ConnectionError, Options, TlsAnswer, TLS_REQUEST};
+use rattlebell__secure_random::array;
+use rattlebell__tls_async::MaybeTls;
+
+use crate::call_deadline::CallDeadline;
+use crate::config::Config;
+use crate::connection::Connection;
+use crate::dialing::Dialed;
+use crate::error::{Error, OpenError};
+use crate::session::Session;
+use crate::wire::Wire;
+
+/// Asks the server for TLS, which is the first thing on a socket. `TlsAnswer::Refused` leaves the socket as it was.
+#[unconfined]
+pub(crate) async fn ask_for_tls(socket: &Dialed) -> Result<TlsAnswer, OpenError> {
+    write_all(socket, &TLS_REQUEST).await.map_err(OpenError::Socket)?;
+    // The answer has one byte. What comes with it was sent without protection, so it has to be seen here.
+    let mut received = [0; 16];
+    let count = socket.read(&mut received).await.map_err(OpenError::Socket)?;
+    match read_tls_answer(&received[..count]).map_err(OpenError::TlsAnswer)? {
+        Some(answer) => Ok(answer),
+        None => Err(OpenError::Socket(io::Error::from(io::ErrorKind::UnexpectedEof))),
+    }
+}
+
+/// Logs in over a socket that is ready for it, which leads to `address`.
+#[unconfined]
+pub(crate) async fn log_in(
+    handle: &Handle,
+    socket: MaybeTls<Dialed>,
+    address: SocketAddr,
+    config: &Config,
+) -> Result<Connection, OpenError> {
+    let options = login_options(config, matches!(socket, MaybeTls::Tls(_)));
+    let nonce = array().map_err(OpenError::Random)?;
+    let session = Session::new(options, nonce, config.cached_statements).map_err(OpenError::Options)?;
+    let mut wire = Wire::new(socket, session);
+    let call_deadline = CallDeadline::new(handle, config.deadlines.call);
+    match wire.finish().await {
+        Ok(_) => Ok(Connection::new(wire, address, call_deadline, config.limits.result)),
+        Err(Error::Server(error)) => Err(OpenError::Refused(error)),
+        Err(Error::Socket(error)) => Err(OpenError::Socket(error)),
+        Err(Error::Ended(error)) => Err(OpenError::Ended(error)),
+        // The others belong to statements, and a login has none.
+        Err(_) => Err(OpenError::Ended(ConnectionError::Closed)),
+    }
+}
+
+/// What the login says. The password goes in clear text within TLS alone.
+fn login_options(config: &Config, is_encrypted: bool) -> Options {
+    let mut options = Options::new(&config.user).with_max_message_length(config.limits.message);
+    if let Some(database) = &config.database {
+        options = options.with_database(database);
+    }
+    if let Some(password) = &config.password {
+        options = options.with_password(password);
+    }
+    for (name, value) in &config.parameters {
+        options = options.with_parameter(name, value);
+    }
+    if is_encrypted && config.is_clear_text_password_allowed {
+        options = options.with_clear_text_password_allowed();
+    }
+    options
+}

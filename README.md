@@ -47,26 +47,29 @@ hold applies to it here. What a package takes from the registry is held, which r
 | Path                              | What it holds                                                                             |
 | --------------------------------- | ----------------------------------------------------------------------------------------- |
 | `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `CHANGELOG.md`, `src/`, `proofs/Lib.antt`    |
-| `tests`                           | `io_tests`, the one private test program of every package                                 |
-| `tests/src/<name>.rt`             | the checks of one package                                                                 |
+| `tests/<name>`                    | the private test program of one package                                                   |
+| `tests/src/<name>.rt`             | the checks of a package without one, in `io_tests`, the program they share                |
+| `tests/kit`                       | what the test programs share                                                              |
 | `examples/<name>`                 | a private program that shows a package at work                                            |
 | `proofs/Lib.antt`                 | the default tactic of the verified build, which each package carries a copy of            |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
 | `scripts/with-tls-peer.sh`        | runs the test program beside a TLS server of `openssl`, which `scripts/check.sh` does     |
 | `scripts/with-redis-peers.sh`     | runs it beside servers of Redis and Valkey in containers, which `scripts/check.sh` does   |
+| `scripts/with-postgres-peers.sh`  | runs it beside servers of PostgreSQL in containers, which `scripts/check.sh` does         |
 | `scripts/check-autobahn.sh`       | holds `websocket_async` against the Autobahn test suite, the same on a machine and in CI  |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI    |
+| `scripts/common.sh`, `peer.sh`    | what the scripts beside them share                                                        |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
 | `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI               |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                     |
 
 `tests/rattlebell.json` pins the Rattle toolchain of the whole repository, and `tests/rattlebell.lock` its integrity.
-`bell toolchain install <commit>` in `tests/`, and the same in each example, renews the pin.
+`bell toolchain install <commit>` in `tests/`, and the same in each other test program and each example, renews the pin.
 
 ## Checking it on your machine
 
 You need Node.js and pnpm in the versions of `.tool-versions`, and Docker on any machine that is not x86-64 Linux,
-since the compiler and the test program run in a container there.
+since the compiler and the test programs run in a container there.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -76,19 +79,23 @@ pnpm run check
 `pnpm-lock.yaml` holds the integrity of bell.
 
 `pnpm run check` is `scripts/check.sh`, whose header says what it holds. bell runs no `#[test]` functions, so the tests
-are a program: the first failed assertion ends it. It opens sockets on the loopback interface alone.
+are programs: the first failed assertion ends one. They open sockets on the loopback interface alone.
 
-On x86-64 Linux the test program also talks to the TLS server of the `openssl` on your machine, 1.1.1 or newer, which
-`scripts/with-tls-peer.sh` starts and ends. Where there is none, and in the container, it says that it left that server
-out.
+On x86-64 Linux the tests also talk to the TLS server of the `openssl` on your machine, 1.1.1 or newer, which
+`scripts/with-tls-peer.sh` starts and ends. Where there is none, and in the container, they say that they left that
+server out.
 
-It also talks to servers of Redis and Valkey, which CI brings as containers and a machine only where you start them and
-name them. The names are yours to pick, and the check writes keys that begin with `redis_async`:
+They also talk to servers of Redis, Valkey, and PostgreSQL, which CI brings as containers and a machine only where you
+start them and name them. The names are yours to pick. The check writes keys that begin with `redis_async`, and leaves
+nothing in the databases of PostgreSQL:
 
 ```sh
 docker run --detach --name io-redis --publish 127.0.0.1::6379 --publish 127.0.0.1::6380 redis:8
 docker run --detach --name io-valkey --publish 127.0.0.1::6379 --publish 127.0.0.1::6380 valkey/valkey:9
-REDIS_PEER_CONTAINERS="io-redis io-valkey" pnpm run check
+docker run --detach --name io-postgres --publish 127.0.0.1::5432 --env POSTGRES_PASSWORD=secret postgres:19
+docker run --detach --name io-postgres-tls --publish 127.0.0.1::5432 --env POSTGRES_PASSWORD=secret postgres:19
+REDIS_PEER_CONTAINERS="io-redis io-valkey" POSTGRES_PEER_CONTAINERS=io-postgres \
+  POSTGRES_TLS_PEER_CONTAINERS=io-postgres-tls pnpm run check
 ```
 
 Both sides of `websocket_async` are held against the Autobahn test suite, which plays the cases of RFC 6455. That needs
@@ -106,9 +113,9 @@ scripts/check-verified-build.sh
 
 The header of the script says what it runs. It needs Docker on an x86-64 machine with AVX2, and fetches the toolchain
 and its proof kit, about 450 MB, on each run; [Checking](https://rattlebell.com/docs/checking) says what the build costs
-the machine. The proof of the test program takes more than 16 GB of memory, so a machine of that size needs swap, as the
-job of CI adds; without it the test program ends as undecided. On another machine, the run of CI on your pull request
-gives the verdict.
+the machine. The proof of `io_tests` takes more than 16 GB of memory, so a machine of that size needs swap, as the job
+of CI adds; without it the program ends as undecided. On another machine, the run of CI on your pull request gives the
+verdict.
 
 ## Releasing a package
 

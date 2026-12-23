@@ -1,0 +1,81 @@
+//! The request to cancel, which goes to the server that runs the statement, as well protected as the connection itself.
+
+use beasync::{join, Handle};
+use rattlebell__postgres_async::{OpenError, TlsMode};
+
+use super::login::{config, greeted_within_tls, within_tls};
+use super::script::{beside, expect_own_answer, plain_config, Host, Reach, END};
+use crate::memory::ROOMY;
+use crate::messages::KEY;
+use crate::runtime::{run_on_runtime, short_deadline, until_ready};
+
+pub fn run() {
+    run_on_runtime(over_a_connection_of_its_own);
+    run_on_runtime(within_tls_as_the_connection);
+    run_on_runtime(server_out_of_reach);
+}
+
+fn cancel_line() -> String {
+    format!("Cancel {:?}", KEY)
+}
+
+async fn over_a_connection_of_its_own(handle: Handle) {
+    // A name that may have two addresses, of which the server answers at the one of IPv4.
+    let mut config = plain_config();
+    config.host = String::from("localhost");
+    config.address = None;
+    config.port = 6543;
+    let host = Host::new(&handle, ROOMY, config);
+    let (mut connection, mut peer) = host.connected().await;
+    let request = connection.cancel_request().unwrap();
+
+    let mut cancelling = Box::pin(host.database.cancel(&request));
+    let taking = async {
+        let mut other = host.dialled().await;
+        other.hears(&[cancel_line()]).await;
+        other
+    };
+    // It is not ready before the server has passed the request on, which it shows by the end of the connection.
+    let other = until_ready(&mut cancelling, taking).await;
+    assert_eq!(other.address, peer.address);
+    drop(other);
+    cancelling.await.unwrap();
+    assert!(host.is_left_alone());
+    // The connection itself hears nothing of it.
+    expect_own_answer(&mut connection, &mut peer).await;
+}
+
+async fn within_tls_as_the_connection(handle: Handle) {
+    let host = Host::new(&handle, ROOMY, config(TlsMode::Prefer));
+    let (connection, _peer) = join(host.database.connect(), greeted_within_tls(&host)).await;
+    let request = connection.unwrap().cancel_request().unwrap();
+    let taking = async { within_tls(&host).await.hears(&[cancel_line()]).await };
+    beside(host.database.cancel(&request), taking).await.unwrap();
+
+    // The key does not go out in the clear, whatever the mode says of a connection.
+    let refusing = async {
+        let mut other = host.dialled().await;
+        other.answers(&["TlsRequest"], b"N").await;
+        other.hears(&[END]).await;
+    };
+    let cancelled = beside(host.database.cancel(&request), refusing).await;
+    assert!(matches!(cancelled, Err(OpenError::NoTls)));
+    assert!(host.is_left_alone());
+}
+
+async fn server_out_of_reach(handle: Handle) {
+    let mut config = plain_config();
+    config.deadlines.connect = short_deadline();
+    let host = Host::new(&handle, ROOMY, config);
+    let (connection, _peer) = host.connected().await;
+    let request = connection.cancel_request().unwrap();
+    // One that takes the request and does not end the connection, and one that is not there at all.
+    let taking = async {
+        let mut other = host.dialled().await;
+        other.hears(&[cancel_line(), END.to_string()]).await;
+    };
+    let cancelled = beside(host.database.cancel(&request), taking).await;
+    assert!(matches!(cancelled, Err(OpenError::TimedOut)));
+    host.set_reach(Reach::Refused);
+    assert!(matches!(host.database.cancel(&request).await, Err(OpenError::Unreachable(_))));
+}

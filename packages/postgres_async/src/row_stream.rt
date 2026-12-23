@@ -1,0 +1,72 @@
+#![dialect(Rust)]
+
+use rattlebell__postgres::Value;
+
+use crate::connection::Connection;
+use crate::error::Error;
+use crate::row::Row;
+use crate::session::{Sequence, SessionEvent, Statement};
+use crate::wire::AnswerProgress;
+
+/// The rows of a statement, read one at a time. The server sends them a portion at a time and waits between two, so an
+/// answer of any size takes the memory of one portion at most.
+///
+/// Dropped before its end, it leaves the rows it did not read to the next call on the connection, which drops them:
+/// those of the portion that was under way.
+pub struct RowStream<'a> {
+    connection: &'a mut Connection,
+    portion: u32,
+    progress: AnswerProgress,
+}
+
+impl Connection {
+    /// Runs one statement and gives its rows as a stream, `portion` of them for each request to the server; 0 counts as
+    /// 1. `parameters` are those of `query`.
+    ///
+    /// The statement has ended, and what it changed is done, once the stream gives its `None` with no error of the
+    /// server before it.
+    #[unconfined]
+    pub async fn stream(
+        &mut self,
+        sql: &str,
+        parameters: &[Value],
+        portion: u32,
+    ) -> Result<RowStream<'_>, Error> {
+        let portion = portion.max(1);
+        let sequence = Sequence::Portion { statement: Statement { sql, parameters }, max_rows: portion };
+        // It stands before the statement is sent, so a call that is dropped leaves none open at the server.
+        let stream = RowStream { connection: self, portion, progress: AnswerProgress::UnderWay };
+        stream.connection.call_deadline().hold(stream.connection.wire.start(sequence)).await?;
+        Ok(stream)
+    }
+}
+
+impl RowStream<'_> {
+    /// The next row, or `None` at the end. An error of the server ends the stream too: it comes once, and `None` behind
+    /// it. A call that is dropped before it is ready loses neither a row nor that error.
+    #[unconfined]
+    pub async fn next(&mut self) -> Result<Option<Row>, Error> {
+        self.connection.call_deadline().hold(self.read_row()).await
+    }
+
+    #[unconfined]
+    async fn read_row(&mut self) -> Result<Option<Row>, Error> {
+        let wire = &mut self.connection.wire;
+        while let Some(event) = self.progress.next(wire).await? {
+            match event {
+                SessionEvent::Row(row) => return Ok(Some(row)),
+                SessionEvent::Suspended => wire.session.resume(self.portion)?,
+                SessionEvent::Complete(_) => wire.session.sync()?,
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for RowStream<'_> {
+    #[unconfined]
+    fn drop(&mut self) {
+        self.connection.wire.abandon(None);
+    }
+}

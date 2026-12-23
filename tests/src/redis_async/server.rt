@@ -17,11 +17,8 @@ use rattlebell__tls_async::pem::parse_roots;
 use rattlebell__tls_async::ClientConfig;
 
 use super::certificates::ROOT;
-use crate::memory::{pair, MemorySocket};
+use crate::memory::{pair, MemorySocket, ROOMY};
 use crate::runtime::{read_more, within_patience};
-
-/// How many bytes lie on the way of a connection, unless the test says less.
-const ROOMY: usize = 1 << 16;
 
 /// What the server says to `HELLO 3`.
 pub const WELCOME: &str = "%2\r\n+server\r\n+redis\r\n+proto\r\n:3\r\n";

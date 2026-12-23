@@ -1,0 +1,39 @@
+#![dialect(Rust)]
+
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+/// What a transaction sees of those that run beside it. `READ UNCOMMITTED` is missing, since the server treats it as
+/// `READ COMMITTED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IsolationLevel {
+    /// Each statement sees what was committed before it.
+    ReadCommitted,
+    /// Every statement sees what was committed before the first one. A change that meets another one fails with
+    /// `SqlState::SERIALIZATION_FAILURE`, and the whole transaction may pass when it runs again.
+    RepeatableRead,
+    /// As if the transactions ran one after another. Each of them may fail as above.
+    Serializable,
+}
+
+/// How a transaction begins. The default takes both from the settings of the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct TransactionOptions {
+    /// The isolation level, or `None` for `default_transaction_isolation` of the session.
+    pub isolation: Option<IsolationLevel>,
+    /// Whether the server refuses each statement that writes. `false` leaves it to `default_transaction_read_only`.
+    pub is_read_only: bool,
+}
+
+impl TransactionOptions {
+    /// The statement that begins such a transaction.
+    pub fn begin_statement(&self) -> String {
+        let isolation = match self.isolation {
+            None => "",
+            Some(IsolationLevel::ReadCommitted) => " ISOLATION LEVEL READ COMMITTED",
+            Some(IsolationLevel::RepeatableRead) => " ISOLATION LEVEL REPEATABLE READ",
+            Some(IsolationLevel::Serializable) => " ISOLATION LEVEL SERIALIZABLE",
+        };
+        let access = if self.is_read_only { " READ ONLY" } else { "" };
+        format!("BEGIN{}{}", isolation, access)
+    }
+}

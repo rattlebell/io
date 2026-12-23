@@ -1,0 +1,149 @@
+use rattlebell__postgres_async::copy_protocol::{write_data, write_done, write_failure, CopyMessage, CopyProtocol};
+
+use crate::messages::{
+    complete, copy_asks, copy_data, copy_done, copy_sends, message, message_claiming, notice, ready, IDLE,
+};
+
+/// The most bytes of data in one message to the server.
+const DATA_MAX: usize = 65_536;
+
+pub fn run() {
+    every_cut();
+    only_when_asked_for();
+    pieces_of_data();
+    hostile_lengths();
+    data_to_the_server();
+    ends_to_the_server();
+}
+
+/// What the machine gets of `pieces`, and what of a COPY came out of them, its data joined.
+fn read(pieces: &[&[u8]], is_expected: bool) -> (Vec<u8>, Vec<CopyMessage>) {
+    let mut protocol = CopyProtocol::new();
+    if is_expected {
+        protocol.expect();
+    }
+    let mut passed = Vec::new();
+    let mut messages = Vec::new();
+    for piece in pieces {
+        passed.extend(protocol.receive(piece));
+        while let Some(next) = protocol.next_message() {
+            match (messages.last_mut(), next) {
+                (Some(CopyMessage::Data(data)), CopyMessage::Data(more)) => data.extend(more),
+                (_, next) => messages.push(next),
+            }
+        }
+    }
+    (passed, messages)
+}
+
+fn every_cut() {
+    let stream = [
+        notice(),
+        copy_sends(),
+        copy_data("1\n"),
+        copy_data(""),
+        notice(),
+        // Data that looks like the head of a message.
+        copy_data("d\0\0\0\x04"),
+        copy_done(),
+        complete("COPY 2"),
+        copy_asks(),
+        copy_done(),
+        ready(IDLE),
+    ]
+    .concat();
+    let passed = [notice(), notice(), complete("COPY 2"), ready(IDLE)].concat();
+    let messages = vec![
+        CopyMessage::SendsData,
+        CopyMessage::Data(b"1\nd\0\0\0\x04".to_vec()),
+        CopyMessage::Done,
+        CopyMessage::AsksForData,
+        CopyMessage::Done,
+    ];
+    for first in 0..=stream.len() {
+        for second in first..=stream.len() {
+            let pieces = [&stream[..first], &stream[first..second], &stream[second..]];
+            assert_eq!(read(&pieces, true), (passed.clone(), messages.clone()), "cut at {} and {}", first, second);
+        }
+    }
+    let bytes: Vec<&[u8]> = stream.chunks(1).collect();
+    assert_eq!(read(&bytes, true), (passed, messages));
+}
+
+/// Without a COPY all goes on to the machine, which ends the connection at it.
+fn only_when_asked_for() {
+    for tag in [b'G', b'H', b'd', b'c', b'W', 0, 0xff] {
+        let bytes = message(tag, &[0, 0, 0]);
+        assert_eq!(read(&[&bytes], false), (bytes.clone(), vec![]));
+    }
+    // A COPY in both directions belongs to a replication, which nobody asked for.
+    let both = message(b'W', &[0, 0, 0]);
+    assert_eq!(read(&[&both], true), (both.clone(), vec![]));
+
+    // The `Ready` behind the statement is the end of what was asked for.
+    let bytes = [ready(IDLE), copy_asks()].concat();
+    assert_eq!(read(&[&bytes], true), (bytes.clone(), vec![]));
+}
+
+fn pieces_of_data() {
+    let mut protocol = CopyProtocol::new();
+    protocol.expect();
+    let bytes = copy_data("abcdef");
+    // What came is given at once, and not only with the end of its message.
+    assert!(protocol.receive(&bytes[..7]).is_empty());
+    assert_eq!(protocol.next_message(), Some(CopyMessage::Data(b"ab".to_vec())));
+    assert_eq!(protocol.next_message(), None);
+    protocol.receive(&bytes[7..]);
+    assert_eq!(protocol.next_message(), Some(CopyMessage::Data(b"cdef".to_vec())));
+    protocol.receive(&copy_data(""));
+    assert_eq!(protocol.next_message(), None);
+}
+
+fn hostile_lengths() {
+    for is_expected in [false, true] {
+        for tag in [b'G', b'H', b'd', b'c', b'Z'] {
+            // A length that does not count itself is for the machine to refuse.
+            for length in 0..4 {
+                let bytes = message_claiming(tag, length, b"");
+                assert_eq!(read(&[&bytes], is_expected), (bytes.clone(), vec![]));
+            }
+        }
+        let endless = message_claiming(b'Z', u32::MAX, b"IIII");
+        assert_eq!(read(&[&endless], is_expected), (endless.clone(), vec![]));
+    }
+    let endless = message_claiming(b'd', u32::MAX, b"abcd");
+    assert_eq!(read(&[&endless], true), (vec![], vec![CopyMessage::Data(b"abcd".to_vec())]));
+    let endless = message_claiming(b'H', u32::MAX, &copy_done());
+    assert_eq!(read(&[&endless], true), (vec![], vec![CopyMessage::SendsData]));
+}
+
+fn data_to_the_server() {
+    let data: Vec<u8> = (0..DATA_MAX * 2 + 1).map(|index| (index % 251) as u8).collect();
+    for (length, count) in [
+        (0, 0),
+        (1, 1),
+        (DATA_MAX - 1, 1),
+        (DATA_MAX, 1),
+        (DATA_MAX + 1, 2),
+        (DATA_MAX * 2, 2),
+        (DATA_MAX * 2 + 1, 3),
+    ] {
+        let data = &data[..length];
+        // It goes behind what waits already.
+        let mut output = b"before".to_vec();
+        write_data(data, &mut output);
+        let pieces: Vec<Vec<u8>> = data.chunks(DATA_MAX).map(|piece| message(b'd', piece)).collect();
+        assert_eq!(pieces.len(), count);
+        assert!(output == [b"before".to_vec(), pieces.concat()].concat(), "{} bytes", length);
+    }
+}
+
+fn ends_to_the_server() {
+    let mut output = Vec::new();
+    write_done(&mut output);
+    assert_eq!(output, message(b'c', b""));
+    output.clear();
+    write_failure(&mut output);
+    // The reason is one text, which its zero byte ends.
+    assert_eq!(output, message(b'f', b"the client gave the copy up\0"));
+}

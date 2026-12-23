@@ -7,8 +7,8 @@
 //!
 //! `KEY` is public with this file and signs for tests alone, so nothing may ever trust `ROOT` but a test.
 //!
-//! `scripts/with-tls-peer.sh` takes the texts out of this file: each constant starts at `pub const <NAME>:` and ends at
-//! a line of `";`, with the lines of the PEM text between them.
+//! `scripts/peer.sh` takes the texts out of this file: each constant starts at `pub const <NAME>:` and ends at a line
+//! of `";`, with the lines of the PEM text between them.
 
 /// The root of `SERVER` and `EXPIRED`.
 pub const ROOT: &str = "\

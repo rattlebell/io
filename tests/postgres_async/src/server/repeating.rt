@@ -1,0 +1,112 @@
+//! Prepared statements that the server does not hold any more. The call runs once more, and no more often than that.
+//! Where nothing may run once more is decided without IO, in `protocol/session`.
+
+use beasync::Handle;
+use rattlebell__postgres_async::Connection;
+
+use super::script::{answered, beside, cut_off, plain_config, Host, Peer};
+use crate::harness::{ask, code_of};
+use crate::memory::ROOMY;
+use crate::messages::{
+    bound, closed, complete, described, error, first_answer, ready, refused, row, row_and_end, FORGOTTEN, IDLE,
+};
+use crate::requests::{first_use, in_one_go, later_use};
+use crate::runtime::run_on_runtime;
+
+const SQL: &str = "SELECT * FROM item";
+
+pub fn run() {
+    run_on_runtime(once_more);
+    run_on_runtime(stream_once_more);
+    run_on_runtime(never_twice);
+    run_on_runtime(never_for_another_error);
+    run_on_runtime(dropped_before_it_runs_once_more);
+}
+
+/// A connection that keeps its statements, and has prepared `SQL` as `s1`.
+async fn prepared(handle: &Handle) -> (Connection, Peer) {
+    let mut config = plain_config();
+    config.cached_statements = 10;
+    let (mut connection, mut peer) = Host::new(handle, ROOMY, config).connected().await;
+    let asking = ask(&mut connection, SQL);
+    assert_eq!(answered(&mut peer, asking, &first_use("s1", SQL), &first_answer("first")).await, "first");
+    (connection, peer)
+}
+
+/// The server hears `SQL` prepared as `name`, behind the end of the statements `gone`, and answers `anew`.
+async fn hear_anew(peer: &mut Peer, gone: &[&str], name: &str) {
+    let answer = [closed().repeat(gone.len()), first_answer("anew")].concat();
+    peer.answers(&in_one_go(gone, &[first_use(name, SQL)]), &answer).await;
+}
+
+/// Asks for `SQL` where the server holds it as `name`.
+async fn expect_later_use(connection: &mut Connection, peer: &mut Peer, name: &str) {
+    let answer = [bound(), row_and_end("later", IDLE)].concat();
+    assert_eq!(answered(peer, ask(connection, SQL), &later_use(name), &answer).await, "later");
+}
+
+async fn once_more(handle: Handle) {
+    let (mut connection, mut peer) = prepared(&handle).await;
+    let answering = async {
+        peer.answers(&later_use("s1"), &refused(FORGOTTEN, IDLE)).await;
+        hear_anew(&mut peer, &["s1"], "s2").await;
+    };
+    assert_eq!(beside(ask(&mut connection, SQL), answering).await, "anew");
+    expect_later_use(&mut connection, &mut peer, "s2").await;
+}
+
+async fn stream_once_more(handle: Handle) {
+    let (mut connection, mut peer) = prepared(&handle).await;
+    let answering = async {
+        peer.answers(&["Bind s1 as binary", "Execute 5", "Flush"], &error(FORGOTTEN)).await;
+        // The server passes over all else up to the end of the sequence.
+        peer.answers(&["Sync"], &ready(IDLE)).await;
+        let anew = ["Close s1", &format!("Parse s2 {}", SQL), "Describe s2", "Bind s2", "Execute 5", "Flush"];
+        let answer = [closed(), described(), bound(), row("anew"), complete("SELECT 1")].concat();
+        peer.answers(&anew, &answer).await;
+        peer.answers(&["Sync"], &ready(IDLE)).await;
+    };
+    let reading = async {
+        let mut stream = connection.stream(SQL, &[], 5).await.unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap().get_at::<String>(0).unwrap(), "anew");
+        assert!(stream.next().await.unwrap().is_none());
+    };
+    beside(reading, answering).await;
+}
+
+/// A server that forgets each statement at once, such as a pooler between two sessions.
+async fn never_twice(handle: Handle) {
+    let (mut connection, mut peer) = prepared(&handle).await;
+    let answering = async {
+        peer.answers(&later_use("s1"), &refused(FORGOTTEN, IDLE)).await;
+        let answer = [closed(), described(), refused(FORGOTTEN, IDLE)].concat();
+        peer.answers(&in_one_go(&["s1"], &[first_use("s2", SQL)]), &answer).await;
+    };
+    assert_eq!(code_of(beside(connection.query(SQL, &[]), answering).await), FORGOTTEN);
+    // The next call begins anew.
+    assert_eq!(beside(ask(&mut connection, SQL), hear_anew(&mut peer, &["s2"], "s3")).await, "anew");
+}
+
+async fn never_for_another_error(handle: Handle) {
+    let (mut connection, mut peer) = prepared(&handle).await;
+    // The second comes from the run of the statement, which may have done something by then.
+    for (answer, code) in
+        [(refused("57014", IDLE), "57014"), ([bound(), refused(FORGOTTEN, IDLE)].concat(), FORGOTTEN)]
+    {
+        let rows = answered(&mut peer, connection.query(SQL, &[]), &later_use("s1"), &answer).await;
+        assert_eq!(code_of(rows), code);
+        expect_later_use(&mut connection, &mut peer, "s1").await;
+    }
+}
+
+/// The caller is gone before the server has refused the first run, so there is no second one. The next call knows of
+/// the refusal all the same.
+async fn dropped_before_it_runs_once_more(handle: Handle) {
+    let refusal = refused(FORGOTTEN, IDLE);
+    for cut in 0..refusal.len() {
+        let (mut connection, mut peer) = prepared(&handle).await;
+        cut_off(&mut peer, connection.query(SQL, &[]), &later_use("s1"), &refusal[..cut]).await;
+        peer.says(&refusal[cut..]).await;
+        assert_eq!(beside(ask(&mut connection, SQL), hear_anew(&mut peer, &["s1"], "s2")).await, "anew");
+    }
+}

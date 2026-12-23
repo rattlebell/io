@@ -1,23 +1,20 @@
 #![dialect(Rust)]
 
-//! The test program of the repository: one module per package, each with a `run` that panics at
-//! its first failed check. Exit 0 means every package passed.
+//! The test program of the packages that have none of their own: one module per package, each with a
+//! `run` that panics at its first failed check. Exit 0 means every package passed.
 
-mod certificates;
 mod http_async;
 mod http_client_async;
 mod http_server;
-mod lawful;
-mod memory;
 mod net_async;
 mod peer;
 mod pool_async;
 mod redis_async;
-mod runtime;
 mod secure_random;
 mod tls_async;
-mod tls_server;
 mod websocket_async;
+
+use io_test_kit::{certificates, lawful, memory, runtime, tls_server};
 
 fn main() {
     http_async::run();

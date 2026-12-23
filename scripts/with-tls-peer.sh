@@ -3,18 +3,14 @@
 #
 # The server listens on a port of the loopback interface that the system picks, and the command finds the port in
 # TLS_PEER_PORT. It answers each request with its status page, has the certificate EXPIRED of
-# tests/src/certificates.rt for expired.example, and SERVER for every other name. It ends with the command, whose exit
-# status is the one of this script.
+# tests/kit/src/certificates.rt for expired.example, and SERVER for every other name. It ends with the command, whose
+# exit status is the one of this script.
 #
 # Without OpenSSL 1.1.1 or newer the command runs alone and TLS_PEER_PORT is not set. LibreSSL, the openssl of macOS,
 # counts as that: its s_server takes no address to listen on, so it would stand open to the network. A server that does
 # not start although OpenSSL is there is a failure.
 set -eu
-
-# Without the CDPATH of the caller, under which cd may find another folder and print it.
-root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-certificates="$root/tests/src/certificates.rt"
-. "$root/scripts/peer.sh"
+. "$(dirname "$0")/peer.sh"
 
 [ "$#" -gt 0 ] || fail "usage: scripts/with-tls-peer.sh <command> [<argument>...]"
 
@@ -37,9 +33,8 @@ fi
 
 set_up
 
-# openssl skips the two lines of Rattle around each text.
 for name in SERVER EXPIRED KEY; do
-  sed -n "/^pub const $name:/,/^\";/p" "$certificates" >"$folder/$name.pem"
+  print_pem "$root/tests/kit/src/certificates.rt" "$name" >"$folder/$name.pem"
 done
 
 openssl s_server -accept 127.0.0.1:0 -tls1_3 -www -cert "$folder/SERVER.pem" -key "$folder/KEY.pem" \

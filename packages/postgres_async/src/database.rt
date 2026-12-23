@@ -1,0 +1,193 @@
+#![dialect(Rust)]
+
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use beasync::sync::Mutex;
+use beasync::time::timeout;
+use beasync::Handle;
+use rattlebell__net_async::{self as net_async, connect_any, write_all, ConnectError, Connector, Socket};
+use rattlebell__postgres::TlsAnswer;
+use rattlebell__tls_async::{
+    self as tls_async, read_roots, read_system_roots, ClientConfig, HandshakeError, MaybeTls, RootsError, ServerName,
+    TrustAnchor,
+};
+
+use crate::config::{choose_failure, Config, RootsSource, Way};
+use crate::connecting::{ask_for_tls, log_in};
+use crate::connection::{CancelRequest, Connection};
+use crate::dialing::{Dialed, Dialer};
+use crate::error::OpenError;
+
+/// One server and one login, the source of connections, pools, and subscriptions. A clone is cheap and names the same.
+///
+/// It holds the password, so it has no `Debug`, no comparison, and no `Hash`.
+#[derive(Clone)]
+pub struct Database {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    handle: Handle,
+    dialer: Dialer,
+    config: Config,
+    /// The roots, once a first handshake needed them.
+    tls: Mutex<Option<ClientConfig>>,
+}
+
+impl Database {
+    /// The server of `config`, reached through `connector`, such as one that `beasync_connector!` of
+    /// `rattlebell__net_async` declares. It connects to nothing yet.
+    ///
+    /// Every deadline runs on the runtime of `handle`, which has to outlive the use of what comes from here.
+    #[unconfined]
+    pub fn new<C: Connector>(handle: &Handle, connector: C, config: Config) -> Database {
+        let dialer = Dialer::new(connector);
+        Database { inner: Arc::new(Inner { handle: handle.clone(), dialer, config, tls: Mutex::new(None) }) }
+    }
+
+    /// Opens a connection and logs in, within `Deadlines::connect`. A call that is dropped before it is ready leaves no
+    /// connection behind.
+    #[unconfined]
+    pub async fn connect(&self) -> Result<Connection, OpenError> {
+        self.within_deadline(self.connect_either_way()).await
+    }
+
+    /// Asks the server to cancel what the connection of `request` runs, whose call then ends with
+    /// `SqlState::QUERY_CANCELED`. It goes over a connection of its own, within TLS if the other one has it, to the
+    /// address the other one reached, all within `Deadlines::connect`.
+    ///
+    /// The server does not tell whether it found something to cancel. It is ready once the server took the request, so
+    /// it reaches no statement that is sent later.
+    #[unconfined]
+    pub async fn cancel(&self, request: &CancelRequest) -> Result<(), OpenError> {
+        self.within_deadline(self.send_cancel(request)).await
+    }
+
+    pub(crate) fn handle(&self) -> &Handle {
+        &self.inner.handle
+    }
+
+    pub(crate) fn config(&self) -> &Config {
+        &self.inner.config
+    }
+
+    #[unconfined]
+    async fn within_deadline<T, F>(&self, work: F) -> Result<T, OpenError>
+    where
+        F: Future<Output = Result<T, OpenError>>,
+    {
+        match timeout(self.handle(), self.config().deadlines.connect, work).await {
+            Ok(result) => result,
+            Err(_) => Err(OpenError::TimedOut),
+        }
+    }
+
+    #[unconfined]
+    async fn connect_either_way(&self) -> Result<Connection, OpenError> {
+        let mode = self.config().tls_mode;
+        let (failed, first) = match self.connect_by(mode.first_way()).await {
+            Ok(connection) => return Ok(connection),
+            Err(failure) => failure,
+        };
+        match mode.second_way(failed, &first) {
+            None => Err(first),
+            Some(way) => self.connect_by(way).await.map_err(|(_, second)| choose_failure(first, second)),
+        }
+    }
+
+    /// Makes one attempt, which begins on `way`. A failure comes with the way on which the attempt stood then.
+    #[unconfined]
+    async fn connect_by(&self, way: Way) -> Result<Connection, (Way, OpenError)> {
+        let (socket, address) = self.open_socket(way).await.map_err(|failure| (way, failure))?;
+        let way = if matches!(socket, MaybeTls::Tls(_)) { Way::Tls } else { Way::Plain };
+        let login = log_in(self.handle(), socket, address, self.config());
+        login.await.map_err(|failure| (way, failure))
+    }
+
+    /// Opens a socket that is ready for the login, and gives the address it leads to. Where the server has no TLS, it
+    /// is a plain one if the mode allows that.
+    #[unconfined]
+    async fn open_socket(&self, way: Way) -> Result<(MaybeTls<Dialed>, SocketAddr), OpenError> {
+        let Inner { handle, dialer, config, .. } = &*self.inner;
+        let host = config.address.map_or_else(|| config.host.clone(), |address| address.to_string());
+        // It gets the whole deadline too, by which it spreads its attempts, so it may be the one to end first.
+        let dialing = net_async::connect(handle, dialer, &host, config.port, config.deadlines.connect);
+        let socket = dialing.await.map_err(|error| match error {
+            ConnectError::TimedOut => OpenError::TimedOut,
+            error => OpenError::Unreachable(error),
+        })?;
+        let address = socket.address;
+        let is_plain_enough = config.tls_mode.second_way(Way::Tls, &OpenError::NoTls) == Some(Way::Plain);
+        let socket = match way {
+            Way::Plain => MaybeTls::Plain(socket),
+            Way::Tls => match ask_for_tls(&socket).await? {
+                TlsAnswer::Accepted => self.shake_hands(socket).await?,
+                TlsAnswer::Refused if is_plain_enough => MaybeTls::Plain(socket),
+                TlsAnswer::Refused => return Err(OpenError::NoTls),
+            },
+        };
+        Ok((socket, address))
+    }
+
+    #[unconfined]
+    async fn send_cancel(&self, request: &CancelRequest) -> Result<(), OpenError> {
+        let socket = connect_any(self.handle(), &self.inner.dialer, vec![request.address])
+            .await
+            .map_err(|failures| OpenError::Unreachable(ConnectError::Refused(failures)))?;
+        let socket = if !request.is_encrypted {
+            MaybeTls::Plain(socket)
+        } else if ask_for_tls(&socket).await? == TlsAnswer::Accepted {
+            self.shake_hands(socket).await?
+        } else {
+            return Err(OpenError::NoTls);
+        };
+        write_all(&socket, &request.message).await.map_err(OpenError::Socket)?;
+        // The server answers nothing and ends the connection once it has passed the request on, in whatever way.
+        let _ = socket.read(&mut [0]).await;
+        Ok(())
+    }
+
+    /// Makes the TLS handshake that the server waits for. It has no deadline but the one around the whole call.
+    #[unconfined]
+    async fn shake_hands(&self, socket: Dialed) -> Result<MaybeTls<Dialed>, OpenError> {
+        let Inner { handle, config, .. } = &*self.inner;
+        let name = ServerName::parse(&config.host).map_err(OpenError::ServerName)?;
+        let tls = self.read_tls_config().await?;
+        let stream = tls_async::connect(handle, &tls, name, socket, Duration::MAX);
+        stream.await.map(MaybeTls::Tls).map_err(OpenError::Tls)
+    }
+
+    /// The roots, read when a connection first needs them. After a failure the next one tries again.
+    #[unconfined]
+    async fn read_tls_config(&self) -> Result<ClientConfig, OpenError> {
+        let mut known = self.inner.tls.lock().await;
+        if let Some(tls) = &*known {
+            return Ok(tls.clone());
+        }
+        let source = self.config().roots.clone();
+        let anchors = match self.handle().spawn_blocking(move || read_anchors(source)).await {
+            Ok(anchors) => anchors.map_err(OpenError::Roots)?,
+            Err(_) => {
+                let error = io::Error::other("the runtime ended while the roots were read");
+                return Err(OpenError::Roots(RootsError::Read(error)));
+            }
+        };
+        let tls = ClientConfig::new(anchors).map_err(|error| OpenError::Tls(HandshakeError::Config(error)))?;
+        *known = Some(tls.clone());
+        Ok(tls)
+    }
+}
+
+/// Blocks the thread while it reads a file.
+#[unconfined]
+fn read_anchors(source: RootsSource) -> Result<Vec<TrustAnchor>, RootsError> {
+    match source {
+        RootsSource::System => Ok(read_system_roots()?.anchors),
+        RootsSource::File(path) => Ok(read_roots(path)?.anchors),
+        RootsSource::Anchors(anchors) => Ok(anchors),
+    }
+}

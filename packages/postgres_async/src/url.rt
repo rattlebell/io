@@ -1,0 +1,216 @@
+#![dialect(Rust)]
+
+//! The URL of a server, `postgresql://user:password@host:port/database?name=value&...`, as libpq reads it.
+
+use std::net::IpAddr;
+use std::time::Duration;
+
+use rattlebell__url::{parse, percent_decode, ParseError, Url};
+
+use crate::config::{Config, RootsSource, TlsMode};
+use crate::error::UrlError;
+
+/// The host of a URL that names none.
+const DEFAULT_HOST: &str = "localhost";
+
+/// The value of `sslrootcert` that names no file but the store of the machine.
+const SYSTEM_ROOTS: &str = "system";
+
+/// What the parameters of a URL say about TLS, which holds together only once all of them are read.
+#[derive(Default)]
+struct TlsParameters {
+    /// The mode that `sslmode` or `ssl` names.
+    mode: Option<TlsMode>,
+    /// Where the value `system` of `sslrootcert` stands.
+    system_roots: Option<usize>,
+}
+
+impl TlsParameters {
+    /// The mode they come to. As in libpq, whoever names the store of the machine wants the certificate checked against
+    /// it, so a mode that goes on without that is a contradiction.
+    fn decide_mode(&self) -> Result<TlsMode, UrlError> {
+        match (self.mode, self.system_roots) {
+            (None | Some(TlsMode::Require), Some(_)) => Ok(TlsMode::Require),
+            (Some(_), Some(offset)) => Err(UrlError::Value { offset }),
+            (mode, None) => Ok(mode.unwrap_or_default()),
+        }
+    }
+}
+
+/// A piece of the URL with its escapes undone, and where it stands.
+struct Piece {
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+impl Piece {
+    fn read(text: &str, offset: usize) -> Result<Piece, UrlError> {
+        let bytes = percent_decode(text).map_err(|error| UrlError::Syntax { offset: offset + error.offset })?;
+        // No message of the login has a place for a zero byte.
+        if let Some(place) = text.find("%00") {
+            return Err(UrlError::Syntax { offset: offset + place });
+        }
+        Ok(Piece { bytes, offset })
+    }
+
+    fn into_text(self) -> Result<String, UrlError> {
+        let offset = self.offset;
+        String::from_utf8(self.bytes).map_err(|_| UrlError::Syntax { offset })
+    }
+
+    /// The text as a value of another type.
+    fn parse<T: std::str::FromStr>(self) -> Result<T, UrlError> {
+        let offset = self.offset;
+        self.into_text()?.parse().map_err(|_| UrlError::Value { offset })
+    }
+}
+
+impl Config {
+    /// Reads a URL such as `postgresql://app:secret@db.example:5432/shop?sslmode=require`. The scheme may be `postgres`
+    /// too. A sign that has a meaning in a URL, such as `@` or `/` in a password, stands as a percent escape.
+    ///
+    /// These parameters are taken behind the `?`, and each one replaces what stands before it: `host`, `hostaddr`,
+    /// `port`, `dbname`, `user`, `password`, `connect_timeout` in seconds (0 for ever), `application_name`, `options`,
+    /// `sslmode`, `ssl=true` for `sslmode=require`, `sslrootcert` with a path or `system`, and `channel_binding` with
+    /// `disable` or `prefer`, since this package binds no channel. Any other is an error, as in libpq.
+    ///
+    /// `sslrootcert=system` without a mode sets `TlsMode::Require`, and is an error beside a weaker one, wherever it
+    /// stands.
+    ///
+    /// Where the URL names no host, it is `localhost`. The user has to stand there: neither the environment nor the
+    /// password file of libpq is read.
+    pub fn from_url(url: &str) -> Result<Config, UrlError> {
+        let parsed = parse(url).map_err(|error| UrlError::Syntax { offset: offset_of(&error) })?;
+        if !parsed.scheme().is_some_and(is_scheme) || !parsed.has_authority() {
+            return Err(UrlError::Scheme);
+        }
+        if parsed.fragment().is_some() {
+            return Err(UrlError::Syntax { offset: url.find('#').unwrap_or(url.len()) });
+        }
+        let mut config = Config::new(DEFAULT_HOST, "");
+        config.read_authority(url, &parsed)?;
+        let path = parsed.path().strip_prefix('/').unwrap_or("");
+        if !path.is_empty() {
+            let end = url.find('?').unwrap_or(url.len());
+            config.database = Some(Piece::read(path, end - path.len())?.into_text()?);
+        }
+        if let Some(query) = parsed.query() {
+            config.read_query(query, url.len() - query.len())?;
+        }
+        if config.user.is_empty() {
+            return Err(UrlError::NoUser);
+        }
+        Ok(config)
+    }
+
+    fn read_authority(&mut self, url: &str, parsed: &Url) -> Result<(), UrlError> {
+        let mut offset = url.find("//").map_or(url.len(), |slashes| slashes + 2);
+        if let Some(user_info) = parsed.user_info() {
+            let (user, password) = match user_info.split_once(':') {
+                Some((user, password)) => (user, Some(password)),
+                None => (user_info, None),
+            };
+            self.user = Piece::read(user, offset)?.into_text()?;
+            if let Some(password) = password {
+                self.set_password(Piece::read(password, offset + user.len() + 1)?);
+            }
+            offset += user_info.len() + 1;
+        }
+        let host = parsed.host_str().unwrap_or("");
+        // An address of IPv6 stands in brackets, which only the URL needs.
+        let host = host.strip_prefix('[').and_then(|inside| inside.strip_suffix(']')).unwrap_or(host);
+        if !host.is_empty() {
+            self.host = read_host(Piece::read(host, offset)?)?;
+        }
+        self.port = parsed.port().unwrap_or(self.port);
+        Ok(())
+    }
+
+    fn read_query(&mut self, query: &str, start: usize) -> Result<(), UrlError> {
+        let mut offset = start;
+        let mut tls = TlsParameters::default();
+        for pair in query.split('&') {
+            if !pair.is_empty() {
+                let (name, value) = pair.split_once('=').ok_or(UrlError::Syntax { offset })?;
+                let value = Piece::read(value, offset + name.len() + 1)?;
+                self.read_parameter(Piece::read(name, offset)?, value, &mut tls)?;
+            }
+            offset += pair.len() + 1;
+        }
+        self.tls_mode = tls.decide_mode()?;
+        Ok(())
+    }
+
+    fn read_parameter(&mut self, name: Piece, value: Piece, tls: &mut TlsParameters) -> Result<(), UrlError> {
+        let offset = value.offset;
+        let unsupported = UrlError::Value { offset };
+        match name.bytes.as_slice() {
+            b"host" => self.host = read_host(value)?,
+            b"hostaddr" => self.address = Some(value.parse::<IpAddr>()?),
+            b"port" => self.port = value.parse()?,
+            b"dbname" => self.database = Some(value.into_text()?).filter(|name| !name.is_empty()),
+            b"user" => self.user = value.into_text()?,
+            b"password" => self.set_password(value),
+            b"connect_timeout" => {
+                self.deadlines.connect = match value.parse::<u32>()? {
+                    0 => Duration::MAX,
+                    seconds => Duration::from_secs(u64::from(seconds)),
+                };
+            }
+            // The server takes these under the names they have here.
+            b"application_name" | b"options" => self.parameters.push((name.into_text()?, value.into_text()?)),
+            b"sslmode" => {
+                tls.mode = Some(match value.bytes.as_slice() {
+                    b"disable" => TlsMode::Disable,
+                    b"allow" => TlsMode::Allow,
+                    b"prefer" => TlsMode::Prefer,
+                    b"require" | b"verify-ca" | b"verify-full" => TlsMode::Require,
+                    _ => return Err(unsupported),
+                });
+            }
+            b"ssl" if value.bytes == b"true" => tls.mode = Some(TlsMode::Require),
+            b"ssl" => return Err(unsupported),
+            b"sslrootcert" => {
+                self.roots = match value.into_text()? {
+                    path if path.is_empty() => return Err(unsupported),
+                    path if path == SYSTEM_ROOTS => RootsSource::System,
+                    path => RootsSource::File(path),
+                };
+                tls.system_roots = (self.roots == RootsSource::System).then_some(offset);
+            }
+            b"channel_binding" if matches!(value.bytes.as_slice(), b"disable" | b"prefer") => {}
+            b"channel_binding" => return Err(unsupported),
+            _ => return Err(UrlError::Parameter { offset: name.offset }),
+        }
+        Ok(())
+    }
+
+    /// An empty password is none, as in libpq.
+    fn set_password(&mut self, password: Piece) {
+        self.password = Some(password.bytes).filter(|bytes| !bytes.is_empty());
+    }
+}
+
+fn is_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("postgresql") || scheme.eq_ignore_ascii_case("postgres")
+}
+
+/// The one host of `piece`. libpq reads a comma as the end of the first of several, and a slash or an at sign at the
+/// start as a Unix socket.
+fn read_host(piece: Piece) -> Result<String, UrlError> {
+    let offset = piece.offset;
+    let host = piece.into_text()?;
+    if host.is_empty() || host.contains(',') || host.starts_with(['/', '@']) {
+        return Err(UrlError::Host { offset });
+    }
+    Ok(host)
+}
+
+fn offset_of(error: &ParseError) -> usize {
+    match error {
+        ParseError::InvalidByte { offset, .. }
+        | ParseError::InvalidPercentEscape { offset, .. }
+        | ParseError::InvalidIpLiteral { offset }
+        | ParseError::PortOutOfRange { offset } => *offset,
+    }
+}

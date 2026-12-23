@@ -8,12 +8,10 @@
 #
 # It needs Docker, node, and an x86-64 Linux, whose loopback interface the container shares. Exit 0 is a pass.
 set -eu
+. "$(dirname "$0")/peer.sh"
 
-# Without the CDPATH of the caller, under which cd may find another folder and print it.
-root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 bell="$root/node_modules/.bin/bell"
 program="$root/tests/.rattlebell/build/io_tests"
-. "$root/scripts/peer.sh"
 
 # The digest the tag 25.10.1 of crossbario/autobahn-testsuite names.
 suite_image="crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074"
@@ -70,12 +68,9 @@ suite=$(docker create --network host "$suite_image" \
   wstest --mode fuzzingserver --webport 0 --spec /config/server.json)
 docker cp --quiet "$folder/config" "$suite:/"
 docker start "$suite" >/dev/null
-tries=0
-until node -e 'require("net").connect(process.argv[1], "127.0.0.1", () => process.exit(0)).on("error", () => process.exit(1))' "$port"; do
-  [ "$tries" -lt 100 ] || fail "the suite did not start"
-  tries=$((tries + 1))
-  sleep 0.1
-done
+wait_until node -e '
+  require("net").connect(process.argv[1], "127.0.0.1", () => process.exit(0)).on("error", () => process.exit(1));
+' "$port" || fail "the suite did not start"
 
 AUTOBAHN_PORT="$port" "$program" >"$folder/output" 2>&1 &
 child=$!

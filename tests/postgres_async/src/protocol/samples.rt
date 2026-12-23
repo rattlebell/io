@@ -1,0 +1,33 @@
+//! Values that several of these tests need.
+
+use rattlebell__postgres::Options;
+use rattlebell__postgres_async::session::{Session, SessionEvent};
+use rattlebell__postgres_async::{Column, DataType, ServerError};
+
+use crate::messages::error;
+
+/// The number of an enum of the database, which the server gave when it was created.
+pub const ENUM_OID: u32 = 70_000;
+
+/// A column whose format nobody has chosen.
+pub fn column(name: &str, data_type: DataType) -> Column {
+    Column {
+        name: name.to_string(),
+        table_oid: 0,
+        table_column: 0,
+        data_type,
+        type_length: -1,
+        type_modifier: -1,
+        format: None,
+    }
+}
+
+/// An error that says nothing but its SQLSTATE and a message, as a session reads it.
+pub fn server_error(code: &str) -> ServerError {
+    let mut session = Session::new(Options::new("app"), [7; 15], 0).unwrap();
+    session.receive(&error(code)).unwrap();
+    match session.next_event() {
+        Ok(Some(SessionEvent::Failed { error, .. })) => error,
+        _ => panic!("no error came of {}", code),
+    }
+}

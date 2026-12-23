@@ -1,0 +1,226 @@
+use std::collections::HashSet;
+
+use rattlebell__postgres_async::statements::{Plan, StatementCache};
+use rattlebell__postgres_async::{Array, DataType, Format, Value};
+
+use super::samples::{column, ENUM_OID};
+
+pub fn run() {
+    without_a_cache();
+    one_statement();
+    least_recently_used();
+    many_statements();
+    types_of_the_parameters();
+    types_that_stay();
+    descriptions();
+    texts_with_fixed_columns();
+    forgotten_ones();
+}
+
+/// The name to run `sql` by, and whether the server has it.
+fn plan(cache: &mut StatementCache, sql: &str) -> (String, bool) {
+    let plan = cache.plan(sql, &[]);
+    (plan.name, plan.is_prepared)
+}
+
+fn fresh(name: &str) -> (String, bool) {
+    (name.to_string(), false)
+}
+
+fn prepared(name: &str) -> (String, bool) {
+    (name.to_string(), true)
+}
+
+fn without_a_cache() {
+    let mut cache = StatementCache::new(0);
+    for _ in 0..3 {
+        let plan = cache.plan("SELECT $1, $2", &[Value::Int4(1), Value::Null]);
+        assert_eq!((plan.name.as_str(), plan.is_prepared), ("", false));
+        assert_eq!(plan.types, [DataType::INT4, DataType::UNSPECIFIED]);
+        cache.describe("", &[column("it", DataType::INT4)]);
+        assert!(plan.columns.is_none());
+        assert!(cache.take_unclosed().is_empty());
+    }
+    // The unnamed statement is none of the cache, so nothing is left to close.
+    assert!(!cache.discard(""));
+    cache.forget("");
+    assert!(cache.take_unclosed().is_empty());
+}
+
+fn one_statement() {
+    let mut cache = StatementCache::new(1);
+    assert_eq!(plan(&mut cache, "a"), fresh("s1"));
+    assert_eq!(plan(&mut cache, "a"), prepared("s1"));
+    assert!(cache.take_unclosed().is_empty());
+    assert_eq!(plan(&mut cache, "b"), fresh("s2"));
+    assert_eq!(cache.take_unclosed(), ["s1"]);
+    assert!(cache.take_unclosed().is_empty(), "each name is given once");
+    // The name of before may still stand at the server.
+    assert_eq!(plan(&mut cache, "a"), fresh("s3"));
+    assert_eq!(plan(&mut cache, "b"), fresh("s4"));
+    assert_eq!(cache.take_unclosed(), ["s2", "s3"]);
+    // Each text is a statement of its own, down to its blanks.
+    assert_eq!(plan(&mut cache, "b "), fresh("s5"));
+}
+
+fn least_recently_used() {
+    let mut cache = StatementCache::new(3);
+    for sql in ["a", "b", "c", "a", "b"] {
+        plan(&mut cache, sql);
+    }
+    assert_eq!(plan(&mut cache, "d"), fresh("s4"));
+    assert_eq!(cache.take_unclosed(), ["s3"]);
+    for (sql, name) in [("a", "s1"), ("b", "s2"), ("d", "s4")] {
+        assert_eq!(plan(&mut cache, sql), prepared(name));
+    }
+}
+
+/// The server never holds more statements than the limit once it closed what it was told to, and gets no name twice.
+fn many_statements() {
+    let mut cache = StatementCache::new(5);
+    let mut names = HashSet::new();
+    let mut at_server = HashSet::new();
+    for step in 0..2_000usize {
+        let plan = cache.plan(&format!("SELECT {}", step * step % 13), &[]);
+        for name in cache.take_unclosed() {
+            assert!(at_server.remove(&name), "{} is closed and was not there", name);
+        }
+        if plan.is_prepared {
+            assert!(at_server.contains(&plan.name));
+        } else {
+            assert!(names.insert(plan.name.clone()), "{} is given twice", plan.name);
+            at_server.insert(plan.name);
+        }
+        assert!(at_server.len() <= 5);
+    }
+}
+
+fn types_of_the_parameters() {
+    let texts = |element_type| Value::from(Array::new(element_type, vec![Value::from("a")]).unwrap());
+    let numbers = Value::from(Array::new(DataType::INT4, Vec::new()).unwrap());
+    for (value, data_type) in [
+        (Value::Null, DataType::UNSPECIFIED),
+        (Value::Bool(true), DataType::BOOL),
+        (Value::Int8(1), DataType::INT8),
+        (Value::Bytea(Vec::new()), DataType::BYTEA),
+        (Value::Jsonb(String::new()), DataType::JSONB),
+        (numbers, DataType::INT4_ARRAY),
+        // The server reads a text as what stands at its place.
+        (Value::from("a"), DataType::UNSPECIFIED),
+        (texts(DataType::TEXT), DataType::UNSPECIFIED),
+        (texts(DataType::VARCHAR), DataType::UNSPECIFIED),
+    ] {
+        assert_eq!(StatementCache::new(1).plan("a", &[value]).types, [data_type]);
+    }
+
+    let mut cache = StatementCache::new(9);
+    cache.plan("a", &[Value::Int4(1)]);
+    assert!(cache.plan("a", &[Value::Int4(2)]).is_prepared);
+    let mut names = vec![String::from("s1")];
+    for parameters in [vec![Value::Int8(1)], vec![Value::from("1")], vec![], vec![Value::Null, Value::Null]] {
+        let plan = cache.plan("a", &parameters);
+        assert!(!plan.is_prepared);
+        assert_eq!(plan.types.len(), parameters.len());
+        // It takes the place of the one before.
+        assert_eq!(cache.take_unclosed(), names);
+        names = vec![plan.name];
+    }
+}
+
+/// NULL fits every type, and says nothing against the type an earlier use declared.
+fn types_that_stay() {
+    let mut cache = StatementCache::new(1);
+    let types = |plan: Plan| (plan.is_prepared, plan.types);
+    let both = vec![DataType::INT4, DataType::INT8];
+    let first = types(cache.plan("a", &[Value::Int4(1), Value::Null]));
+    assert_eq!(first, (false, vec![DataType::INT4, DataType::UNSPECIFIED]));
+    assert_eq!(types(cache.plan("a", &[Value::Null, Value::Int8(1)])), (false, both.clone()));
+    assert_eq!(types(cache.plan("a", &[Value::Null, Value::Null])), (true, both.clone()));
+    assert_eq!(types(cache.plan("a", &[Value::Int4(1), Value::Int8(1)])), (true, both));
+}
+
+fn descriptions() {
+    let mut cache = StatementCache::new(1);
+    let [a, b, c] = ["SELECT a", "SELECT b", "SELECT c"];
+    let name = cache.plan(a, &[]).name;
+    assert!(cache.plan(a, &[]).columns.is_none());
+    let mood = DataType::from_oid(ENUM_OID);
+    let described = [column("id", DataType::INT8), column("mood", mood), column("ids", DataType::INT8_ARRAY)];
+    cache.describe(&name, &described);
+    let columns = cache.plan(a, &[]).columns.unwrap();
+    let formats: Vec<_> = columns.iter().map(|column| (column.name.as_str(), column.format)).collect();
+    let (text, binary) = (Some(Format::Text), Some(Format::Binary));
+    assert_eq!(formats, [("id", binary), ("mood", text), ("ids", binary)]);
+    // One that answers nothing is described as well.
+    cache.describe(&name, &[]);
+    assert_eq!(cache.plan(a, &[]).columns.map(|columns| columns.len()), Some(0));
+
+    // The answer for a statement that had to go meanwhile meets no other one.
+    let name_of_b = cache.plan(b, &[]).name;
+    cache.describe(&name, &[column("id", DataType::INT8)]);
+    assert!(cache.plan(b, &[]).columns.is_none());
+
+    // The most columns PostgreSQL gives, each with the longest name, are kept, and more memory than that is not.
+    let widest = vec![column(&"n".repeat(63), DataType::INT8); 1664];
+    cache.describe(&name_of_b, &widest);
+    assert_eq!(cache.plan(b, &[]).columns.map(|columns| columns.len()), Some(1664));
+    let name_of_c = cache.plan(c, &[]).name;
+    cache.describe(&name_of_c, &[column(&"n".repeat(256 * 1024), DataType::INT8)]);
+    assert!(cache.plan(c, &[]).columns.is_none());
+}
+
+/// The columns are kept only where the server refuses a statement whose columns have changed.
+fn texts_with_fixed_columns() {
+    let is_kept = |sql: &str| {
+        let mut cache = StatementCache::new(1);
+        let name = cache.plan(sql, &[]).name;
+        cache.describe(&name, &[column("id", DataType::INT8)]);
+        cache.plan(sql, &[]).columns.is_some()
+    };
+    for word in ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "VALUES", "TABLE"] {
+        for sql in [
+            format!("{} it", word),
+            format!("{} it", word.to_lowercase()),
+            format!("{}{} it", &word[..1], word[1..].to_lowercase()),
+            format!(" \t\r\n{}\nit", word),
+            format!("(({} it))", word),
+            format!(" ( (\n{}(it)))", word),
+        ] {
+            assert!(is_kept(&sql), "{:?}", sql);
+        }
+        // The word goes on, or stands behind another one.
+        for sql in [format!("{}ED it", word), format!("{}_it", word), format!("EXPLAIN {} it", word)] {
+            assert!(!is_kept(&sql), "{:?}", sql);
+        }
+    }
+    for sql in ["FETCH 1 FROM c", "EXECUTE p", "SET x = 1", "/* it */ SELECT 1", "-- it\nSELECT 1", "", " ", "(", "1"] {
+        assert!(!is_kept(sql), "{:?}", sql);
+    }
+}
+
+fn forgotten_ones() {
+    let mut cache = StatementCache::new(3);
+    for sql in ["a", "b", "c"] {
+        plan(&mut cache, sql);
+    }
+    // The server never had it.
+    cache.forget("s1");
+    assert!(cache.take_unclosed().is_empty());
+    assert_eq!(plan(&mut cache, "a"), fresh("s4"));
+    // The server has it, and it is of no use.
+    assert!(cache.discard("s2"));
+    assert!(!cache.discard("s2") && !cache.discard("s99"));
+    assert_eq!(cache.take_unclosed(), ["s2"]);
+    // The server passed over the close.
+    cache.close_again(String::from("s2"));
+    assert_eq!(cache.take_unclosed(), ["s2"]);
+    assert_eq!(plan(&mut cache, "c"), prepared("s3"));
+
+    // One of them may still stand there, such as one prepared just before.
+    cache.discard("s3");
+    cache.discard_all();
+    assert_eq!(cache.take_unclosed(), ["s3", "s4"]);
+    for (sql, name) in [("a", "s5"), ("b", "s6"), ("c", "s7")] {
+        assert_eq!(plan(&mut cache, sql), fresh(name));
+    }
+}

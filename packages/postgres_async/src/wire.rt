@@ -1,0 +1,324 @@
+#![dialect(Rust)]
+
+//! The shell around `Session`: it moves the bytes between the session and the socket, and every caller waits here.
+
+use std::future::{ready, Future};
+use std::io;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use beasync::{race, yield_now, Either};
+use rattlebell__net_async::{is_quiet, Socket};
+use rattlebell__tls_async::MaybeTls;
+
+use crate::dialing::Dialed;
+use crate::error::{Error, ServerError};
+use crate::session::{AfterError, Completion, Owed, Sequence, Session, SessionEvent};
+
+/// How many bytes one read of the socket takes at most.
+const READ_MAX: usize = 16 * 1024;
+
+/// The calls of the socket after which a connection lets the other tasks have a turn. beasync has no budget of its own,
+/// so a server that always has bytes would hold a worker, and the deadline of the call with it, for ever.
+const CALLS_PER_TURN: usize = 16;
+
+pub(crate) struct Wire {
+    socket: MaybeTls<Dialed>,
+    pub(crate) session: Session,
+    /// Where a read puts its bytes.
+    received: Vec<u8>,
+    calls: usize,
+    /// Whether the socket may keep back bytes it took, as a TLS stream does until a flush.
+    is_flush_due: bool,
+    /// Why the socket takes no more bytes. What the server said before that may still be read.
+    refusal: Option<io::Error>,
+}
+
+/// What one call of the socket on the way out did.
+enum Sent {
+    /// It took so many bytes.
+    Wrote(usize),
+    /// It has kept none back.
+    Flushed,
+}
+
+impl Wire {
+    #[unconfined]
+    pub(crate) fn new(socket: MaybeTls<Dialed>, session: Session) -> Wire {
+        Wire { socket, session, received: vec![0; READ_MAX], calls: 0, is_flush_due: false, refusal: None }
+    }
+
+    pub(crate) fn is_encrypted(&self) -> bool {
+        matches!(self.socket, MaybeTls::Tls(_))
+    }
+
+    /// Whether nothing is open and the server has said nothing since, as far as this side can tell at once. After a
+    /// `false` the connection is of no use any more, unless its next call settles it.
+    #[unconfined]
+    pub(crate) fn is_quiet(&mut self) -> bool {
+        self.session.is_settled() && matches!(self.session.next_event(), Ok(None)) && is_quiet(&self.socket)
+    }
+
+    /// Takes what the server has said and nobody has read so far, without a wait, and gives whether there was anything.
+    #[unconfined]
+    pub(crate) fn take_waiting(&mut self) -> Result<bool, Error> {
+        let mut context = Context::from_waker(Waker::noop());
+        let polled = pin!(self.socket.read(&mut self.received)).poll(&mut context);
+        match polled {
+            Poll::Pending => Ok(false),
+            Poll::Ready(read) => self.take_read(read).map(|_| true),
+        }
+    }
+
+    /// Waits for the next event, and sends meanwhile what the session has to send. A call that is dropped before it
+    /// is ready loses nothing.
+    #[unconfined]
+    pub(crate) async fn next_event(&mut self) -> Result<SessionEvent, Error> {
+        loop {
+            if let Some(event) = self.session.next_event()? {
+                return Ok(event);
+            }
+            self.exchange().await?;
+        }
+    }
+
+    /// Brings to its end what an earlier use left open, so that the next request gets the next answer.
+    ///
+    /// The answers it passes over were for a caller that is gone. Only an error that ended the session with them is one
+    /// for this caller.
+    #[unconfined]
+    pub(crate) async fn settle(&mut self) -> Result<(), Error> {
+        self.session.wind_up()?;
+        loop {
+            let event = if !self.session.is_settled() {
+                self.next_event().await?
+            } else if let Some(event) = self.session.next_event()? {
+                // It came behind the last answer, and must not pass for one to the next request.
+                event
+            } else {
+                return Ok(());
+            };
+            if let SessionEvent::Failed { error, then: AfterError::HasEnded } = event {
+                return Err(Error::Server(error));
+            }
+        }
+    }
+
+    /// Settles behind an error of the server, and gives that error whatever else happens. So the next caller finds the
+    /// connection settled and knows the state of its transaction.
+    #[unconfined]
+    pub(crate) async fn settle_after(&mut self, error: Error) -> Error {
+        let _ = self.settle().await;
+        error
+    }
+
+    /// Settles, queues `sequence`, and waits until its first statement has started. A sequence that meets a prepared
+    /// statement which does not hold any more runs once more, where nothing of it can happen twice.
+    #[unconfined]
+    pub(crate) async fn start(&mut self, sequence: Sequence<'_>) -> Result<(), Error> {
+        self.settle().await?;
+        self.session.run(sequence)?;
+        let mut is_second_run = false;
+        loop {
+            match self.next_event().await? {
+                SessionEvent::Bound => return Ok(()),
+                SessionEvent::Failed { error, then } => {
+                    let is_settled = self.settle().await.is_ok();
+                    match then {
+                        // A session that ended meanwhile runs nothing, and what the server said tells the caller more.
+                        AfterError::MayRunAgain if is_settled && !is_second_run => {
+                            is_second_run = true;
+                            self.session.run(sequence)?;
+                        }
+                        _ => return Err(Error::Server(error)),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Settles, and queues `sql`, one statement or several, by the simple protocol.
+    #[unconfined]
+    pub(crate) async fn start_script(&mut self, sql: &str) -> Result<(), Error> {
+        self.settle().await?;
+        self.session.run_script(sql)
+    }
+
+    /// Settles, and queues the COPY `sql`.
+    #[unconfined]
+    pub(crate) async fn start_copy(&mut self, sql: &str) -> Result<(), Error> {
+        self.settle().await?;
+        self.session.copy(sql)
+    }
+
+    /// Reads to the end of what was queued, for a caller that needs no row, and gives how its last statement ended.
+    #[unconfined]
+    pub(crate) async fn finish(&mut self) -> Result<Completion, Error> {
+        let mut last = Completion::default();
+        let mut progress = AnswerProgress::UnderWay;
+        while let Some(event) = progress.next(self).await? {
+            if let SessionEvent::Complete(completion) = event {
+                last = completion;
+            }
+        }
+        Ok(last)
+    }
+
+    /// Hands the socket what waits, and gives the first event that comes meanwhile, or `None` once the socket has all.
+    #[unconfined]
+    pub(crate) async fn send_or_hear(&mut self) -> Result<Option<SessionEvent>, Error> {
+        loop {
+            if let Some(event) = self.session.next_event()? {
+                return Ok(Some(event));
+            }
+            if self.session.unsent().is_empty() {
+                return Ok(None);
+            }
+            self.exchange().await?;
+        }
+    }
+
+    /// Leaves what is open to the next caller, who settles it. For a `drop`, which can not wait: it queues what the
+    /// open requests owe the server, and `debt` behind them, and sends as much as the socket takes at once.
+    #[unconfined]
+    pub(crate) fn abandon(&mut self, debt: Option<Owed>) {
+        match debt {
+            Some(debt) => self.session.owe(debt),
+            // It is an error only for a session that ended, which owes nothing.
+            None => drop(self.session.wind_up()),
+        }
+        let sending = pin!(self.send());
+        let _ = sending.poll(&mut Context::from_waker(Waker::noop()));
+    }
+
+    /// Ends the session in the way the server expects, and the socket with it.
+    #[unconfined]
+    pub(crate) async fn close(&mut self) -> Result<(), Error> {
+        self.session.end();
+        self.send().await;
+        self.socket.shutdown().await.map_err(Error::Socket)
+    }
+
+    /// Sends all that waits, without a look at what the server says.
+    #[unconfined]
+    async fn send(&mut self) {
+        while self.refusal.is_none() && self.has_to_send() {
+            let sent = send_next(&self.socket, self.session.unsent()).await;
+            self.count_sent(sent);
+        }
+    }
+
+    /// Whether the socket has yet to take bytes, or to pass on what it took.
+    fn has_to_send(&self) -> bool {
+        self.is_flush_due || !self.session.unsent().is_empty()
+    }
+
+    /// One call of the socket: some bytes go out, or some come in.
+    #[unconfined]
+    async fn exchange(&mut self) -> Result<(), Error> {
+        self.calls = self.calls.wrapping_add(1);
+        if self.calls % CALLS_PER_TURN == 0 {
+            // It comes before the calls, since a caller dropped behind a read would lose the bytes.
+            yield_now().await;
+        }
+        // The write comes first, so a server that sends without end can not keep it back. The read goes on beside it,
+        // since a server whose answers nobody reads takes no more requests.
+        let read = if let Some(refusal) = self.refusal.take() {
+            match race(self.socket.read(&mut self.received), ready(())).await {
+                Either::First(Ok(count)) if count > 0 => {
+                    self.refusal = Some(refusal);
+                    Ok(count)
+                }
+                _ => Err(refusal),
+            }
+        } else if self.has_to_send() {
+            let sending = send_next(&self.socket, self.session.unsent());
+            match race(sending, self.socket.read(&mut self.received)).await {
+                Either::First(sent) => {
+                    self.count_sent(sent);
+                    return Ok(());
+                }
+                Either::Second(read) => read,
+            }
+        } else {
+            self.socket.read(&mut self.received).await
+        };
+        self.take_read(read)
+    }
+
+    /// Hands the session what a read gave.
+    fn take_read(&mut self, read: io::Result<usize>) -> Result<(), Error> {
+        match read {
+            Ok(0) => Err(self.fail(io::Error::from(io::ErrorKind::UnexpectedEof))),
+            Ok(count) => self.session.receive(&self.received[..count]),
+            Err(error) => Err(self.fail(error)),
+        }
+    }
+
+    /// Counts what `send_next` gave.
+    ///
+    /// The bytes of a socket that takes none stay unsent, and the reason of the server may still be there to read, such
+    /// as that it shuts down.
+    fn count_sent(&mut self, sent: io::Result<Sent>) {
+        match sent {
+            Ok(Sent::Flushed) => self.is_flush_due = false,
+            Ok(Sent::Wrote(0)) => self.refusal = Some(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(Sent::Wrote(count)) => {
+                self.session.mark_sent(count);
+                self.is_flush_due = true;
+            }
+            Err(error) => self.refusal = Some(error),
+        }
+    }
+
+    fn fail(&mut self, error: io::Error) -> Error {
+        self.session.end();
+        Error::Socket(error)
+    }
+}
+
+/// How far a caller has read the answer to what it started.
+///
+/// The caller holds it and not the `Wire`, so it outlives a call that is dropped, and never reaches the next caller.
+pub(crate) enum AnswerProgress {
+    /// The server has more to say.
+    UnderWay,
+    /// The server ended the answer with this error, which the caller has yet to get.
+    Refused(ServerError),
+    /// The caller has got all of it.
+    Over,
+}
+
+impl AnswerProgress {
+    /// Waits for the next event of the answer, or gives `None` at its end and from then on. An error of the server
+    /// comes back once, as the `Err`, with the connection settled. A call that is dropped before it is ready loses
+    /// nothing.
+    #[unconfined]
+    pub(crate) async fn next(&mut self, wire: &mut Wire) -> Result<Option<SessionEvent>, Error> {
+        if let AnswerProgress::UnderWay = self {
+            match wire.next_event().await? {
+                SessionEvent::Ready => *self = AnswerProgress::Over,
+                // The session gives it only once, and the call may be dropped in the wait below, so it is noted first.
+                SessionEvent::Failed { error, .. } => *self = AnswerProgress::Refused(error),
+                event => return Ok(Some(event)),
+            }
+        }
+        let AnswerProgress::Refused(error) = self else {
+            return Ok(None);
+        };
+        let error = wire.settle_after(Error::Server(error.clone())).await;
+        *self = AnswerProgress::Over;
+        Err(error)
+    }
+}
+
+/// Hands the socket some of the bytes in `unsent`, or has it pass on what it kept back where there are none.
+#[unconfined]
+async fn send_next(socket: &MaybeTls<Dialed>, unsent: &[u8]) -> io::Result<Sent> {
+    if unsent.is_empty() {
+        socket.flush().await.map(|_| Sent::Flushed)
+    } else {
+        socket.write(unsent).await.map(Sent::Wrote)
+    }
+}

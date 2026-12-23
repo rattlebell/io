@@ -1,0 +1,161 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::sync::Arc;
+
+use rattlebell__datetime::DateTime;
+use rattlebell__postgres::{Array, Column, DataType, Date, Format, Numeric, Timestamptz, Value};
+
+use crate::error::ColumnError;
+
+/// A row of an answer. The rows of one answer share their columns, so a clone copies the values alone.
+///
+/// Its `Debug` shows the names of the columns and no value.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Row {
+    columns: Arc<Vec<Column>>,
+    values: Vec<Option<Vec<u8>>>,
+}
+
+impl Row {
+    /// The row that these values are under these columns, each with the format its values have.
+    pub fn new(columns: Arc<Vec<Column>>, values: Vec<Option<Vec<u8>>>) -> Row {
+        Row { columns, values }
+    }
+
+    /// The columns, in the order of the statement.
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    /// About how much memory it takes: its bytes, and 32 for each value and for the row.
+    pub(crate) fn size(&self) -> usize {
+        self.values.iter().fold(32, |size, value| size + 32 + value.as_ref().map_or(0, Vec::len))
+    }
+
+    /// The value of the column `name` as a `T`, such as `row.get::<i64>("id")?`. Which types fit is what `FromValue`
+    /// says.
+    pub fn get<T: FromValue>(&self, name: &str) -> Result<T, ColumnError> {
+        let mut found = None;
+        for (index, column) in self.columns.iter().enumerate() {
+            if column.name == name {
+                if found.is_some() {
+                    return Err(ColumnError::Ambiguous);
+                }
+                found = Some(index);
+            }
+        }
+        self.get_at(found.ok_or(ColumnError::Missing)?)
+    }
+
+    /// The value of the column with the number `column`, counted from 0, as a `T`.
+    pub fn get_at<T: FromValue>(&self, column: usize) -> Result<T, ColumnError> {
+        let (Some(described), Some(bytes)) = (self.columns.get(column), self.values.get(column)) else {
+            return Err(ColumnError::Missing);
+        };
+        let (data_type, format) = (described.data_type, described.format.unwrap_or(Format::Text));
+        // A type `Value` does not read, such as an enum, comes as the text the server writes for it.
+        let read_as = if is_readable(data_type) { data_type } else { DataType::TEXT };
+        let value = Value::decode(read_as, format, bytes.as_deref())
+            .map_err(|error| ColumnError::Malformed { column, error })?;
+        let is_null = value == Value::Null;
+        T::from_value(value).ok_or(if is_null {
+            ColumnError::Null { column }
+        } else {
+            ColumnError::WrongType { column, data_type }
+        })
+    }
+}
+
+impl fmt::Debug for Row {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Row {{ columns: [")?;
+        for (index, column) in self.columns.iter().enumerate() {
+            write!(f, "{}{:?}", if index == 0 { "" } else { ", " }, column.name)?;
+        }
+        write!(f, "], .. }}")
+    }
+}
+
+/// Whether `Value` reads the type: it knows an array type of it or is one.
+pub(crate) fn is_readable(data_type: DataType) -> bool {
+    data_type.array().is_some() || data_type.element().is_some()
+}
+
+/// A type that a value of a column is read as.
+///
+/// An integer fits each type that holds all values of its own, and so does a `float4`. A `String` takes each text, a
+/// `json`, a `jsonb`, and the text of a type this package knows no other form of, such as an enum, an `inet`, or a
+/// `timestamp` without time zone. A `Vec` takes an array of one dimension, and an `Option` is `None` for NULL. `Value`
+/// takes each value as it is.
+pub trait FromValue: Sized {
+    /// The value as this type, or `None` where it does not fit.
+    fn from_value(value: Value) -> Option<Self>;
+}
+
+/// Writes `FromValue` for types that take the content of some variants of `Value`, converted without loss.
+macro_rules! from_variants {
+    ($($plain:ty: $($variant:ident)|+;)*) => {
+        $(
+            impl FromValue for $plain {
+                fn from_value(value: Value) -> Option<$plain> {
+                    match value {
+                        $(Value::$variant(content) => Some(content.into()),)+
+                        _ => None,
+                    }
+                }
+            }
+        )*
+    };
+}
+
+from_variants! {
+    bool: Bool;
+    i16: Int2;
+    i32: Int2 | Int4;
+    i64: Int2 | Int4 | Int8;
+    f32: Float4;
+    f64: Float4 | Float8;
+    String: Text | Json | Jsonb;
+    Vec<u8>: Bytea;
+    [u8; 16]: Uuid;
+    Timestamptz: Timestamptz;
+    Date: Date;
+    Numeric: Numeric;
+    Array: Array;
+}
+
+impl FromValue for Value {
+    fn from_value(value: Value) -> Option<Value> {
+        Some(value)
+    }
+}
+
+/// `infinity` and what lies outside the years of a `DateTime` do not fit; a `Timestamptz` takes them.
+impl FromValue for DateTime {
+    fn from_value(value: Value) -> Option<DateTime> {
+        Timestamptz::from_value(value)?.to_datetime()
+    }
+}
+
+impl<T: FromValue> FromValue for Option<T> {
+    fn from_value(value: Value) -> Option<Option<T>> {
+        match value {
+            Value::Null => Some(None),
+            value => T::from_value(value).map(Some),
+        }
+    }
+}
+
+/// An array with more than one dimension does not fit; an `Array` takes it.
+impl<T: FromValue> FromValue for Vec<T> {
+    fn from_value(value: Value) -> Option<Vec<T>> {
+        match value {
+            Value::Array(array) if array.dimensions().len() <= 1 => {
+                array.into_elements().into_iter().map(T::from_value).collect()
+            }
+            _ => None,
+        }
+    }
+}

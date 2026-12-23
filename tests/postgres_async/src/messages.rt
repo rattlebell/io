@@ -1,0 +1,211 @@
+//! The messages of a server as bytes, written from the chapter "Message Formats" of the PostgreSQL manual, and the
+//! answers they make up together. What the scripted server says all the time has an entry of its own over the general
+//! form.
+
+use rattlebell__postgres_async::DataType;
+
+/// What a session tells of its transaction with each ReadyForQuery.
+pub const IDLE: u8 = b'I';
+pub const OPEN: u8 = b'T';
+pub const FAILED: u8 = b'E';
+
+/// The SQLSTATE of a server that holds no prepared statement of the name.
+pub const FORGOTTEN: &str = "26000";
+
+/// The key of every session: the number of its process, and the secret.
+pub const KEY: [u8; 8] = [0, 0, 0x30, 0x39, 0xca, 0xfe, 0xba, 0xbe];
+
+/// A message of either side with its tag and its length.
+pub fn message(tag: u8, body: &[u8]) -> Vec<u8> {
+    message_claiming(tag, body.len() as u32 + 4, body)
+}
+
+/// A message that says its length is `length`, whatever follows.
+pub fn message_claiming(tag: u8, length: u32, body: &[u8]) -> Vec<u8> {
+    [&[tag], length.to_be_bytes().as_slice(), body].concat()
+}
+
+/// `text` with the zero byte that ends it.
+fn ended(text: &str) -> Vec<u8> {
+    [text.as_bytes(), &[0]].concat()
+}
+
+/// The request for an authentication by the method with this number, where 0 says that none is needed any more.
+pub fn authentication(method: u32) -> Vec<u8> {
+    message(b'R', &method.to_be_bytes())
+}
+
+pub fn cancel_key() -> Vec<u8> {
+    message(b'K', &KEY)
+}
+
+pub fn ready(status: u8) -> Vec<u8> {
+    message(b'Z', &[status])
+}
+
+pub fn setting(name: &str, value: &str) -> Vec<u8> {
+    message(b'S', &[ended(name), ended(value)].concat())
+}
+
+pub fn notification(channel: &str, payload: &str) -> Vec<u8> {
+    message(b'A', &[7u32.to_be_bytes().to_vec(), ended(channel), ended(payload)].concat())
+}
+
+/// What the server says against something. Its text repeats `said`, as a real one repeats values.
+pub fn failure_saying(severity: &str, code: &str, said: &str) -> Vec<u8> {
+    message(b'E', &diagnostic(severity, code, said))
+}
+
+pub fn failure(severity: &str, code: &str) -> Vec<u8> {
+    failure_saying(severity, code, "it does not go")
+}
+
+/// A failure behind which the session goes on.
+pub fn error(code: &str) -> Vec<u8> {
+    failure("ERROR", code)
+}
+
+pub fn notice() -> Vec<u8> {
+    message(b'N', &diagnostic("NOTICE", "00000", "by the way"))
+}
+
+fn diagnostic(severity: &str, code: &str, said: &str) -> Vec<u8> {
+    let fields = [("S", severity), ("V", severity), ("C", code), ("M", said), ("D", said)];
+    let mut body: Vec<u8> = fields.iter().flat_map(|(name, value)| ended(&[*name, *value].concat())).collect();
+    body.push(0);
+    body
+}
+
+pub fn parsed() -> Vec<u8> {
+    message(b'1', &[])
+}
+
+pub fn bound() -> Vec<u8> {
+    message(b'2', &[])
+}
+
+pub fn closed() -> Vec<u8> {
+    message(b'3', &[])
+}
+
+pub fn suspended() -> Vec<u8> {
+    message(b's', &[])
+}
+
+/// The types of the parameters of a statement.
+pub fn parameters(types: &[DataType]) -> Vec<u8> {
+    let mut body = (types.len() as u16).to_be_bytes().to_vec();
+    for data_type in types {
+        body.extend_from_slice(&data_type.oid().to_be_bytes());
+    }
+    message(b't', &body)
+}
+
+/// The columns of an answer.
+pub fn columns_of(named: &[(&str, DataType)]) -> Vec<u8> {
+    let mut body = (named.len() as u16).to_be_bytes().to_vec();
+    for (name, data_type) in named {
+        body.extend_from_slice(&ended(name));
+        // No table, and a value of any length in text.
+        body.extend_from_slice(&[0; 6]);
+        body.extend_from_slice(&data_type.oid().to_be_bytes());
+        body.extend_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0]);
+    }
+    message(b'T', &body)
+}
+
+/// The columns of an answer: one of the type `text`.
+pub fn columns() -> Vec<u8> {
+    columns_of(&[("it", DataType::TEXT)])
+}
+
+/// The word in the place of the columns, for a statement that answers no rows.
+pub fn no_columns() -> Vec<u8> {
+    message(b'n', &[])
+}
+
+/// A row of these values, each of them NULL where it is `None`.
+pub fn data(values: &[Option<&[u8]>]) -> Vec<u8> {
+    let mut body = (values.len() as u16).to_be_bytes().to_vec();
+    for value in values {
+        match value {
+            None => body.extend_from_slice(&[0xff; 4]),
+            Some(value) => {
+                body.extend_from_slice(&(value.len() as u32).to_be_bytes());
+                body.extend_from_slice(value);
+            }
+        }
+    }
+    message(b'D', &body)
+}
+
+/// A row with one value.
+pub fn row(value: &str) -> Vec<u8> {
+    data(&[Some(value.as_bytes())])
+}
+
+pub fn complete(tag: &str) -> Vec<u8> {
+    message(b'C', &ended(tag))
+}
+
+/// The end of a statement without a word in it.
+pub fn empty_query() -> Vec<u8> {
+    message(b'I', &[])
+}
+
+pub fn copy_asks() -> Vec<u8> {
+    message(b'G', &[0, 0, 1, 0, 0])
+}
+
+pub fn copy_sends() -> Vec<u8> {
+    message(b'H', &[0, 0, 1, 0, 0])
+}
+
+pub fn copy_data(data: &str) -> Vec<u8> {
+    message(b'd', data.as_bytes())
+}
+
+pub fn copy_done() -> Vec<u8> {
+    message(b'c', &[])
+}
+
+/// What a statement without parameters gets that is prepared and described.
+pub fn described_as(named: &[(&str, DataType)]) -> Vec<u8> {
+    [parsed(), parameters(&[]), columns_of(named)].concat()
+}
+
+/// The same with the one column of `columns`.
+pub fn described() -> Vec<u8> {
+    [parsed(), parameters(&[]), columns()].concat()
+}
+
+/// The same, and bound.
+pub fn started() -> Vec<u8> {
+    [described(), bound()].concat()
+}
+
+/// A row, the end of the statement, and the end of the sequence.
+pub fn row_and_end(value: &str, status: u8) -> Vec<u8> {
+    [row(value), done("SELECT 1", status)].concat()
+}
+
+/// The whole answer to the first use of a statement that gives one row.
+pub fn first_answer(value: &str) -> Vec<u8> {
+    [started(), row_and_end(value, IDLE)].concat()
+}
+
+/// The end of the last statement, and with it of what the client asked for. It is the whole answer to a script that
+/// gives no row.
+pub fn done(tag: &str, status: u8) -> Vec<u8> {
+    [complete(tag), ready(status)].concat()
+}
+
+/// The answer to a script that gives one row.
+pub fn script_answer(value: &str) -> Vec<u8> {
+    [columns(), row_and_end(value, IDLE)].concat()
+}
+
+/// The answer to a script that is refused.
+pub fn refused(code: &str, status: u8) -> Vec<u8> {
+    [error(code), ready(status)].concat()
+}

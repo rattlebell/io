@@ -45,24 +45,29 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
 6. **No `unsafe` where `std` has a safe way.** **Differs:** `fundamentals` has none at all. Where `std` leaves no other
    way to the operating system, one small block may stand, with a comment that gives its reason. No package needs one so
    far.
-7. **Tests live in `tests/src/<name>.rt`**, outside the package folder, since a pack takes every allowed file below it.
-   The module names no dialect: a submodule of `tests/src/main.rt` is in the Rust dialect with it, unless it names
-   another, as `lawful.rt` does. Its `pub fn run()` checks known answers from the RFC or the standard of the format, and
-   calls `holds_laws` of `tests/src/lawful.rt` with each public type that derives every lawful trait, so the build
-   refuses a type that is only loose. A type that derives fewer of them under rule 3, or has only one value, takes the
-   helper of each trait it derives instead.
+7. **Tests live in `tests/<name>/`**, a program outside the package folder, since a pack takes every allowed file below
+   it. It checks known answers from the RFC or the standard of the format, and calls `holds_laws` of
+   `tests/kit/src/lawful.rt` with each public type that derives every lawful trait, so the build refuses a type that is
+   only loose. A type that derives fewer of them under rule 3, or has only one value, takes the helper of each trait it
+   derives instead.
+
+   **Differs:** a new package has a test program of its own, since the verified build bounds the size of a program, as
+   "The verified build" below says. The older ones share `tests`, the program `io_tests`, with a module
+   `tests/src/<name>.rt` each. One moves out of it once the program comes near that bound again.
 
    **Differs:** a test may open sockets, on the loopback interface alone, on a port the system picks. It waits for what
-   it expects and not for a time, and where a deadline is the thing tested, it sets a short one. `tests/src/runtime.rt`
-   holds the runtime, the port, and the patience of such a test. Beside it, `memory.rt` holds two sockets in memory for
-   one that needs no kernel, `peer.rt` the raw end of a connection, and `http_server.rt` and `tls_server.rt` a server.
+   it expects and not for a time, and where a deadline is the thing tested, it sets a short one. `tests/kit`, a library,
+   holds what the programs share: `runtime.rt` the runtime, the port, and the patience of such a test, `memory.rt` two
+   sockets in memory for one that needs no kernel, and `tls_server.rt` a server. `tests/src/peer.rt`, the raw end of a
+   connection, and `tests/src/http_server.rt` serve `io_tests` alone so far.
 
    **Differs:** a test may talk to a foreign program as its peer. Rattle starts no process, so a script does, which runs
-   the test program beside the peer and names the port in the environment: `scripts/with-tls-peer.sh` starts the server
+   a test program beside the peer and names the port in the environment: `scripts/with-tls-peer.sh` starts the server
    of `openssl` for `tls_async`, `scripts/with-redis-peers.sh` takes the containers of Redis and Valkey that CI runs for
-   `redis_async`, and `scripts/check-autobahn.sh`, a job of CI of its own, starts the Autobahn test suite for
-   `websocket_async`. Without the peer the test program says that it left it out, and passes. So a peer only confirms:
-   each behaviour is also held against a server or a client inside the test program.
+   `redis_async`, `scripts/with-postgres-peers.sh` those of PostgreSQL for `postgres_async`, and
+   `scripts/check-autobahn.sh`, a job of CI of its own, starts the Autobahn test suite for `websocket_async`. Without
+   the peer the test program says that it left it out, and passes. So a peer only confirms: each behaviour is also held
+   against a server or a client inside the test program.
 8. **`proofs/Lib.antt` and nothing else of proofs.** **Differs:** safe code that calls the kernel or awaits a future
    leaves goals, so each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default
    tactic of Rattle try them. No function states a contract yet, as "State" in the README says, so no manifest has a
@@ -70,16 +75,20 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
 9. **No `minimumReleaseAgeExclude` in the manifest of a package.** bell reads it only in the root project of an install,
    so in a package it does nothing. The README shows the line a project of a user adds.
 
-   **Differs:** the packages here depend on published versions, so the private programs of this repository, `tests` and
-   those under `examples`, name `rattlebell__*` there, and `beasync` alone beside it while the pinned version is younger
-   than 72 hours. Version 0.1.0 of `beasync` is older than that from 2026-12-26 on: take its name out then.
+   **Differs:** the packages here depend on published versions, so the private programs of this repository, those of the
+   tests and those under `examples`, name `rattlebell__*` there, and `beasync` alone beside it while the pinned version
+   is younger than 72 hours. Version 0.1.0 of `beasync` is older than that from 2026-12-26 on: take its name out then.
 
 Every public item has a doc comment.
 
 ## The verified build
 
-CI holds every package, the test program, and each example to `bell check`, the verified build of bell. "Checking it on
+CI holds every package, each test program, and each example to `bell check`, the verified build of bell. "Checking it on
 your machine" in the README says how to run it.
+
+It proves a program as one, in a number of steps that nothing raises. A program past it ends as undecided, and the log
+says "in `Program`" and "stopped at the step limit". The tests of eight packages fit into one program, those of nine did
+not. So a new package has a test program of its own.
 
 With the bell of the image `scripts/check-verified-build.sh` runs in, which calls itself 0.3.0, the verified build
 leaves a crate undecided, and so fails, at forms that `bell build` takes:
@@ -103,6 +112,17 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes:
   `ByLifetimes`. Return a struct with an `async` method in its place, as the `Driver` there. A test helper generic over
   a `Socket` that returned a handler as `impl Fn` beside a channel failed the same way; return the part that names no
   socket, as `handing_out` in the tests of `websocket_async`.
+- **A type of a program that rests on an impl whose methods give futures**, such as a struct with a field
+  `Pool<Lifecycle>` or `Client<Stream>` where the parameter has the bound of an `async` trait. The log says "proofs
+  don't support a type" that "depends on an impl whose method gives a future yet". A value in a function passes. So a
+  package whose types a program keeps in its own structs hides the sockets once behind a `dyn`, as `dialing` of
+  `postgres_async` does, and gives types without a parameter.
+- **A `dyn` whose boxed future is the future of a trait method itself**, such as `Box::pin(Socket::read(self, buffer))`.
+  The log says "no proof can be generated yet for a `dyn` that hides a generic associated type with a lifetime". Box an
+  `async` block that awaits it.
+- **A `join` of `beasync` around a call whose output borrows**, such as one that gives a `Transaction<'_>`. The log says
+  that "the proof generated for" the function "doesn't check". `timeout` and `race` around the same call pass, and so
+  does a `join` within a function of your own whose output is a type parameter: `T` with `F: Future<Output = T>`.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.
@@ -133,10 +153,10 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 - `packages/<name>/`, where `rattlebell__<name>` is a package name bell takes, which `scripts/check.sh` checks, with
   `rattlebell.json` (name `rattlebell__<name>`, version `0.1.0`, license `Apache-2.0`, the repository, keywords),
   `README.md`, `src/lib.rt`, and `LICENSE` and `proofs/Lib.antt` with the bytes of those at the root.
-- In `tests/rattlebell.json`, the dependency `"rattlebell__<name>": { "path": "../packages/<name>" }`, then
-  `bell install` in `tests/` to renew the lock.
-- In `tests/src/main.rt`, the line `mod <name>;` and, in `main`, the call `<name>::run();` on a line of its own, and
-  the module `tests/src/<name>.rt`.
+- `tests/<name>/`, its test program, such as `tests/postgres_async`: a manifest with the toolchain of
+  `tests/rattlebell.json` and the dependency `"rattlebell__<name>": { "path": "../../packages/<name>" }`, the lock that
+  `bell install` writes, and `src/main.rt`, which takes what it needs from `tests/kit`. With each new test program,
+  `timeout-minutes` of the job `verified-build` in `.github/workflows/ci.yml` grows by 60.
 - **Differs:** the section `0.1.0` of `CHANGELOG.md` comes with the pull request that adds the package, once its number
   is known, so that the package stands on `main` ready for its release tag.
 - An example is a private program in `examples/<name>/`, with its own manifest and lock and the toolchain of

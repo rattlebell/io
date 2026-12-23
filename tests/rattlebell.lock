@@ -7,6 +7,19 @@
       "integrity": "sha256-s9uUDkfuYvMRe3ACr1PGNQGgjrJgPivdCyKOCOfdFng=",
       "dependencies": []
     },
+    "io_test_kit": {
+      "source": "path",
+      "path": "kit",
+      "dependencies": [
+        "beasync",
+        "rattlebell__base64",
+        "rattlebell__modular",
+        "rattlebell__net_async",
+        "rattlebell__sha2",
+        "rattlebell__tls_keys",
+        "rattlebell__x25519"
+      ]
+    },
     "rattlebell__aead": {
       "source": "registry",
       "version": "0.1.0",
@@ -32,8 +45,8 @@
     },
     "rattlebell__datetime": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-Eo2unMurVtaLHzzJ70eFYVhOM7FRHEzjg4zk/AuYHSo=",
+      "version": "0.1.1",
+      "integrity": "sha256-V5nVFwPh5xuE1GDUnI6m8dC/isAAlv9ku6124k/vMxo=",
       "dependencies": []
     },
     "rattlebell__der": {

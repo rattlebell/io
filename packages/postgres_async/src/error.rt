@@ -1,0 +1,289 @@
+#![dialect(Rust)]
+
+//! Why something failed. No error shows a password, a value of a row or a parameter, or the text of the server, which
+//! may repeat one.
+
+use std::fmt;
+use std::io;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__net_async::ConnectError;
+use rattlebell__postgres::{
+    ConnectionError, DataType, DecodeError, Diagnostic, MessageError, OptionsError, ProtocolErrorKind, SendError,
+    TlsAnswerError,
+};
+use rattlebell__secure_random::SourceError;
+use rattlebell__tls_async::{HandshakeError, RootsError, ServerNameError};
+
+/// Why a call on a connection failed. It may hold an error of the kernel, which has no comparison and no hash, so it
+/// has none.
+#[derive(Debug)]
+pub enum Error {
+    /// The server refused the statement. The connection goes on, unless the severity is `FATAL`.
+    Server(ServerError),
+    /// `Deadlines::call` passed. The statement may have run or may still run. The connection goes on: its next call
+    /// first waits for the rest of this one, which `Connection::cancel_request` shortens.
+    TimedOut,
+    /// The socket failed, or the server ended the connection without a word, the kind `UnexpectedEof`. What was
+    /// under way may have run or not.
+    Socket(io::Error),
+    /// The connection had ended before, or the server broke the protocol. A statement that starts a COPY and came by
+    /// another way than `copy_in` or `copy_out` ends it too, with `ProtocolErrorKind::Copy`.
+    Ended(ConnectionError),
+    /// The statement fits into no message of the protocol, such as one with a zero byte. Nothing of it was sent.
+    Request(MessageError),
+    /// The server answered the commit with a rollback, since a statement of the transaction had failed.
+    RolledBack,
+    /// A transaction is open, and the call begins one.
+    TransactionOpen,
+    /// The statement given to `copy_in` is no `COPY ... FROM STDIN`, or the one given to `copy_out` no
+    /// `COPY ... TO STDOUT`. It may have run.
+    NotACopy,
+    /// The rows of the answer are more than `ResponseLimits::result`. The connection ended.
+    ResultTooLarge,
+    /// A column of a row does not hold what was asked for.
+    Column(ColumnError),
+    /// No connection came about, where a call opens one by itself, as `Subscription::next` does.
+    Open(OpenError),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Server(error) => write!(f, "{}", error),
+            Error::TimedOut => write!(f, "the server did not answer in time"),
+            Error::Socket(error) => write!(f, "the socket failed: {}", error),
+            Error::Ended(ConnectionError::Protocol(error)) if error.kind == ProtocolErrorKind::Copy => {
+                write!(f, "a statement started a COPY, which only copy_in and copy_out may do")
+            }
+            Error::Ended(error) => write!(f, "the connection takes no more statements: {}", error),
+            Error::Request(error) => write!(f, "the statement can not be sent: {}", error),
+            Error::RolledBack => write!(f, "the transaction was rolled back, since a statement of it had failed"),
+            Error::TransactionOpen => write!(f, "a transaction is open already"),
+            Error::NotACopy => write!(f, "the statement is no COPY in this direction"),
+            Error::ResultTooLarge => write!(f, "the answer has more bytes than the limit allows"),
+            Error::Column(error) => write!(f, "{}", error),
+            Error::Open(error) => write!(f, "{}", error),
+        }
+    }
+}
+
+impl From<ColumnError> for Error {
+    fn from(error: ColumnError) -> Error {
+        Error::Column(error)
+    }
+}
+
+impl From<OpenError> for Error {
+    fn from(error: OpenError) -> Error {
+        Error::Open(error)
+    }
+}
+
+impl From<SendError> for Error {
+    fn from(error: SendError) -> Error {
+        match error {
+            SendError::Message(error) => Error::Request(error),
+            SendError::Ended(error) => Error::Ended(error),
+            // A connection reaches its caller behind the first `Ready`.
+            SendError::NotReady => Error::Ended(ConnectionError::Closed),
+        }
+    }
+}
+
+/// What the server said about an error.
+///
+/// Its own `Display` and `Debug` show the SQLSTATE and the names of what it is about, and leave out the message, the
+/// detail, the hint, and the context, since the server repeats values of the statement and of rows in them.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ServerError {
+    /// All that the server said, field by field, such as `diagnostic.code`, `diagnostic.constraint`, and
+    /// `diagnostic.table`. The `Display` and the `Debug` of this field show the message, so think before you log it.
+    pub diagnostic: Box<Diagnostic>,
+}
+
+impl fmt::Display for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let diagnostic = &self.diagnostic;
+        write!(f, "the server answered {} with the SQLSTATE {}", diagnostic.severity, diagnostic.code)?;
+        let names = [
+            ("constraint", &diagnostic.constraint),
+            ("column", &diagnostic.column),
+            ("table", &diagnostic.table),
+            ("schema", &diagnostic.schema),
+        ];
+        for (kind, name) in names {
+            if let Some(name) = name {
+                write!(f, ", {} {:?}", kind, name)?;
+            }
+        }
+        if let Some(position) = diagnostic.position {
+            write!(f, ", at character {} of the statement", position)?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ServerError({})", self)
+    }
+}
+
+/// Why no connection to the server came about. It may hold an error of the kernel, which has no comparison and no hash,
+/// so it has none.
+#[derive(Debug)]
+pub enum OpenError {
+    /// `Deadlines::connect` passed, which holds the lookup, TLS, and the login together.
+    TimedOut,
+    /// The host was not reached.
+    Unreachable(ConnectError),
+    /// The socket failed during the login, or the server ended the connection without a word.
+    Socket(io::Error),
+    /// The server speaks no TLS, and `TlsMode` asks for it.
+    NoTls,
+    /// What answered the request for TLS was no answer to it.
+    TlsAnswer(TlsAnswerError),
+    /// The host is no name a certificate can be for.
+    ServerName(ServerNameError),
+    /// There are no roots to check the certificate of the server against.
+    Roots(RootsError),
+    /// The TLS handshake failed: the certificate does not hold, or the server has no TLS 1.3 or no key exchange with
+    /// X25519. PostgreSQL has the latter from version 18 on, and an older one refuses with the alert
+    /// `HANDSHAKE_FAILURE`.
+    Tls(HandshakeError),
+    /// The server refused the login, such as for a wrong password with the SQLSTATE `28P01`.
+    Refused(ServerError),
+    /// The login failed on this side: the server did not prove to know the password, asks for a method this package
+    /// does not speak, or broke the protocol.
+    Ended(ConnectionError),
+    /// The user, the database, the password, or a parameter of the config can not be sent.
+    Options(OptionsError),
+    /// The kernel gave no random bytes, so there is no login.
+    Random(SourceError),
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OpenError::TimedOut => write!(f, "the server was not reached in time"),
+            OpenError::Unreachable(error) => write!(f, "{}", error),
+            OpenError::Socket(error) => write!(f, "the socket failed during the login: {}", error),
+            OpenError::NoTls => write!(f, "the server speaks no TLS"),
+            OpenError::TlsAnswer(error) => write!(f, "{}", error),
+            OpenError::ServerName(error) => write!(f, "the host fits no certificate: {}", error),
+            OpenError::Roots(error) => write!(f, "{}", error),
+            OpenError::Tls(error) => write!(f, "{}", error),
+            OpenError::Refused(error) => write!(f, "the login was refused: {}", error),
+            OpenError::Ended(error) => write!(f, "the login failed: {}", error),
+            OpenError::Options(error) => write!(f, "the config can not be sent: {}", error),
+            OpenError::Random(error) => write!(f, "there are no random bytes for a login: {}", error),
+        }
+    }
+}
+
+/// Why a column of a row does not give what was asked for. Its number counts from 0. It never holds the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ColumnError {
+    /// The row has no column of this name or number.
+    Missing,
+    /// Two columns have this name. Read them by their number, or name them apart in the statement.
+    Ambiguous,
+    /// The value is NULL, and the type asked for has no place for it. Ask for an `Option`.
+    Null {
+        /// The number of the column.
+        column: usize,
+    },
+    /// The value is of another type than the one asked for, or beyond its range.
+    WrongType {
+        /// The number of the column.
+        column: usize,
+        /// The type of the column.
+        data_type: DataType,
+    },
+    /// The bytes are no value of the type of the column.
+    Malformed {
+        /// The number of the column.
+        column: usize,
+        /// What is wrong with them.
+        error: DecodeError,
+    },
+}
+
+impl fmt::Display for ColumnError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ColumnError::Missing => write!(f, "the row has no such column"),
+            ColumnError::Ambiguous => write!(f, "two columns of the row have this name"),
+            ColumnError::Null { column } => write!(f, "column {} is NULL", column),
+            ColumnError::WrongType { column, data_type } => {
+                write!(f, "column {} of the type with the OID {} does not fit", column, data_type.oid())
+            }
+            ColumnError::Malformed { column, error } => write!(f, "column {}: {}", column, error),
+        }
+    }
+}
+
+/// Why a text is no URL of a server. An offset counts bytes of the text from 0. No byte of the text is given, since a
+/// password with an unescaped sign ends up in any part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum UrlError {
+    /// The text is no URI, such as for a sign that has to be written as a percent escape.
+    Syntax {
+        /// Where the fault stands.
+        offset: usize,
+    },
+    /// The scheme is neither `postgresql` nor `postgres`.
+    Scheme,
+    /// The host is one this package does not reach: a list of several, or the folder of a Unix socket.
+    Host {
+        /// Where the host stands.
+        offset: usize,
+    },
+    /// No user is named. This package reads no user from the system.
+    NoUser,
+    /// A parameter this package does not take. The README lists those it does.
+    Parameter {
+        /// Where its name stands.
+        offset: usize,
+    },
+    /// The value of a parameter is none it takes, or one this package can not hold, such as `channel_binding=require`.
+    Value {
+        /// Where the value stands.
+        offset: usize,
+    },
+}
+
+impl fmt::Display for UrlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UrlError::Syntax { offset } => write!(f, "the URL has a fault at offset {}", offset),
+            UrlError::Scheme => write!(f, "the scheme of the URL is not postgresql"),
+            UrlError::Host { offset } => write!(f, "the host at offset {} is no single name or address", offset),
+            UrlError::NoUser => write!(f, "the URL names no user"),
+            UrlError::Parameter { offset } => write!(f, "the parameter at offset {} is not supported", offset),
+            UrlError::Value { offset } => write!(f, "the value at offset {} is not supported", offset),
+        }
+    }
+}
+
+/// Why a text is no name of a channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ChannelError {
+    /// The name is empty.
+    Empty,
+    /// The name has more than 63 bytes, which the server would cut off.
+    TooLong,
+    /// The name has a zero byte.
+    ZeroByte,
+}
+
+impl fmt::Display for ChannelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ChannelError::Empty => write!(f, "a channel without a name"),
+            ChannelError::TooLong => write!(f, "a name of a channel with more than 63 bytes"),
+            ChannelError::ZeroByte => write!(f, "a name of a channel with a zero byte"),
+        }
+    }
+}
