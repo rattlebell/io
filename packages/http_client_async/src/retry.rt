@@ -3,7 +3,9 @@
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::time::Duration;
 
-use rattlebell__http_client::{Body, Failure, Request};
+use rattlebell__http_client::{Body, Failure, Request, ResponseError};
+
+use crate::error::Error;
 
 /// How often and after which pause a request is sent again. `RetryPolicy::default()` sends none again.
 ///
@@ -53,6 +55,13 @@ pub(crate) fn is_repeatable(request: &Request) -> bool {
 /// Whether `request` may go out once more after `failure`: it can, and the server may get it twice.
 pub(crate) fn may_go_again(request: &Request, failure: Failure) -> bool {
     is_repeatable(request) && request.may_retry(failure)
+}
+
+/// Whether `error`, on a connection that has served before, means that the server closed it as idle while `request` was
+/// on its way, and `request` may go out once more.
+pub(crate) fn is_stale(request: &Request, error: &Error) -> bool {
+    matches!(error, Error::Response(ResponseError::ClosedBeforeResponse))
+        && error.failure().is_some_and(|failure| may_go_again(request, failure))
 }
 
 /// The least and the longest pause before `request` goes out again after `failure`, or `None` where the outcome is

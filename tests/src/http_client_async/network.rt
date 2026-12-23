@@ -45,6 +45,7 @@ pub fn run() {
     run_on_runtime(long_upload_behind_an_early_head);
     run_on_runtime(answer_at_the_last_byte_of_a_body);
     run_on_runtime(close_waits_for_an_origin_that_left);
+    run_on_runtime(client_dropped_beside_an_open_response);
 }
 
 fn with_connect(connect: Duration) -> Deadlines {
@@ -513,4 +514,19 @@ async fn close_waits_for_an_origin_that_left(handle: Handle) {
     assert_eq!(response.bytes(10).await.unwrap(), b"first last");
     within_patience(&handle, "the end of the client", client.close()).await;
     expect_close(&mut peer).await;
+}
+
+/// The idle connections close with the last clone, and the response in use can still be read.
+async fn client_dropped_beside_an_open_response(handle: Handle) {
+    let (client, arrivals) = dialing(&handle, plain());
+    let mut first = open(&client, &arrivals).await;
+    let (response, _) = join(client.get(URL).send(), answer(&mut first, HALF)).await;
+    let mut response = response.unwrap();
+    let mut second = open(&client, &arrivals).await;
+
+    drop(client);
+    expect_close(&mut second).await;
+    first.send(b" last").await;
+    assert_eq!(response.bytes(10).await.unwrap(), b"first last");
+    expect_close(&mut first).await;
 }

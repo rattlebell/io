@@ -3,7 +3,8 @@
 
 use beasync::{join, Handle};
 use rattlebell__http_client_async::{
-    BodyError, Client, Error, HandshakeError, Proxy, Settings, SettingsError, TlsError, Trust,
+    BodyError, ChainError, ChainErrorKind, Client, Error, HandshakeError, Proxy, Settings, SettingsError, TlsError,
+    Trust,
 };
 use rattlebell__tls_async::pem::parse_roots;
 use rattlebell__tls_async::read_system_roots;
@@ -98,7 +99,12 @@ async fn servers_that_prove_nothing(handle: Handle) {
     let error = error_of_handshake(&handle, ROOT, other_protocol).await;
     assert!(matches!(error, Some(Error::Tls(HandshakeError::Tls(TlsError::InvalidAlpnProtocol)))), "{:?}", error);
     let error = error_of_handshake(&handle, STRANGER, Script::default()).await;
-    assert!(matches!(error, Some(Error::Tls(HandshakeError::Tls(TlsError::InvalidChain(_))))), "{:?}", error);
+    match error {
+        Some(Error::Tls(HandshakeError::Tls(TlsError::InvalidChain(ChainError { kind, .. })))) => {
+            assert_eq!(kind, ChainErrorKind::UnknownIssuer);
+        }
+        _ => panic!("{:?}", error),
+    }
 }
 
 async fn error_of_handshake(handle: &Handle, root: &str, script: Script) -> Option<Error> {

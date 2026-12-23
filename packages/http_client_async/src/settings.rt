@@ -71,8 +71,9 @@ pub struct Limits {
     pub connections: usize,
     /// The most connections to one origin that lie idle.
     pub idle: usize,
-    /// The most origins the client keeps connections to. For one more, the origin asked longest ago leaves: its
-    /// connections close once no request uses one of them any more. With 0 the client keeps one.
+    /// The most origins the client keeps connections to. For one more, the origin asked longest ago leaves: its idle
+    /// connections close at once, or as soon as no request to it waits for the head of its response any more, and those
+    /// in use close when they come back. With 0 the client keeps one.
     pub origins: usize,
     /// How old a connection may be to take another request.
     pub life: Duration,

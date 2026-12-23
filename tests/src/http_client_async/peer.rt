@@ -5,11 +5,10 @@
 use beasync::net::TcpListener;
 use beasync::{join, Handle};
 use rattlebell__http_client_async::{
-    Client, Connector, Error, HandshakeError, Proxy, Settings, Socket, TlsError, Trust,
+    ChainError, ChainErrorKind, Client, Connector, Error, HandshakeError, Proxy, Settings, Socket, TlsError, Trust,
 };
 use rattlebell__net_async::write_all;
 use rattlebell__tls_async::pem::parse_roots;
-use rattlebell__tls_async::{ChainError, ChainErrorKind};
 
 use super::connector::{Connecting, Stream};
 use crate::certificates::ROOT;

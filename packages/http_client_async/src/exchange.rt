@@ -17,7 +17,7 @@ use rattlebell__http_client::{
 use rattlebell__net_async::Socket;
 
 use crate::body::{Aborted, Produce, Stream};
-use crate::deadlines::{Deadlines, End};
+use crate::deadlines::{deadline_of, Awaited, Deadlines, End};
 use crate::error::{BodyError, Error, Phase};
 use crate::retry::is_repeatable;
 use crate::transport::{Answer, Piece, Pieces, Waiting};
@@ -249,27 +249,6 @@ impl Upload {
         };
         self.waiting.extend_from_slice(&framed.map_err(Fault::Length)?);
         Ok(())
-    }
-}
-
-/// What an exchange waits for beside the next bytes of the response.
-#[derive(Clone, Copy, PartialEq)]
-enum Awaited {
-    /// The server has to take the next portion of the request.
-    Room,
-    /// The function of the body has to give its next bytes.
-    Body,
-    /// Nothing of the request is left.
-    Response,
-}
-
-/// The deadline of a wait for `awaited`, and which one it is, or `None` where only `Deadlines::whole` holds it.
-fn deadline_of(awaited: Awaited, has_head: bool, deadlines: &Deadlines) -> Option<(Phase, Duration)> {
-    match (awaited, has_head) {
-        (Awaited::Room, _) => Some((Phase::Pause, deadlines.pause)),
-        (Awaited::Body, false) => None,
-        (Awaited::Response, false) => Some((Phase::Head, deadlines.head)),
-        (Awaited::Body | Awaited::Response, true) => Some((Phase::Pause, deadlines.pause)),
     }
 }
 

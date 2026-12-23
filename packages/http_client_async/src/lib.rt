@@ -38,11 +38,12 @@ pub use rattlebell__http_client::{
     Authorization, AuthorizationError, ExtensionMethod, Headers, Method, RedirectError, RedirectPolicy, RequestError,
     ResponseError, SendError,
 };
-pub use rattlebell__json::{ParseError as JsonError, Value};
+pub use rattlebell__json::{ErrorKind as JsonErrorKind, ParseError as JsonError, Value};
 pub use rattlebell__multipart::{Part, WriteError as FormError};
 pub use rattlebell__net_async::{beasync_connector, beasync_sockets, ConnectError, Connector, Socket};
 pub use rattlebell__tls_async::{
-    ConfigError, HandshakeError, RootsError, ServerNameError, SourceError, TlsError, TrustAnchor,
+    AlertDescription, CertificateError, ChainError, ChainErrorKind, ConfigError, ExtensionFault, HandshakeError,
+    KnownExtension, MessageKind, RangeError, RootsError, ServerNameError, SourceError, TlsError, TrustAnchor,
 };
 pub use rattlebell__url::{Part as UrlPart, Url};
 pub use request::RequestBuilder;

@@ -177,7 +177,8 @@ them. After an `Err` each of them gives the same one for good.
 - `SettingsError`: `Roots`, `Tls`, `Proxy`, and `GuardWithProxy`.
 - `Phase`, the deadline that passed: `Connect`, `Head`, `Pause`, or `Whole`.
 
-The types inside them are given on, so a caller needs no other dependency to tell them apart.
+The types inside them are given on, so a caller needs no other dependency to tell them apart. One is missing: the
+`DerError` of `CertificateError::Encoding`, which `rattlebell__x509` does not give on either.
 
 `Deadlines`, `Limits`, `RetryPolicy`, `Trust`, `Reach`, `Phase`, `BodyError`, `Aborted`, `Sent`, and `Reply` have the
 lawful `Eq`, `Ord`, and `Hash`. `Error` and `SettingsError` may hold an error of the kernel, which has neither, so they

@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use beasync::sync::channel::Sender;
 use beasync::Handle;
 use rattlebell__http_client::{
     Connection, Endpoint, Event, Exchange, Limits as MessageLimits, ResponseError, Tunnel,
@@ -48,6 +49,9 @@ pub(crate) struct Way<C> {
 pub(crate) struct Route<C> {
     pub(crate) way: Arc<Way<C>>,
     pub(crate) endpoint: Endpoint,
+    /// Nobody sends on it. A pool holds its route until the pool and each of its connections, a lent one too, are gone,
+    /// so the end of the channel tells `Network::close` that no pool of the client is left.
+    pub(crate) _in_use: Sender<()>,
 }
 
 impl<C: Connector> Route<C> {

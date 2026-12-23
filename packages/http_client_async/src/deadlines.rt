@@ -3,6 +3,8 @@
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::time::{Duration, Instant};
 
+use crate::error::Phase;
+
 /// How long a request waits. `Duration::MAX` waits for ever.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Deadlines {
@@ -31,6 +33,28 @@ impl Default for Deadlines {
             pause: Duration::from_secs(30),
             whole: Duration::from_secs(5 * 60),
         }
+    }
+}
+
+/// What an exchange waits for beside the next bytes of the response.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Awaited {
+    /// The server has to take the next portion of the request.
+    Room,
+    /// The function of the body has to give its next bytes.
+    Body,
+    /// Nothing of the request is left.
+    Response,
+}
+
+/// The deadline of a wait for `awaited`, and which one it is, or `None` where only `Deadlines::whole` holds it.
+/// `has_head` says whether the head of the response has come.
+pub(crate) fn deadline_of(awaited: Awaited, has_head: bool, deadlines: &Deadlines) -> Option<(Phase, Duration)> {
+    match (awaited, has_head) {
+        (Awaited::Room, _) => Some((Phase::Pause, deadlines.pause)),
+        (Awaited::Body, false) => None,
+        (Awaited::Response, false) => Some((Phase::Head, deadlines.head)),
+        (Awaited::Body | Awaited::Response, true) => Some((Phase::Pause, deadlines.pause)),
     }
 }
 
