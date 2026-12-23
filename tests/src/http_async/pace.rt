@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use rattlebell__http_async::pace::{decide_half_closed_wait, HeadWait, Pace};
+use rattlebell__http_async::pace::{decide_half_closed_wait, decide_write_portion, HeadWait, Pace};
 
 use crate::lawful;
 
@@ -14,6 +14,7 @@ pub fn run() {
     next_head();
     extremes_of_a_head();
     half_closed();
+    write_portions();
     lawful_traits();
 }
 
@@ -160,6 +161,33 @@ fn half_closed() {
     assert_eq!(left(60, 11), Duration::ZERO);
     assert_eq!(decide_half_closed_wait(Duration::MAX, seconds(1), Duration::MAX), Duration::MAX - seconds(1));
     assert_eq!(decide_half_closed_wait(Duration::ZERO, Duration::ZERO, Duration::ZERO), Duration::ZERO);
+}
+
+fn write_portions() {
+    const MOST: usize = 16 * 1024;
+    const MAX: Duration = Duration::MAX;
+
+    // Half of the shorter of the two, at 100 bytes per second.
+    assert_eq!(decide_write_portion(ten(), seconds(60), 100), 500);
+    assert_eq!(decide_write_portion(seconds(60), ten(), 100), 500);
+    assert_eq!(decide_write_portion(Duration::from_millis(30), ten(), 100), 1);
+    assert_eq!(decide_write_portion(Duration::from_millis(50), ten(), 100), 2);
+    // The defaults.
+    assert_eq!(decide_write_portion(seconds(30), seconds(60), 1024), 15 * 1024);
+
+    assert_eq!(decide_write_portion(seconds(32), seconds(32), 1024), MOST);
+    assert_eq!(decide_write_portion(seconds(33), seconds(33), 1024), MOST);
+    assert_eq!(decide_write_portion(MAX, MAX, u32::MAX), MOST);
+    assert_eq!(decide_write_portion(MAX, MAX, 1), MOST);
+
+    // Never nothing.
+    assert_eq!(decide_write_portion(Duration::from_nanos(1), ten(), 1), 1);
+    assert_eq!(decide_write_portion(Duration::ZERO, ten(), u32::MAX), 1);
+    assert_eq!(decide_write_portion(ten(), Duration::ZERO, 100), 1);
+
+    // No rate asks for a small portion.
+    assert_eq!(decide_write_portion(ten(), ten(), 0), MOST);
+    assert_eq!(decide_write_portion(Duration::ZERO, Duration::ZERO, 0), MOST);
 }
 
 fn lawful_traits() {

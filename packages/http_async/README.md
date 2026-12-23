@@ -57,10 +57,9 @@ it only for a project whose root manifest lists it:
 ## Why the program declares the sockets
 
 `beasync_sockets!(Listening, Stream)` writes two types into your program: `Listening` around a `TcpListener` of
-`beasync`, which `serve` takes, and `Stream` around a `TcpStream`, which an upgrade hands over. The package cannot hold
-them itself: the verified build of bell takes no library that awaits a socket of `beasync`, though it takes a program
-that does. So the server is written over the traits `Listener` and `Socket`, and the macro implements them where the
-verified build accepts it. Anything else that reads and writes bytes can implement them too.
+`beasync`, which `serve` takes, and `Stream` around a `TcpStream`, which an upgrade hands over. The macro and the traits
+it implements, `Listener` and `Socket`, are those of [`rattlebell__net_async`][net_async], whose README says why a
+program declares its sockets, and this package gives them on under its own name.
 
 ## API
 
@@ -70,7 +69,7 @@ verified build accepts it. Anything else that reads and writes bytes can impleme
   `stop` is ready, such as the receiver of a `beasync::sync::oneshot`, or for ever with `std::future::pending::<()>()`.
   It returns once every handler has ended or is dropped, and with an `Err` where the listener broke for good.
 - `Settings`: `limits: Limits`, `deadlines: Deadlines`, and `connections: usize`, the most at one time, 1024.
-- `Listener` and `Socket`: the traits above. `beasync_sockets!`: the macro above.
+- `Listener`, `Socket`, and `beasync_sockets!`: the traits and the macro above, those of `rattlebell__net_async`.
 
 A handler is a `Fn(Request<Incoming>)` that gives a future of a `Response<Body>`, or of an `Answer<S>` where it may
 upgrade. The calls of one connection come one after another, those of several at the same time.
@@ -164,7 +163,8 @@ The module `protocol` is the server side of HTTP/1.1 as values, for another runt
 - `Limits`, as above.
 
 Beside it stand `pace::Pace`, the count behind `body`, `write`, and `slowest`; `pace::HeadWait`, the one behind `head`
-and `idle`; `pace::decide_half_closed_wait`, how long a client that ended its side keeps a streamed body; and
+and `idle`; `pace::decide_half_closed_wait`, how long a client that ended its side keeps a streamed body;
+`pace::decide_write_portion`, how many bytes the server writes before it waits until they are on their way; and
 `accepting::judge_accept_error`, which says by a `Retry` whether the server goes on after a failed accept.
 
 Every type of the message, of `protocol`, of `pace`, and of the settings, and every error has the lawful `Eq`, `Ord`,
@@ -233,4 +233,5 @@ Each of these gets the status named, and then the connection closes, since nothi
 Apache License 2.0, see [LICENSE](LICENSE).
 
 [beasync]: https://rattlebell.com/packages/beasync
+[net_async]: https://rattlebell.com/packages/rattlebell__net_async
 [repository]: https://github.com/rattlebell/io

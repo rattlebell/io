@@ -19,6 +19,7 @@
       "dependencies": [
         "beasync",
         "rattlebell__datetime",
+        "rattlebell__net_async",
         "rattlebell__url"
       ]
     },
@@ -27,6 +28,13 @@
       "version": "0.1.0",
       "integrity": "sha256-Jd4xo4kMlV3KD7iI5tNgPHrVQuQTu6dNMDoKhhOOxUA=",
       "dependencies": []
+    },
+    "rattlebell__net_async": {
+      "source": "path",
+      "path": "../../packages/net_async",
+      "dependencies": [
+        "beasync"
+      ]
     },
     "rattlebell__url": {
       "source": "registry",

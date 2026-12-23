@@ -1,15 +1,17 @@
 #![dialect(Rust)]
 
+use std::future::Future;
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use beasync::time::{sleep, timeout};
 use beasync::{yield_now, Handle};
+use rattlebell__net_async::Socket;
 
-use crate::pace::Pace;
+use crate::pace::{decide_write_portion, Pace};
 use crate::settings::Deadlines;
-use crate::socket::Socket;
 
 /// The calls of a socket after which a connection lets the others have a turn. beasync has no budget of its own, and a
 /// peer that always has bytes would hold a worker for ever.
@@ -21,15 +23,22 @@ pub(super) struct Link<S> {
     pub(super) deadlines: Deadlines,
     socket: S,
     calls: AtomicUsize,
-    /// When the peer last took a byte, or the start of the connection.
+    /// The most bytes of one write, behind which a flush tells that the peer took them.
+    portion: usize,
+    /// The longest wait of one call for the peer to take bytes.
+    slice: Duration,
+    /// What `Link::taken_at` gives.
     taken_at: Mutex<Instant>,
     /// Whether a write runs, or has failed, which leaves it so.
     is_writing: AtomicBool,
 }
 
-/// The longest wait for room to write. Linux tells of room only once a third of its buffer is free, which a slow but
-/// honest peer may put off beyond the deadline where the buffer is large. A new call takes the room there is.
-const WRITE_SLICE_MILLIS: u64 = 500;
+/// The most of `Link::slice`. Linux tells of room only once a third of its buffer is free, which a slow but honest peer
+/// may put off beyond a deadline where the buffer is large. A new call takes the room there is.
+const SLICE_MAX_MILLIS: u64 = 500;
+
+/// The least of `Link::slice`, since calls without a wait would hold the worker.
+const SLICE_MIN_MILLIS: u64 = 1;
 
 /// Why a read gave no byte.
 pub(super) enum Silence {
@@ -47,11 +56,16 @@ pub(super) struct Cut;
 impl<S: Socket> Link<S> {
     #[unconfined]
     pub(super) fn new(handle: &Handle, deadlines: Deadlines, socket: S) -> Link<S> {
+        let Deadlines { write, idle, slowest, .. } = deadlines;
+        // Half of `idle` leaves a peer that reads on the time to show it before `idle` is over.
+        let slice = (idle / 2).clamp(Duration::from_millis(SLICE_MIN_MILLIS), Duration::from_millis(SLICE_MAX_MILLIS));
         Link {
             handle: handle.clone(),
             deadlines,
             socket,
             calls: AtomicUsize::new(0),
+            portion: decide_write_portion(write, idle, slowest),
+            slice,
             taken_at: Mutex::new(Instant::now()),
             is_writing: AtomicBool::new(false),
         }
@@ -76,38 +90,55 @@ impl<S: Socket> Link<S> {
         }
     }
 
-    /// Writes `bytes`, one call at a time. After an `Err` it gives one for good, since a part of them may have gone
-    /// out, and the peer would read what follows as the rest of it.
+    /// Writes `bytes`, a portion at a time, and waits until each is on its way. After an `Err` it gives one for good,
+    /// since a part of them may have gone out, and the peer would read what follows as the rest of it.
     #[unconfined]
     pub(super) async fn write_all(&self, bytes: &[u8], pace: &mut Pace) -> Result<(), Cut> {
         if self.is_writing.swap(true, Ordering::Relaxed) {
             return Err(Cut);
         }
-        let mut written = 0;
-        while written < bytes.len() {
-            self.take_turn().await;
-            let most = pace.left().min(Duration::from_millis(WRITE_SLICE_MILLIS));
-            let begun = Instant::now();
-            let count = match timeout(&self.handle, most, self.socket.write(&bytes[written..])).await {
-                Ok(Ok(count)) if count > 0 => {
-                    *self.taken_at.lock().unwrap() = Instant::now();
-                    count
-                }
-                Ok(_) => return Err(Cut),
-                Err(_) => 0,
+        let mut left = bytes;
+        while !left.is_empty() {
+            let portion = &left[..left.len().min(self.portion)];
+            let count = match self.wait_for_peer(pace, self.socket.write(portion)).await? {
+                Some(0) => return Err(Cut),
+                Some(count) => count,
+                None => continue,
             };
-            // The last call comes with no time left, so it still takes the room that came during the wait before it.
-            if count == 0 && most.is_zero() {
-                return Err(Cut);
-            }
-            pace.count(begun.elapsed(), count);
-            written += count;
+            while self.wait_for_peer(pace, self.socket.flush()).await?.is_none() {}
+            // Only now, since a socket may keep back what `write` took.
+            pace.count(Duration::ZERO, count);
+            *self.taken_at.lock().unwrap() = Instant::now();
+            left = &left[count..];
         }
         self.is_writing.store(false, Ordering::Relaxed);
         Ok(())
     }
 
-    /// When the peer last took a byte, or the start of the connection.
+    /// Awaits a call of the socket that may have to wait for the peer to take bytes, and gives its output, or `None`
+    /// once its slice is over and a new call has to go on. The wait counts on `pace`; what the peer took by it is for
+    /// the caller to count.
+    #[unconfined]
+    async fn wait_for_peer<T, F>(&self, pace: &mut Pace, call: F) -> Result<Option<T>, Cut>
+    where
+        F: Future<Output = io::Result<T>>,
+    {
+        self.take_turn().await;
+        let left = pace.left();
+        let begun = Instant::now();
+        let output = match timeout(&self.handle, left.min(self.slice), call).await {
+            Ok(Ok(output)) => Some(output),
+            Ok(Err(_)) => return Err(Cut),
+            // The last call comes with no time left, so it still takes the room that came during the wait before it.
+            Err(_) if left.is_zero() => return Err(Cut),
+            Err(_) => None,
+        };
+        pace.count(begun.elapsed(), 0);
+        Ok(output)
+    }
+
+    /// When a portion of `write_all` was last on its way to the peer as a whole, or the start of the connection. The
+    /// peer may have taken a part of the next one since.
     #[unconfined]
     pub(super) fn taken_at(&self) -> Instant {
         *self.taken_at.lock().unwrap()

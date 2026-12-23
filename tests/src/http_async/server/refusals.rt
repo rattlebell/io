@@ -337,7 +337,7 @@ async fn client_that_resets_before_its_answer(handle: Handle) {
         let mut next = running.connect().await;
         next.send(&get("/fine")).await;
         // The handler keeps the only seat.
-        assert!(timeout(&handle, a_while(), next.stream.read(&mut [0; 1])).await.is_err());
+        assert!(timeout(&handle, a_while(), next.stream.0.read(&mut [0; 1])).await.is_err());
         work.gate.add_permits(1);
         assert_eq!(next.read_reply(false).await.body, b"fine");
     }

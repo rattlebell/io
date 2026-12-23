@@ -6,7 +6,6 @@ mod connection;
 mod message;
 mod server;
 mod settings;
-mod socket;
 
 pub mod accepting;
 pub mod pace;
@@ -17,4 +16,5 @@ pub use connection::{Answer, Upgrade, Upgraded};
 pub use message::{Authority, Headers, MessageError, Method, OtherMethod, Request, Response, Status, Target, Version};
 pub use server::serve;
 pub use settings::{Deadlines, Settings};
-pub use socket::{Listener, Socket};
+// The names a program of version 0.1.0 took from here.
+pub use rattlebell__net_async::{beasync_sockets, Listener, Socket};
