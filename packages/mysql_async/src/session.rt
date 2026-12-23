@@ -46,6 +46,10 @@ pub struct Session<S> {
     identity: Vec<Value>,
     /// What ended the connection in the drop of a guard, which could tell nobody.
     untold: Option<Error>,
+    /// `poll_settle`, for the drop of a guard. Reached through this field, it needs no `S: Socket`, so the type of a
+    /// guard has no such bound, with which no program could keep one in a struct of its own: the verified build takes
+    /// no type that rests on an impl whose methods give futures.
+    settling: fn(&mut Session<S>),
 }
 
 /// What the settings give a session, and a reset gives it again.
@@ -54,6 +58,20 @@ pub(crate) struct Bounds {
     pub(crate) answer_timeout: Duration,
     pub(crate) statement_cache: usize,
     pub(crate) max_result_bytes: usize,
+}
+
+/// What the drop of a guard needs.
+impl<S> Session<S> {
+    pub(crate) fn ledger(&mut self) -> &mut Ledger {
+        &mut self.ledger
+    }
+
+    /// Settles as far as that goes at once, since a drop cannot wait. The rest is left to the next `settle`, and so is
+    /// the error that ended the connection.
+    #[unconfined]
+    pub(crate) fn settle_at_once(&mut self) {
+        (self.settling)(self)
+    }
 }
 
 impl<S: Socket> Session<S> {
@@ -69,6 +87,7 @@ impl<S: Socket> Session<S> {
             bounds,
             identity: Vec::new(),
             untold: None,
+            settling: Session::poll_settle,
         }
     }
 
@@ -84,10 +103,6 @@ impl<S: Socket> Session<S> {
 
     pub(crate) fn max_result_bytes(&self) -> usize {
         self.bounds.max_result_bytes
-    }
-
-    pub(crate) fn ledger(&mut self) -> &mut Ledger {
-        &mut self.ledger
     }
 
     /// Notes who the session is after its login. As the first statement it brings the known state with it, which the
@@ -150,10 +165,9 @@ impl<S: Socket> Session<S> {
         self.end_if_elapsed(result)
     }
 
-    /// Settles as far as that goes at once, for the drop of a guard, which cannot wait. The rest is left to the next
-    /// `settle`, and so is the error that ended the connection.
+    /// `settle_at_once`: one poll of `settle`.
     #[unconfined]
-    pub(crate) fn settle_at_once(&mut self) {
+    fn poll_settle(&mut self) {
         let polled = pin!(self.settle()).poll(&mut Context::from_waker(Waker::noop()));
         if let Poll::Ready(Err(error)) = polled {
             self.untold = Some(error);

@@ -25,7 +25,7 @@ const MAX_WAIT_SECONDS: u64 = 365 * 24 * 60 * 60;
 /// - The end of the connection gives the lock back as well.
 ///
 /// It holds a session, so it has no `Debug`, no comparison, and no `Hash`.
-pub struct NamedLock<'a, S: Socket> {
+pub struct NamedLock<'a, S> {
     session: &'a mut Session<S>,
     /// `None` once its release is owed.
     name: Option<String>,
@@ -95,7 +95,9 @@ impl<S: Socket> NamedLock<'_, S> {
     pub async fn lock(&mut self, name: &str, wait: Duration) -> Result<Option<NamedLock<'_, S>>, Error> {
         lock(self.session, name, wait).await
     }
+}
 
+impl<S> NamedLock<'_, S> {
     fn owe_release(&mut self) {
         if let Some(name) = self.name.take() {
             self.session.ledger().owe_release(name);
@@ -103,7 +105,7 @@ impl<S: Socket> NamedLock<'_, S> {
     }
 }
 
-impl<S: Socket> Deref for NamedLock<'_, S> {
+impl<S> Deref for NamedLock<'_, S> {
     type Target = Session<S>;
 
     fn deref(&self) -> &Session<S> {
@@ -111,13 +113,13 @@ impl<S: Socket> Deref for NamedLock<'_, S> {
     }
 }
 
-impl<S: Socket> DerefMut for NamedLock<'_, S> {
+impl<S> DerefMut for NamedLock<'_, S> {
     fn deref_mut(&mut self) -> &mut Session<S> {
         self.session
     }
 }
 
-impl<S: Socket> Drop for NamedLock<'_, S> {
+impl<S> Drop for NamedLock<'_, S> {
     #[unconfined]
     fn drop(&mut self) {
         self.owe_release();

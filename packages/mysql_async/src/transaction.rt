@@ -56,7 +56,7 @@ impl Isolation {
 ///   back.
 ///
 /// It holds a session, so it has no `Debug`, no comparison, and no `Hash`.
-pub struct Transaction<'a, S: Socket> {
+pub struct Transaction<'a, S> {
     session: &'a mut Session<S>,
     /// 0 for the transaction itself, and one more for each savepoint around this one and for this one.
     depth: u32,
@@ -103,9 +103,8 @@ impl<S: Socket> Transaction<'_, S> {
     /// statement such as `CREATE TABLE` kept what ran before. The connection goes on.
     #[unconfined]
     pub async fn rollback(self) -> Result<(), Error> {
-        // First, so that the rollback is owed wherever this call is dropped.
-        self.session.ledger().owe_rollback(self.depth);
         let is_lost = self.session.has_lost_transaction().await?;
+        self.session.ledger().owe_rollback(self.depth);
         self.session.settle().await?;
         if is_lost {
             return Err(Error::TransactionLost);
@@ -136,7 +135,7 @@ impl<S: Socket> Transaction<'_, S> {
     }
 }
 
-impl<S: Socket> Deref for Transaction<'_, S> {
+impl<S> Deref for Transaction<'_, S> {
     type Target = Session<S>;
 
     fn deref(&self) -> &Session<S> {
@@ -144,13 +143,13 @@ impl<S: Socket> Deref for Transaction<'_, S> {
     }
 }
 
-impl<S: Socket> DerefMut for Transaction<'_, S> {
+impl<S> DerefMut for Transaction<'_, S> {
     fn deref_mut(&mut self) -> &mut Session<S> {
         self.session
     }
 }
 
-impl<S: Socket> Drop for Transaction<'_, S> {
+impl<S> Drop for Transaction<'_, S> {
     #[unconfined]
     fn drop(&mut self) {
         // It owes nothing where the transaction was closed before.

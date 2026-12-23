@@ -125,6 +125,8 @@ async fn dropped_change_of_the_database(handle: Handle) {
         for sql in ["DO 1", "DO 2"] {
             within_patience(&handle, "the next answer", connection.execute(sql, &[])).await.unwrap();
         }
+        // The answer to it is still to be read, so the next call has to wait before it closes them.
+        assert!(poll_once(connection.run_text("SELECT 1")).await.is_none());
         let ended = run_for(turns, connection.run_text("USE other")).await;
         if ended.is_some() {
             break;
@@ -139,7 +141,9 @@ async fn dropped_change_of_the_database(handle: Handle) {
     for line in &log {
         match line.split_once(' ') {
             Some(("prepare", sql)) => prepared.push(sql),
-            Some(("forget", sql)) => prepared.retain(|kept| *kept != sql),
+            Some(("forget", sql)) => {
+                prepared.remove(prepared.iter().position(|kept| *kept == sql).unwrap());
+            }
             Some(("execute", sql)) => assert!(prepared.contains(&sql), "{:?}", log),
             Some(("query", "USE other")) => assert!(prepared.is_empty(), "{:?}", log),
             _ => {}
