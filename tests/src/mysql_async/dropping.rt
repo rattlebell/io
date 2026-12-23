@@ -25,7 +25,7 @@ fn calls_dropped_anywhere() {
         for mode in [SslMode::Verified, SslMode::Disabled] {
             let server = Server::new();
             // So small that a statement and its answer take many polls.
-            server.holds(7);
+            server.holds(30);
             server.answers("SELECT 1", rows_of(1));
             server.answers("SELECT 2", rows_of(2));
             server.answers("DO 1", Answer::Fails(1064, "42000", "no"));

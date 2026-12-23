@@ -158,12 +158,15 @@ fn refusals() {
 
 fn hostile_logins() {
     run_on_runtime(|handle| async move {
-        // Bytes before TLS, which may be those of someone on the way.
+        // Bytes before TLS, which may be those of someone on the way. The ones that come after the greeting was read are
+        // no record of TLS.
         for mode in [SslMode::Preferred, SslMode::Verified] {
             let server = Server::new();
             server.sends_behind_greeting(&[7, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0]);
             let result = try_connect(&handle, &server, with_mode(mode)).await;
-            assert!(is_protocol(&result, ProtocolError::PlainBytesBeforeTls), "{:?}", result);
+            let is_refused_by_tls = matches!(result, Err(ConnectError::Tls(_)));
+            assert!(is_refused_by_tls || is_protocol(&result, ProtocolError::PlainBytesBeforeTls), "{:?}", result);
+            assert!(server.logins().is_empty());
         }
         // A packet that would grow and grow.
         let server = Server::plain();

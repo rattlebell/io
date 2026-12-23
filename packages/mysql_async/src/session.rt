@@ -52,6 +52,7 @@ pub(crate) struct Bounds {
 
 impl<S: Socket> Session<S> {
     /// A session on a link whose login is over. `set_up` makes it ready.
+    #[unconfined]
     pub(crate) fn new(handle: &Handle, link: Link<MaybeTls<S>>, bounds: Bounds) -> Session<S> {
         Session {
             handle: handle.clone(),
@@ -122,6 +123,7 @@ impl<S: Socket> Session<S> {
         self.ledger.is_clear() && self.link.is_quiet()
     }
 
+    #[unconfined]
     pub(crate) fn is_ended(&self) -> bool {
         self.link.is_ended()
     }
@@ -208,11 +210,13 @@ impl<S: Socket> Session<S> {
     }
 
     /// Ends the connection for an answer that does not belong to its command.
+    #[unconfined]
     pub(crate) fn refuse_event(&mut self) -> Error {
         self.link.end();
         Error::Protocol(ProtocolError::UnexpectedPacket)
     }
 
+    #[unconfined]
     fn start_unchecked<F>(&mut self, command: F) -> Result<(), Error>
     where
         F: FnOnce(&mut Connection) -> Result<(), SendError>,
@@ -322,6 +326,7 @@ impl<S: Socket> Session<S> {
     }
 
     /// The error of a command that was not taken, by whose reason the connection goes on or not.
+    #[unconfined]
     fn refuse(&mut self, error: SendError) -> Error {
         match error {
             SendError::ParameterCount { expected, given } => Error::ParameterCount { expected, given },
