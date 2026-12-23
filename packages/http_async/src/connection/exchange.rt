@@ -16,7 +16,7 @@ use super::intake::Intake;
 use super::link::{Cut, Link, Silence};
 use crate::body::{Body, BodyFault, BodyWriter, Demand, Incoming, Piece, Producing, Source};
 use crate::message::{Headers, Method, Response, Status, Version};
-use crate::pace::Pace;
+use crate::pace::{find_half_closed_wait, Pace};
 use crate::protocol::{
     decide_next, encode_switch, is_offered, BodyLength, Encoder, Fault, Head, Next, Opening, RequestBody, CONTINUE,
 };
@@ -274,10 +274,7 @@ impl<S: Socket> Exchange<'_, S> {
                 Either::First(None) => return self.watch(intake, pace, &mut ended_at).await,
                 Either::Second(cut) => return cut,
             };
-            let piece = match self.read_piece(intake, pace).await {
-                Ok(piece) => piece,
-                Err(cut) => return cut,
-            };
+            let piece = self.read_piece(intake, pace).await;
             // A handler that dropped the body in the meantime takes no piece of it.
             let _ = demand.send(piece);
         }
@@ -300,8 +297,8 @@ impl<S: Socket> Exchange<'_, S> {
         }
         match ended_at {
             Some(ended_at) => loop {
-                let quiet = self.link.taken_at().max(*ended_at).elapsed();
-                let left = self.link.deadlines.idle.saturating_sub(quiet);
+                let since_taken = self.link.taken_at().elapsed();
+                let left = find_half_closed_wait(self.link.deadlines.idle, ended_at.elapsed(), since_taken);
                 if left.is_zero() {
                     return Cut;
                 }
@@ -312,22 +309,29 @@ impl<S: Socket> Exchange<'_, S> {
     }
 
     #[unconfined]
-    async fn read_piece(&self, intake: &mut Intake<'_, S>, pace: &mut Pace) -> Result<Result<Piece, BodyFault>, Cut> {
+    async fn read_piece(&self, intake: &mut Intake<'_, S>, pace: &mut Pace) -> Result<Piece, BodyFault> {
         loop {
             let (state, piece) = match intake.next_piece() {
                 Ok(Some(Piece::Data(bytes))) => (self.count_off(bytes.len() as u64), Ok(Piece::Data(bytes))),
                 Ok(Some(Piece::End(trailers))) => (RequestBody::Ended, Ok(Piece::End(trailers))),
-                Ok(None) => {
-                    self.invite().await?;
-                    match intake.read_more(pace).await {
-                        Ok(()) => continue,
-                        Err(fault) => (RequestBody::Broken, Err(fault)),
-                    }
-                }
+                Ok(None) => match self.read_invited(intake, pace).await {
+                    Ok(()) => continue,
+                    Err(fault) => (RequestBody::Broken, Err(fault)),
+                },
                 Err(fault) => (RequestBody::Broken, Err(fault)),
             };
             *self.body.lock().unwrap() = state;
-            return Ok(piece);
+            return piece;
+        }
+    }
+
+    /// Reads more bytes of the body, which a client may hold back until it is asked for them. A client that is gone by
+    /// then is a fault of the body, and no end of the handler, which has not answered yet.
+    #[unconfined]
+    async fn read_invited(&self, intake: &mut Intake<'_, S>, pace: &mut Pace) -> Result<(), BodyFault> {
+        match self.invite().await {
+            Ok(()) => intake.read_more(pace).await,
+            Err(Cut) => Err(BodyFault::Gone),
         }
     }
 

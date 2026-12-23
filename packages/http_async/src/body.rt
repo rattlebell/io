@@ -6,6 +6,7 @@
 use std::fmt;
 use std::future::Future;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::mem;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
@@ -62,6 +63,8 @@ pub(crate) type Demand = oneshot::Sender<Result<Piece, BodyFault>>;
 pub struct Incoming {
     demands: channel::Sender<Demand>,
     reading: Reading,
+    /// What `bytes` has read and not given yet, for the next call where that one is dropped.
+    gathered: Vec<u8>,
     /// It lives as long as the body, which tells the server whether anything may still read it.
     _hold: Arc<()>,
 }
@@ -82,7 +85,7 @@ impl Incoming {
         let (sender, receiver) = channel::channel(1);
         let hold = Arc::new(());
         let holder = Arc::downgrade(&hold);
-        (Incoming { demands: sender, reading: Reading::Idle, _hold: hold }, receiver, holder)
+        (Incoming { demands: sender, reading: Reading::Idle, gathered: Vec::new(), _hold: hold }, receiver, holder)
     }
 
     /// The next bytes of the body, at least one, or `None` at its end. A call that is dropped before it is ready loses
@@ -91,6 +94,15 @@ impl Incoming {
     /// After an `Err` or the end it gives the same for good.
     #[unconfined]
     pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, BodyFault> {
+        if self.gathered.is_empty() {
+            self.read_chunk().await
+        } else {
+            Ok(Some(mem::take(&mut self.gathered)))
+        }
+    }
+
+    #[unconfined]
+    async fn read_chunk(&mut self) -> Result<Option<Vec<u8>>, BodyFault> {
         loop {
             match &mut self.reading {
                 Reading::Idle => {
@@ -115,21 +127,28 @@ impl Incoming {
         }
     }
 
-    /// The rest of the body in one, or `Fault::BodyTooLarge` where it has more than `limit` bytes.
+    /// The rest of the body in one, or `Fault::BodyTooLarge` where it has more than `limit` bytes. A call that is
+    /// dropped before it is ready loses none: the next one of `bytes` or `chunk` gives them.
     ///
     /// After an `Err` it gives the same for good, and `chunk` too, since the bytes read so far are dropped.
     #[unconfined]
     pub async fn bytes(&mut self, limit: usize) -> Result<Vec<u8>, BodyFault> {
-        let mut bytes = Vec::new();
-        while let Some(chunk) = self.chunk().await? {
-            if chunk.len() > limit - bytes.len() {
-                let fault = BodyFault::Refused(Fault::BodyTooLarge);
-                self.reading = Reading::Ended(Err(fault));
-                return Err(fault);
+        while self.gathered.len() <= limit {
+            match self.read_chunk().await {
+                Ok(Some(chunk)) => self.gathered.extend_from_slice(&chunk),
+                Ok(None) => return Ok(mem::take(&mut self.gathered)),
+                Err(fault) => return Err(self.break_off(fault)),
             }
-            bytes.extend_from_slice(&chunk);
         }
-        Ok(bytes)
+        Err(self.break_off(BodyFault::Refused(Fault::BodyTooLarge)))
+    }
+
+    /// Ends the body with `fault` for good.
+    #[unconfined]
+    fn break_off(&mut self, fault: BodyFault) -> BodyFault {
+        self.reading = Reading::Ended(Err(fault));
+        self.gathered = Vec::new();
+        fault
     }
 
     /// The headers behind a chunked body, or `None` until `chunk` or `bytes` came to its end.

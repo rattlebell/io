@@ -115,7 +115,8 @@ upgrade. The calls of one connection come one after another, those of several at
 
 - `Incoming`, the body of a request: `chunk() -> Result<Option<Vec<u8>>, BodyFault>`, the next bytes or `None` at the
   end; `bytes(limit) -> Result<Vec<u8>, BodyFault>`, the rest in one; `trailers() -> Option<&Headers>`, once it ended.
-  After an `Err`, such as that of a body over `limit`, `chunk` and `bytes` give the same one for good.
+  After an `Err`, such as that of a body over `limit`, `chunk` and `bytes` give the same one for good. A call of either
+  that is dropped before it is ready, such as by a timeout, loses no byte: the next one gives them.
 - `Body`, the body of a response: `Body::empty()`; `Body::from` a `Vec<u8>`, `String`, or `&str`; `Body::stream(write)`
   of a length nobody knows; `Body::sized(length, write)`. Here `write` is a function from a `BodyWriter` to a future: of
   `Result<Headers, Aborted>`, the trailers, for `stream`, and of `Result<(), Aborted>` for `sized`, which has none.
@@ -163,8 +164,8 @@ The module `protocol` is the server side of HTTP/1.1 as values, for another runt
 - `Limits`, as above.
 
 Beside it stand `pace::Pace`, the count behind `body`, `write`, and `slowest`; `pace::HeadWait`, the one behind `head`
-and `idle`; and `accepting::judge_accept_error`, which says by a `Retry` whether the server goes on after a failed
-accept.
+and `idle`; `pace::find_half_closed_wait`, how long a client that ended its side keeps a streamed body; and
+`accepting::judge_accept_error`, which says by a `Retry` whether the server goes on after a failed accept.
 
 Every type of the message, of `protocol`, of `pace`, and of the settings, and every error has the lawful `Eq`, `Ord`,
 and `Hash`. `Body`, `BodyWriter`, `Incoming`, `Answer`, `Upgrade`, and `Upgraded` hold a task, a closure, or a socket,

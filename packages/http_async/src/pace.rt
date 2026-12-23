@@ -1,8 +1,8 @@
 #![dialect(Rust)]
 
-//! The deadlines of a peer, as decisions without a clock: `Pace` for a body and a response, `HeadWait` for a head. A
-//! fixed deadline would cut a large body of an honest client, and one per read would let a client send a byte every now
-//! and then for ever.
+//! The deadlines of a peer, as decisions without a clock: `Pace` for a body and a response, `HeadWait` for a head, and
+//! `find_half_closed_wait` for a client that may be gone. A fixed deadline would cut a large body of an honest client,
+//! and one per read would let a client send a byte every now and then for ever.
 
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::time::Duration;
@@ -69,4 +69,10 @@ impl HeadWait {
             _ => self.left = self.left.saturating_sub(waited),
         }
     }
+}
+
+/// How long the next wait may take for a client that has ended its side and may still read a response: `idle` from that
+/// end or from the last byte it took, whichever came later.
+pub fn find_half_closed_wait(idle: Duration, since_end: Duration, since_taken: Duration) -> Duration {
+    idle.saturating_sub(since_end.min(since_taken))
 }
