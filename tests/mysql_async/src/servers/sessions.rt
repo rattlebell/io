@@ -1,0 +1,113 @@
+//! The state of a session at a real server, and its end.
+
+use beasync::join;
+use rattlebell__mysql_async::{Error, Session, Value};
+
+use super::{Connection, Server, Stream};
+use crate::runtime::poll_once;
+
+pub async fn run(server: &Server) {
+    for mode in server.modes() {
+        known_state(server, &mut server.connect(*mode).await).await;
+        killed_while_idle(server, server.connect(*mode).await, server.connect(*mode).await).await;
+        killed_while_it_runs(server, server.connect(*mode).await, server.connect(*mode).await).await;
+        changed_session(server, "USE other", server.connect(*mode).await).await;
+        changed_session(server, "SET ROLE reader", server.connect(*mode).await).await;
+    }
+}
+
+/// The script gives each server another time zone and another character set, and MariaDB has other modes by itself.
+async fn known_state(server: &Server, connection: &mut Connection) {
+    check_state(server, connection).await;
+    let change = "SET NAMES latin1, time_zone = '+09:00', sql_mode = 'ANSI_QUOTES', autocommit = 0, @mine = 1";
+    connection.run_text(change).await.unwrap();
+    connection.run_text("CREATE TEMPORARY TABLE mine (id INT)").await.unwrap();
+    connection.run_text("START TRANSACTION").await.unwrap();
+    connection.execute("DO ?", &[Value::Int(1)]).await.unwrap();
+    connection.reset().await.unwrap();
+    check_state(server, connection).await;
+    let mine = connection.fetch_first("SELECT @mine", &[]).await.unwrap().unwrap();
+    assert_eq!(mine.values(), [Value::Null]);
+    let gone = connection.execute("SELECT * FROM mine", &[]).await;
+    assert!(matches!(&gone, Err(Error::Server(error)) if error.code == 1146), "{:?}", gone);
+    connection.execute("DO ?", &[Value::Int(1)]).await.unwrap();
+    // A reset nobody waits for leaves no other state behind.
+    assert!(poll_once(connection.reset()).await.is_none());
+    check_state(server, connection).await;
+}
+
+async fn check_state(server: &Server, connection: &mut Connection) {
+    let sql = "SELECT @@time_zone, @@character_set_client, @@collation_connection, @@sql_mode, @@autocommit";
+    let row = connection.fetch_first(sql, &[]).await.unwrap().unwrap();
+    let [zone, characters, collation, modes, autocommit] = row.values() else { panic!("{:?}", row) };
+    assert_eq!([zone, characters], [&Value::from("+00:00"), &Value::from("utf8mb4")]);
+    assert_eq!(collation, &Value::from(server.known.collation), "{}", server.known.name);
+    let Value::Text(modes) = modes else { panic!("{:?}", modes) };
+    let mut modes: Vec<_> = modes.split(',').collect();
+    modes.sort();
+    let expected = [
+        "ERROR_FOR_DIVISION_BY_ZERO",
+        "NO_ENGINE_SUBSTITUTION",
+        "NO_ZERO_DATE",
+        "NO_ZERO_IN_DATE",
+        "ONLY_FULL_GROUP_BY",
+        "STRICT_TRANS_TABLES",
+    ];
+    assert_eq!(modes, expected, "{}", server.known.name);
+    assert_eq!(autocommit, &Value::Int(1));
+}
+
+/// MariaDB says why it ends the connection, and MySQL only closes it.
+async fn killed_while_idle(server: &Server, mut victim: Connection, mut other: Connection) {
+    kill(victim.connection_id(), &mut other).await;
+    let result = victim.execute("DO 1", &[]).await;
+    let is_end = matches!(&result, Err(Error::EndedByServer(_) | Error::Socket(_)));
+    assert!(is_end, "{}: {:?}", server.known.name, result);
+    assert!(matches!(victim.execute("DO 1", &[]).await, Err(Error::Closed)));
+}
+
+async fn killed_while_it_runs(server: &Server, mut victim: Connection, mut other: Connection) {
+    let id = victim.connection_id();
+    let killing = async {
+        wait_for_state(&mut other, id, SLEEPS).await;
+        other.run_text(&format!("KILL {}", id)).await.unwrap();
+    };
+    let (result, ()) = join(victim.execute("DO SLEEP(15)", &[]), killing).await;
+    assert!(result.is_err(), "{}", server.known.name);
+    // The first error may be that of the statement, and the end follows it.
+    if let Err(Error::Server(_)) = result {
+        assert!(victim.ping().await.is_err());
+    }
+    assert!(matches!(victim.ping().await, Err(Error::Closed)), "{}: {:?}", server.known.name, result);
+}
+
+/// What the server says of a connection in a `SLEEP`.
+pub const SLEEPS: &str = "User sleep";
+
+/// Waits until the server says `state` of the connection `id`.
+pub async fn wait_for_state(other: &mut Session<Stream>, id: u32, state: &str) {
+    let sql = "SELECT 1 FROM information_schema.PROCESSLIST WHERE ID = ? AND STATE = ?";
+    while other.fetch_first(sql, &[Value::from(id), Value::from(state)]).await.unwrap().is_none() {}
+}
+
+/// Has the server end the connection `id`, until it is gone there. MySQL may miss a `KILL` that comes just before the
+/// connection waits for its next command, and then goes on waiting. So it is sent again.
+pub async fn kill(id: u32, other: &mut Connection) {
+    let sql = "SELECT 1 FROM information_schema.PROCESSLIST WHERE ID = ?";
+    while other.fetch_first(sql, &[Value::from(id)]).await.unwrap().is_some() {
+        match other.run_text(&format!("KILL {}", id)).await {
+            Ok(_) => {}
+            // It went between the two statements.
+            Err(Error::Server(error)) => assert_eq!(error.code, 1094),
+            Err(error) => panic!("{:?}", error),
+        }
+    }
+}
+
+/// What no reset takes back ends the connection.
+async fn changed_session(server: &Server, change: &str, mut connection: Connection) {
+    connection.run_text(change).await.unwrap();
+    let result = connection.reset().await;
+    assert!(matches!(&result, Err(Error::SessionChanged)), "{} {}: {:?}", server.known.name, change, result);
+    assert!(matches!(connection.ping().await, Err(Error::Closed)));
+}

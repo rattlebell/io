@@ -14,7 +14,9 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
 
    **Differs:** a function that does IO, or calls one that does, is marked `#[unconfined]`, and no other is. The plain
    root keeps the rest of the crate confined, so the compiler itself holds a module without the mark to no IO. Every
-   function of `beasync` counts as IO, a clone of a `Handle` too.
+   function of `beasync` counts as IO, a clone of a `Handle` too. The verified build also counts a function that names a
+   type which holds a TLS stream or a `Handle`, though it does no IO, such as a method of `Session` in `mysql_async`
+   that takes `&mut self` and only sets a field. Where it asks for the mark, such a function has it.
 
    **Differs:** a trait here has methods that wait. Rattle makes a provided method final that is `async` or gives an
    `impl` type, so one that an implementer may have to override gives a boxed future, as `Socket::flush` of `net_async`
@@ -61,13 +63,11 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
    sockets in memory for one that needs no kernel, and `tls_server.rt` a server. `tests/src/peer.rt`, the raw end of a
    connection, and `tests/src/http_server.rt` serve `io_tests` alone so far.
 
-   **Differs:** a test may talk to a foreign program as its peer. Rattle starts no process, so a script does, which runs
-   a test program beside the peer and names the port in the environment: `scripts/with-tls-peer.sh` starts the server
-   of `openssl` for `tls_async`, `scripts/with-redis-peers.sh` takes the containers of Redis and Valkey that CI runs for
-   `redis_async`, `scripts/with-postgres-peers.sh` those of PostgreSQL for `postgres_async`, and
-   `scripts/check-autobahn.sh`, a job of CI of its own, starts the Autobahn test suite for `websocket_async`. Without
-   the peer the test program says that it left it out, and passes. So a peer only confirms: each behaviour is also held
-   against a server or a client inside the test program.
+   **Differs:** a test may talk to a foreign program as its peer. Rattle starts no process, so a script in `scripts/`
+   does, on the functions of `scripts/peer.sh`: it runs the test program beside the peer and names the port in the
+   environment. Its header says which peer it takes and where CI runs it, and the table of scripts in the README has a
+   row for it. Without the peer the test program says that it left it out, and passes. So a peer only confirms: each
+   behaviour is also held against a server or a client inside the test program.
 8. **`proofs/Lib.antt` and nothing else of proofs.** **Differs:** safe code that calls the kernel or awaits a future
    leaves goals, so each package carries this one file, a copy of `proofs/Lib.antt` at the root, which has the default
    tactic of Rattle try them. No function states a contract yet, as "State" in the README says, so no manifest has a
@@ -116,13 +116,18 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes:
   `Pool<Lifecycle>` or `Client<Stream>` where the parameter has the bound of an `async` trait. The log says "proofs
   don't support a type" that "depends on an impl whose method gives a future yet". A value in a function passes. So a
   package whose types a program keeps in its own structs hides the sockets once behind a `dyn`, as `dialing` of
-  `postgres_async` does, and gives types without a parameter.
+  `postgres_async` does, and gives types without a parameter. Or it keeps the parameter without the bound on the type
+  and on its `Drop`, as `Transaction` of `mysql_async` does.
 - **A `dyn` whose boxed future is the future of a trait method itself**, such as `Box::pin(Socket::read(self, buffer))`.
   The log says "no proof can be generated yet for a `dyn` that hides a generic associated type with a lifetime". Box an
   `async` block that awaits it.
 - **A `join` of `beasync` around a call whose output borrows**, such as one that gives a `Transaction<'_>`. The log says
   that "the proof generated for" the function "doesn't check". `timeout` and `race` around the same call pass, and so
   does a `join` within a function of your own whose output is a type parameter: `T` with `F: Future<Output = T>`.
+- **A task whose future holds a struct with public and with private fields** of another crate. The log says "no proof can
+  be generated yet for sending this future", at the `spawn` of the program and not at the package, whose own check
+  passes. So give a struct that a program holds across an `await`, such as an error, public fields alone or private
+  fields alone.
 
 Where the verified build takes a part in no form, leave the part out and say so in the README of the package. No rule is
 loosened for it.

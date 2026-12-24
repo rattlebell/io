@@ -1,0 +1,110 @@
+#![dialect(Rust)]
+
+//! The rows of a result, and the memory they take.
+
+use std::fmt;
+use std::lang::rust::LoosePartialEq;
+use std::mem::size_of;
+use std::sync::Arc;
+
+use rattlebell__mysql::{Column, Completion, Value};
+
+use crate::from_value::{FromValue, ReadError};
+
+/// A row of a result. A clone shares the columns.
+///
+/// It may hold an `f64`, so it has no lawful equality, no order, and no `Hash`. `Debug` shows how many columns it has
+/// and none of its values.
+#[derive(Clone, LoosePartialEq)]
+pub struct Row {
+    columns: Arc<Vec<Column>>,
+    /// One for each column.
+    values: Vec<Value>,
+}
+
+impl Row {
+    pub(crate) fn new(columns: Arc<Vec<Column>>, values: Vec<Value>) -> Row {
+        Row { columns, values }
+    }
+
+    /// The columns, in the order of the statement.
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    /// The values, one for each column.
+    pub fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// The values, without a copy.
+    pub fn into_values(self) -> Vec<Value> {
+        self.values
+    }
+
+    /// Reads the value of the column at `index`, counted from 0.
+    pub fn get<T: FromValue>(&self, index: usize) -> Result<T, ReadError> {
+        let value = self.values.get(index).ok_or(ReadError::NoColumn { index })?;
+        T::from_value(value).map_err(|error| ReadError::Value { index, error })
+    }
+
+    /// Reads the value of the one column with the name `name`, by the exact letters the server gave it.
+    pub fn get_named<T: FromValue>(&self, name: &str) -> Result<T, ReadError> {
+        let mut indices = (0..self.columns.len()).filter(|index| self.columns[*index].name == name);
+        match (indices.next(), indices.next()) {
+            (Some(index), None) => self.get(index),
+            (Some(_), Some(_)) => Err(ReadError::AmbiguousName),
+            (None, _) => Err(ReadError::UnknownName),
+        }
+    }
+
+    /// How much memory the row takes, without the columns, which its result holds once.
+    pub(crate) fn size(&self) -> usize {
+        size_of::<Row>() + self.values.iter().map(size_of_value).sum::<usize>()
+    }
+}
+
+impl fmt::Debug for Row {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Row {{ columns: {}, .. }}", self.columns.len())
+    }
+}
+
+/// One result of a call, collected. A statement without rows gives one with no columns.
+///
+/// It may hold an `f64`, so it has no lawful equality, no order, and no `Hash`. `Debug` shows no value of a row.
+#[derive(Debug, Clone, LoosePartialEq)]
+pub struct ResultSet {
+    /// The columns, also where no row came.
+    pub columns: Vec<Column>,
+    /// The rows, in the order of the server.
+    pub rows: Vec<Row>,
+    /// How the result ended: the changed rows, the last id, and the count of the warnings.
+    pub completion: Completion,
+}
+
+/// How much memory a result takes without its rows.
+pub fn size_of_columns(columns: &[Column]) -> usize {
+    let texts = |column: &Column| {
+        let names = [&column.name, &column.original_name, &column.table, &column.original_table, &column.schema];
+        names.iter().map(|name| name.len()).sum::<usize>()
+    };
+    // The names stand twice: in the result, and in what its rows share.
+    size_of::<ResultSet>() + 2 * columns.iter().map(|column| size_of::<Column>() + texts(column)).sum::<usize>()
+}
+
+fn size_of_value(value: &Value) -> usize {
+    let content = match value {
+        Value::Text(text) | Value::Json(text) => text.len(),
+        Value::Bytes(bytes) => bytes.len(),
+        Value::Decimal(decimal) => decimal.as_str().len(),
+        Value::Null
+        | Value::Int(_)
+        | Value::UInt(_)
+        | Value::Double(_)
+        | Value::Date(_)
+        | Value::Time(_)
+        | Value::DateTime(_) => 0,
+    };
+    size_of::<Value>() + content
+}

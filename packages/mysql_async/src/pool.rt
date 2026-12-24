@@ -1,0 +1,255 @@
+#![dialect(Rust)]
+
+//! A pool of connections of one client. `rattlebell__pool_async` lends them out; here stands what a connection goes
+//! through between two callers.
+
+use std::future::Future;
+use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use beasync::time::timeout;
+use beasync::Handle;
+use rattlebell__net_async::{Connector, Socket};
+use rattlebell__pool_async::{self as pool_async, ConnectionLifecycle, Limits, Pooled, TakeError};
+
+use crate::client::Client;
+use crate::connection::Connection;
+use crate::error::ConnectError;
+
+/// Connections of one client over the sockets `S`, lent out one caller at a time. A clone is cheap and names the same
+/// pool.
+///
+/// - No caller gets anything of the one before: a connection that comes back is reset as `Connection::reset` does it,
+///   and one whose reset fails is closed, such as after a `USE`, a `SET ROLE`, or a `SET SESSION AUTHORIZATION`, which
+///   no reset takes back. That happens at once, so a transaction and a lock that were left open end when their holder
+///   gives the connection back, and not when the next one comes. In its reset a connection still counts under
+///   `PoolLimits::connections`.
+/// - A connection that lay idle for `Settings::ping_after` is asked for a sign of life before it is lent out.
+/// - Both have `Settings::connect_timeout`, since a new connection is there in that time.
+///
+/// It holds the password, so it has no `Debug`, no comparison, and no `Hash`.
+pub struct Pool<S> {
+    handle: Handle,
+    wait: Duration,
+    ping_after: Duration,
+    connections: Arc<dyn Lender<S>>,
+}
+
+impl<S> Clone for Pool<S> {
+    #[unconfined]
+    fn clone(&self) -> Pool<S> {
+        Pool {
+            handle: self.handle.clone(),
+            wait: self.wait,
+            ping_after: self.ping_after,
+            connections: self.connections.clone(),
+        }
+    }
+}
+
+impl<S: Socket> Pool<S> {
+    /// A pool without a connection yet: the first calls of `take` open them. Its tasks and its deadlines run on the
+    /// runtime of `client`, which has to outlive the use of the pool.
+    #[unconfined]
+    pub fn new<C: Connector<Socket = S>>(limits: Limits, client: Client<C>) -> Pool<S> {
+        let handle = client.handle().clone();
+        let ping_after = client.settings.ping_after;
+        let connections = pool_async::Pool::new(&handle, limits, Lifecycle { client });
+        Pool { handle, wait: limits.wait, ping_after, connections: Arc::new(connections) }
+    }
+
+    /// Lends out a connection: the one that came back last, or a new one while `PoolLimits::connections` leaves a
+    /// place. Else the caller waits in a line, which is served in the order of the first polls.
+    ///
+    /// `PoolLimits::wait` holds all of it: the line, the login, and the sign of life of a connection that lay idle. A
+    /// call that is dropped before it is ready loses nothing for the others.
+    #[unconfined]
+    pub async fn take(&self) -> Result<PooledConnection<S>, TakeError<ConnectError>> {
+        match timeout(&self.handle, self.wait, self.take_living()).await {
+            Ok(result) => result,
+            Err(_) => Err(TakeError::TimedOut),
+        }
+    }
+
+    /// Closes the pool, and returns once every connection is gone. From its first poll on, `take` gives
+    /// `TakeError::Closed`. A connection that is lent out is closed when it comes back, so give back your own first.
+    /// `beasync::time::timeout` bounds the wait for those of others.
+    #[unconfined]
+    pub async fn close(&self) {
+        self.connections.close().await;
+    }
+
+    #[unconfined]
+    async fn take_living(&self) -> Result<PooledConnection<S>, TakeError<ConnectError>> {
+        let began = Instant::now();
+        loop {
+            let mut lent = self.connections.take().await?;
+            let kept = lent.kept_mut();
+            // One that was opened or reset for this call has just answered. So no connection is asked twice, and the
+            // loop ends also where the server answers no ping at all.
+            let has_just_answered = kept.answered_at >= began || kept.answered_at.elapsed() < self.ping_after;
+            if has_just_answered || kept.is_alive().await {
+                return Ok(PooledConnection { lent: Some(lent) });
+            }
+            // It is not fresh any more, so the pool closes it.
+        }
+    }
+}
+
+/// A connection of a pool, lent out or idle.
+struct Kept<S> {
+    handle: Handle,
+    /// The most time a reset or a ping gets.
+    most: Duration,
+    connection: Connection<S>,
+    /// Whether nobody has used it since its login or its last reset, and the server has answered each ping since.
+    is_fresh: bool,
+    /// The end of its login or its last reset.
+    answered_at: Instant,
+}
+
+impl<S: Socket> Kept<S> {
+    /// Asks the server for a sign of life.
+    #[unconfined]
+    async fn is_alive(&mut self) -> bool {
+        let ping = timeout(&self.handle, self.most, self.connection.ping()).await;
+        // A server that answers with an error would be asked again and again else.
+        self.is_fresh = matches!(ping, Ok(Ok(())));
+        self.is_fresh
+    }
+
+    /// Resets a connection its caller has given back, which makes it fresh where that ends well and in time.
+    #[unconfined]
+    async fn renew(&mut self) {
+        let reset = timeout(&self.handle, self.most, self.connection.reset()).await;
+        self.is_fresh = matches!(reset, Ok(Ok(())));
+        self.answered_at = Instant::now();
+    }
+}
+
+/// How `rattlebell__pool_async` gets the connections of a client.
+struct Lifecycle<C> {
+    client: Client<C>,
+}
+
+impl<C: Connector> ConnectionLifecycle for Lifecycle<C> {
+    type Connection = Kept<C::Socket>;
+    type Error = ConnectError;
+
+    #[unconfined]
+    async fn open(&self) -> Result<Kept<C::Socket>, ConnectError> {
+        let connection = self.client.connect().await?;
+        Ok(Kept {
+            handle: self.client.handle().clone(),
+            most: self.client.settings.connect_timeout,
+            connection,
+            is_fresh: true,
+            answered_at: Instant::now(),
+        })
+    }
+
+    #[unconfined]
+    fn is_good(&self, kept: &mut Kept<C::Socket>) -> bool {
+        kept.is_fresh && kept.connection.is_quiet()
+    }
+
+    #[unconfined]
+    async fn close(&self, kept: Kept<C::Socket>) {
+        kept.connection.close().await;
+    }
+}
+
+type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The pool of `rattlebell__pool_async` over any lifecycle.
+///
+/// The one of this package names the connector, which the type `Pool` leaves out, and the verified build takes no type
+/// that names a lifecycle of its own package. So only `Pool::new` knows it, and the types here hold a `dyn`.
+trait Lender<S>: Send + Sync + 'static {
+    #[unconfined]
+    fn take(&self) -> Boxed<'_, Result<Box<dyn Lent<S>>, TakeError<ConnectError>>>;
+
+    #[unconfined]
+    fn close(&self) -> Boxed<'_, ()>;
+}
+
+impl<S: Socket, L: ConnectionLifecycle<Connection = Kept<S>, Error = ConnectError>> Lender<S> for pool_async::Pool<L> {
+    #[unconfined]
+    fn take(&self) -> Boxed<'_, Result<Box<dyn Lent<S>>, TakeError<ConnectError>>> {
+        Box::pin(async move {
+            let lent: Box<dyn Lent<S>> = Box::new(pool_async::Pool::take(self).await?);
+            Ok(lent)
+        })
+    }
+
+    #[unconfined]
+    fn close(&self) -> Boxed<'_, ()> {
+        Box::pin(pool_async::Pool::close(self))
+    }
+}
+
+/// A connection that goes back to its pool when this drops.
+trait Lent<S>: Send + 'static {
+    #[unconfined]
+    fn kept(&self) -> &Kept<S>;
+
+    #[unconfined]
+    fn kept_mut(&mut self) -> &mut Kept<S>;
+
+    /// `Kept::renew` for the drop of a `PooledConnection`, whose bound names no `Socket`.
+    #[unconfined]
+    fn renew(&mut self) -> Boxed<'_, ()>;
+}
+
+impl<S: Socket, L: ConnectionLifecycle<Connection = Kept<S>>> Lent<S> for Pooled<L> {
+    #[unconfined]
+    fn kept(&self) -> &Kept<S> {
+        self
+    }
+
+    #[unconfined]
+    fn kept_mut(&mut self) -> &mut Kept<S> {
+        self
+    }
+
+    #[unconfined]
+    fn renew(&mut self) -> Boxed<'_, ()> {
+        Box::pin(Kept::renew(self))
+    }
+}
+
+/// A connection of a pool, lent out until this drops, which gives it back. It is a `Connection` and so a `Session`. It
+/// may outlive the pool.
+///
+/// It holds the secrets of its connection, so it has no `Debug`, no comparison, and no `Hash`.
+pub struct PooledConnection<S: 'static> {
+    /// There until the drop.
+    lent: Option<Box<dyn Lent<S>>>,
+}
+
+impl<S: 'static> Deref for PooledConnection<S> {
+    type Target = Connection<S>;
+
+    fn deref(&self) -> &Connection<S> {
+        &self.lent.as_ref().unwrap().kept().connection
+    }
+}
+
+impl<S: 'static> DerefMut for PooledConnection<S> {
+    fn deref_mut(&mut self) -> &mut Connection<S> {
+        &mut self.lent.as_mut().unwrap().kept_mut().connection
+    }
+}
+
+impl<S: 'static> Drop for PooledConnection<S> {
+    #[unconfined]
+    fn drop(&mut self) {
+        let Some(mut lent) = self.lent.take() else { return };
+        // Where the task below never runs or ends before the reset is through, the pool closes the connection.
+        lent.kept_mut().is_fresh = false;
+        let handle = lent.kept().handle.clone();
+        handle.spawn(async move { lent.renew().await });
+    }
+}

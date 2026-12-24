@@ -1,0 +1,395 @@
+//! The pool: what the next caller gets of the one before, which is nothing.
+
+use std::mem::forget;
+use std::time::Duration;
+
+use beasync::Handle;
+use rattlebell__mysql_async::{
+    ConnectError, Error, Pool, PoolLimits, PooledConnection, Session, Settings, Socket, SslMode, TakeError,
+    TransactionOptions, Value,
+};
+
+use super::server::{check_next, error, identity, ok, reset_log, rows_of, Answer, Server, IDENTITY};
+use crate::memory::MemorySocket;
+use crate::runtime::{let_run, poll_once, run_for, run_on_runtime, wait_until, within_patience};
+
+pub fn run() {
+    run_on_runtime(nothing_left_behind);
+    run_on_runtime(reset_that_nobody_waits_for);
+    run_on_runtime(session_of_the_one_before);
+    run_on_runtime(resets_that_fail);
+    run_on_runtime(place_in_the_reset);
+    run_on_runtime(signs_of_life);
+    run_on_runtime(connection_the_server_ended);
+    run_on_runtime(server_that_falls_silent);
+    run_on_runtime(takes_dropped_anywhere);
+    run_on_runtime(work_dropped_anywhere);
+    run_on_runtime(takes_without_a_connection);
+    run_on_runtime(ends);
+    run_on_runtime(code_over_every_socket);
+}
+
+async fn nothing_left_behind(handle: Handle) {
+    let server = Server::new();
+    let pool = pool_of(&handle, &server, 1);
+    // The statement of the round before is prepared again.
+    let expected = [&reset_log()[..], &["prepare DO 1", "execute DO 1"].map(String::from)].concat();
+    for way in 0..6 {
+        let mut connection = pool.take().await.unwrap();
+        match way {
+            0 => drop(connection.run_text("SET @a = 1").await.unwrap()),
+            1 => drop(connection.begin().await.unwrap()),
+            2 => forget(connection.begin().await.unwrap()),
+            3 => forget(connection.lock("a", Duration::ZERO).await.unwrap()),
+            4 => assert!(poll_once(connection.run_text("SELECT 1")).await.is_none()),
+            _ => connection.set_answer_timeout(Duration::ZERO),
+        }
+        drop(connection);
+        let mut connection = pool.take().await.unwrap();
+        connection.execute("DO 1", &[]).await.unwrap();
+        let log = server.take_log();
+        let start = log.iter().rposition(|line| line == "reset").unwrap();
+        assert_eq!(log[start..], expected, "{}", way);
+    }
+    assert_eq!(server.logins().len(), 1);
+}
+
+/// What a caller left open ends with the return, also where no other one comes.
+async fn reset_that_nobody_waits_for(handle: Handle) {
+    let server = Server::new();
+    let pool = pool_of(&handle, &server, 1);
+    let mut connection = pool.take().await.unwrap();
+    forget(connection.begin().await.unwrap());
+    server.take_log();
+    drop(connection);
+    server.wait_for(&handle, &reset_log()[2]).await;
+    assert_eq!(server.take_log(), reset_log());
+}
+
+/// No reset takes a `USE` or a `SET ROLE` back, so the next caller gets another connection, and nobody the rights of
+/// the one before. A caller who takes it back leaves the connection as good as it was.
+async fn session_of_the_one_before(handle: Handle) {
+    for (first, second, logins) in [
+        ("USE other", "DO 1", 2),
+        ("SET ROLE reader", "DO 1", 2),
+        ("SET ROLE reader", "SET ROLE NONE", 1),
+    ] {
+        let server = Server::new();
+        let pool = pool_of(&handle, &server, 1);
+        let mut connection = pool.take().await.unwrap();
+        connection.run_text(first).await.unwrap();
+        connection.run_text(second).await.unwrap();
+        drop(connection);
+        let mut connection = pool.take().await.unwrap();
+        let rows = connection.fetch_all(IDENTITY, &[]).await.unwrap();
+        assert_eq!(rows[0].values(), ["shop", "NONE", "app@%"].map(Value::from));
+        assert_eq!((server.logins().len(), server.standing()), (logins, 1));
+    }
+}
+
+/// A connection whose reset did not end well goes to nobody.
+async fn resets_that_fail(handle: Handle) {
+    for (step, answer) in [
+        (0, Answer::Hangup),
+        (0, Answer::Fails(1105, "HY000", "no")),
+        // An answer nobody asked for comes behind it.
+        (0, Answer::Raw(vec![ok(), ok()])),
+        (1, Answer::Hangup),
+        (1, Answer::Fails(1105, "HY000", "no")),
+        (2, Answer::Hangup),
+        (2, Answer::Fails(1105, "HY000", "no")),
+    ] {
+        let server = Server::new();
+        let pool = pool_of(&handle, &server, 1);
+        let connection = pool.take().await.unwrap();
+        // The login has sent two of the lines before.
+        server.take_log();
+        let line = reset_log()[step].clone();
+        let command = line.trim_start_matches("query ");
+        server.answers(command, answer);
+        drop(connection);
+        server.wait_for(&handle, &line).await;
+        // The login of the next one sends the same.
+        server.answers(command, if command == IDENTITY { identity() } else { Answer::Done(0, 0, 0) });
+        pool.take().await.unwrap().run_text("DO 1").await.unwrap();
+        assert_eq!(server.logins().len(), 2, "{}", line);
+    }
+}
+
+/// In its reset a connection still has its place, so the pool never has more of them than its limit.
+async fn place_in_the_reset(handle: Handle) {
+    let server = Server::new();
+    let pool = pool_of(&handle, &server, 1);
+    let connection = pool.take().await.unwrap();
+    server.answers("reset", Answer::Held(Box::new(Answer::Done(0, 0, 0))));
+    drop(connection);
+    server.wait_for(&handle, "reset").await;
+    assert!(poll_once(pool.take()).await.is_none());
+    let releasing = async { server.release() };
+    let (connection, ()) = beasync::join(pool.take(), releasing).await;
+    connection.unwrap().run_text("DO 1").await.unwrap();
+    assert_eq!(server.logins().len(), 1);
+}
+
+async fn signs_of_life(handle: Handle) {
+    let server = Server::new();
+    let pool = asking_pool_of(&handle, &server, Server::settings());
+    // A new connection has just answered, and so has one whose reset the call waited for.
+    let connection = pool.take().await.unwrap();
+    server.answers("reset", Answer::Held(Box::new(Answer::Done(0, 0, 0))));
+    drop(connection);
+    server.wait_for(&handle, "reset").await;
+    let releasing = async { server.release() };
+    let (connection, ()) = beasync::join(pool.take(), releasing).await;
+    assert!(!is_asked(&server));
+    server.answers("reset", Answer::Done(0, 0, 0));
+    drop(connection);
+    take_until_asked(&server, &pool).await.run_text("DO 1").await.unwrap();
+    assert_eq!(server.logins().len(), 1);
+
+    // By default the server is asked after half a minute.
+    let pool = pool_of(&handle, &server, 1);
+    for turns in 0..50 {
+        let_run(turns).await;
+        drop(pool.take().await.unwrap());
+    }
+    assert!(!is_asked(&server));
+}
+
+/// Whether the server was asked for a sign of life since the last look at its log.
+fn is_asked(server: &Server) -> bool {
+    server.take_log().contains(&String::from("ping"))
+}
+
+/// Takes the one connection of `pool` again and again until a call asks it for a sign of life. One that comes before
+/// the last reset is through asks for none, so the turns before each call grow.
+async fn take_until_asked(server: &Server, pool: &Pool<MemorySocket>) -> PooledConnection<MemorySocket> {
+    let mut turns = 0;
+    loop {
+        let_run(turns).await;
+        let connection = pool.take().await.unwrap();
+        if is_asked(server) {
+            return connection;
+        }
+        turns += 1;
+    }
+}
+
+async fn connection_the_server_ended(handle: Handle) {
+    // It ends in idle, which the pool sees without a word to the server.
+    let server = Server::new();
+    let pool = pool_of(&handle, &server, 1);
+    let connection = pool.take().await.unwrap();
+    server.answers(IDENTITY, Answer::Last(Box::new(identity())));
+    drop(connection);
+    wait_until(&handle, "the end of the connection", || server.standing() == 0).await;
+    server.answers(IDENTITY, identity());
+    pool.take().await.unwrap().run_text("DO 1").await.unwrap();
+    assert_eq!(server.logins().len(), 2);
+
+    // It ends at the ping, and so does each one after it. The new connection is not asked.
+    for answer in [Answer::Hangup, Answer::Fails(1053, "08S01", "Server shutdown in progress")] {
+        let server = Server::new();
+        server.answers("ping", answer);
+        let pool = asking_pool_of(&handle, &server, Server::settings());
+        for logins in 2..4 {
+            take_until_asked(&server, &pool).await.run_text("DO 1").await.unwrap();
+            assert_eq!(server.logins().len(), logins);
+        }
+    }
+}
+
+/// Neither a reset nor a ping without an answer keeps the next caller for longer than a new connection may take.
+async fn server_that_falls_silent(handle: Handle) {
+    let silent_pool = |command: &str| {
+        let server = Server::plain();
+        server.answers(command, Answer::Silence);
+        let mut settings = Server::settings_with(SslMode::Disabled);
+        // The logins have to end in it, which send no byte through a real socket.
+        settings.connect_timeout = Duration::from_secs(1);
+        (asking_pool_of(&handle, &server, settings), server)
+    };
+    let after_a_reset = async {
+        let (pool, server) = silent_pool("reset");
+        drop(pool.take().await.unwrap());
+        server.wait_for(&handle, "reset").await;
+        pool.take().await.unwrap().run_text("DO 1").await.unwrap();
+        assert_eq!(server.logins().len(), 2);
+    };
+    let after_a_ping = async {
+        let (pool, server) = silent_pool("ping");
+        take_until_asked(&server, &pool).await.run_text("DO 1").await.unwrap();
+        assert_eq!(server.logins().len(), 2);
+    };
+    beasync::join(after_a_reset, after_a_ping).await;
+
+    // Where a call may wait for less than a new connection may take, that is the end of it.
+    let server = Server::new();
+    server.answers("ping", Answer::Silence);
+    let mut settings = Server::settings();
+    settings.ping_after = Duration::ZERO;
+    let short = PoolLimits { wait: Duration::from_secs(1), ..limits(1) };
+    let pool = Pool::new(short, server.client(&handle, settings));
+    for turns in 0.. {
+        let_run(turns).await;
+        if matches!(pool.take().await, Err(TakeError::TimedOut)) {
+            break;
+        }
+    }
+}
+
+/// A call that is dropped after no turn, after one, and so on loses no place and leaves no answer behind, whether it
+/// opens a connection or asks one that lay idle.
+async fn takes_dropped_anywhere(handle: Handle) {
+    let server = Server::plain();
+    server.holds(30);
+    server.answers("SELECT 2", rows_of(2));
+    for is_idle in [false, true] {
+        let mut turns = 0;
+        let mut rest = 0;
+        loop {
+            let pool = asking_pool_of(&handle, &server, Server::settings_with(SslMode::Disabled));
+            if is_idle {
+                drop(pool.take().await.unwrap());
+                server.wait_for(&handle, &reset_log()[2]).await;
+                let_run(rest).await;
+            }
+            server.take_log();
+            let is_there = run_for(turns, pool.take()).await.is_some();
+            check_next_of(&handle, &pool).await;
+            within_patience(&handle, "the end of the pool", pool.close()).await;
+            wait_until(&handle, "the end of each connection", || server.standing() == 0).await;
+            if is_asked(&server) != is_idle {
+                // The reset was not through yet, so the same again after a longer rest.
+                rest = 2 * rest + 1;
+            } else if is_there {
+                break;
+            } else {
+                turns += 1;
+            }
+        }
+    }
+}
+
+/// The work of a caller is dropped after no turn, after one, and so on. The next one gets the same connection, with
+/// nothing of that work.
+async fn work_dropped_anywhere(handle: Handle) {
+    let server = Server::new();
+    server.holds(30);
+    server.answers("SELECT 1", rows_of(1));
+    server.answers("SELECT 2", rows_of(2));
+    let pool = pool_of(&handle, &server, 1);
+    drop(pool.take().await.unwrap());
+    for turns in 0.. {
+        let ended = run_for(turns, work(&pool)).await;
+        check_next_of(&handle, &pool).await;
+        let log = server.take_log();
+        let place_of = |wanted: &str| log.iter().rposition(|line| line.starts_with(wanted));
+        if let Some(begun) = place_of("query START TRANSACTION") {
+            assert!(place_of("reset").is_some_and(|end| end > begun), "{:?}", log);
+        }
+        assert_eq!(server.logins().len(), 1);
+        if ended.is_some() {
+            break;
+        }
+    }
+}
+
+async fn work(pool: &Pool<MemorySocket>) {
+    let mut connection = pool.take().await.unwrap();
+    let mut transaction = connection.begin().await.unwrap();
+    transaction.fetch_all("SELECT 1", &[]).await.unwrap();
+    transaction.commit().await.unwrap();
+}
+
+/// `check_next` for the next caller of `pool`.
+async fn check_next_of(handle: &Handle, pool: &Pool<MemorySocket>) {
+    let mut connection = within_patience(handle, "a connection", pool.take()).await.unwrap();
+    check_next(handle, &mut connection).await;
+}
+
+async fn takes_without_a_connection(handle: Handle) {
+    let server = Server::new();
+    let full = PoolLimits { wait: Duration::from_millis(50), ..limits(0) };
+    let pool = Pool::new(full, server.client(&handle, Server::settings()));
+    assert!(matches!(pool.take().await, Err(TakeError::TimedOut)));
+
+    server.takes_login(|_, _| vec![error(1045, "28000", "Access denied")]);
+    let pool = pool_of(&handle, &server, 1);
+    for _ in 0..2 {
+        let taken = pool.take().await;
+        assert!(matches!(taken, Err(TakeError::Open(ConnectError::Refused(error))) if error.code == 1045));
+    }
+}
+
+async fn ends(handle: Handle) {
+    let server = Server::new();
+    let pool = pool_of(&handle, &server, 2);
+    let mut first = pool.take().await.unwrap();
+    let second = pool.take().await.unwrap();
+    // A clone is the same pool, and it is closed from here on.
+    assert!(poll_once(pool.clone().close()).await.is_none());
+    assert!(matches!(pool.take().await, Err(TakeError::Closed)));
+    drop(second);
+    first.run_text("DO 1").await.unwrap();
+    assert!(poll_once(pool.close()).await.is_none());
+    drop(first);
+    within_patience(&handle, "the end of the pool", pool.close()).await;
+    wait_until(&handle, "the end of each connection", || server.standing() == 0).await;
+    let quits = server.take_log().iter().filter(|line| *line == "quit").count();
+    assert_eq!(quits, 2);
+
+    // A connection may outlive its pool.
+    let pool = pool_of(&handle, &server, 1);
+    let mut connection = pool.take().await.unwrap();
+    drop(pool);
+    connection.run_text("DO 1").await.unwrap();
+    drop(connection);
+    wait_until(&handle, "the end of each connection", || server.standing() == 0).await;
+}
+
+/// What a package on top of this one writes, which has to compile for a socket nobody named. The bound on the type is
+/// the hard case: the compiler refuses the statements in `rename` where the type `Pool` names a lifecycle.
+struct Store<S: Socket> {
+    pool: Pool<S>,
+}
+
+impl<S: Socket> Store<S> {
+    async fn rename(&self, name: &str) -> Result<u64, Error> {
+        let mut connection = self.pool.take().await.map_err(|_| Error::Closed)?;
+        let options = TransactionOptions { isolation: None, is_read_only: false };
+        let mut transaction = connection.begin_with(options).await?;
+        let mut savepoint = transaction.savepoint().await?;
+        let changed = write_name(&mut savepoint, name).await?;
+        savepoint.commit().await?;
+        transaction.commit().await?;
+        Ok(changed)
+    }
+}
+
+async fn write_name<S: Socket>(session: &mut Session<S>, name: &str) -> Result<u64, Error> {
+    Ok(session.execute("UPDATE a SET name = ?", &[Value::from(name)]).await?.affected_rows)
+}
+
+async fn code_over_every_socket(handle: Handle) {
+    let server = Server::new();
+    server.answers("UPDATE a SET name = ?", Answer::Done(3, 0, 0));
+    let store = Store { pool: pool_of(&handle, &server, 1) };
+    // A task of a server holds it, so its futures have to be `Send`.
+    let renaming = handle.spawn(async move { store.rename("b").await });
+    assert_eq!(renaming.await.unwrap().unwrap(), 3);
+}
+
+fn limits(connections: usize) -> PoolLimits {
+    PoolLimits { connections, ..PoolLimits::default() }
+}
+
+fn pool_of(handle: &Handle, server: &Server, connections: usize) -> Pool<MemorySocket> {
+    Pool::new(limits(connections), server.client(handle, Server::settings()))
+}
+
+/// A pool of one connection, which is asked for a sign of life whenever it lay idle.
+fn asking_pool_of(handle: &Handle, server: &Server, mut settings: Settings) -> Pool<MemorySocket> {
+    settings.ping_after = Duration::ZERO;
+    Pool::new(limits(1), server.client(handle, settings))
+}

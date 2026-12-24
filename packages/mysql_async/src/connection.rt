@@ -1,0 +1,104 @@
+#![dialect(Rust)]
+
+//! A session with a connection of its own.
+
+use std::ops::{Deref, DerefMut};
+use std::time::Duration;
+
+use rattlebell__net_async::Socket;
+
+use crate::error::Error;
+use crate::lock::{lock, NamedLock};
+use crate::login::Accepted;
+use crate::session::Session;
+use crate::transaction::{begin, Transaction, TransactionOptions};
+
+/// A connection to a server, whose login is over and whose session is in the known state. It is a `Session`.
+///
+/// `close` is the orderly end. A connection that drops without it closes its socket, and the server rolls back and
+/// releases what it held.
+///
+/// It holds the secrets of its connection, so it has no `Debug`, no comparison, and no `Hash`.
+pub struct Connection<S> {
+    session: Session<S>,
+    accepted: Accepted,
+}
+
+impl<S: Socket> Connection<S> {
+    pub(crate) fn new(session: Session<S>, accepted: Accepted) -> Connection<S> {
+        Connection { session, accepted }
+    }
+
+    /// The version of the server, such as `8.4.3` or `11.4.4-MariaDB`.
+    pub fn server_version(&self) -> &str {
+        &self.accepted.server_version
+    }
+
+    /// The number the server gave the connection, which `KILL` takes.
+    pub fn connection_id(&self) -> u32 {
+        self.accepted.connection_id
+    }
+
+    /// Opens a transaction for reads and writes, with the isolation level the server is set to.
+    #[unconfined]
+    pub async fn begin(&mut self) -> Result<Transaction<'_, S>, Error> {
+        begin(&mut self.session, TransactionOptions::default()).await
+    }
+
+    /// Opens a transaction that runs as `options` say.
+    #[unconfined]
+    pub async fn begin_with(&mut self, options: TransactionOptions) -> Result<Transaction<'_, S>, Error> {
+        begin(&mut self.session, options).await
+    }
+
+    /// Waits for the lock `name` of the server for at most `wait`, and gives `None` where another session holds it for
+    /// so long. The server counts whole seconds, so a part of one counts as one, and more than a year is a year.
+    ///
+    /// A call that is dropped before it is ready leaves no lock behind: the next call on the connection gives back what
+    /// the server gave meanwhile. That call waits for the answer to this one, at most for the answer timeout, and else
+    /// the connection ends, and the lock with it.
+    ///
+    /// A name is compared without its case. On MySQL it has at most 64 characters, and none that takes four bytes in
+    /// UTF-8, such as an emoji. The server refuses one it cannot take by `Error::Server` or `Error::LockRefused`.
+    #[unconfined]
+    pub async fn lock(&mut self, name: &str, wait: Duration) -> Result<Option<NamedLock<'_, S>>, Error> {
+        lock(&mut self.session, name, wait).await
+    }
+
+    /// Asks the server for a sign of life.
+    #[unconfined]
+    pub async fn ping(&mut self) -> Result<(), Error> {
+        self.session.ping().await
+    }
+
+    /// Puts the session into the state it had after the login: an open transaction is rolled back, and named locks,
+    /// variables, temporary tables, prepared statements, and `Session::set_answer_timeout` are gone. A pool does it by
+    /// itself.
+    ///
+    /// No reset takes back a `USE`, a `SET ROLE`, or a `SET SESSION AUTHORIZATION`: where the session has another
+    /// database, role, or account than after the login, this is `Error::SessionChanged` and the connection has ended.
+    #[unconfined]
+    pub async fn reset(&mut self) -> Result<(), Error> {
+        self.session.reset().await
+    }
+
+    /// Ends the connection in the way the server expects, within the answer timeout.
+    #[unconfined]
+    pub async fn close(self) {
+        self.session.close().await;
+    }
+}
+
+impl<S> Deref for Connection<S> {
+    type Target = Session<S>;
+
+    fn deref(&self) -> &Session<S> {
+        &self.session
+    }
+}
+
+impl<S> DerefMut for Connection<S> {
+    fn deref_mut(&mut self) -> &mut Session<S> {
+        &mut self.session
+    }
+}

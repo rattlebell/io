@@ -1,0 +1,133 @@
+#![dialect(Rust)]
+
+//! One server with one login, which gives connections.
+
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
+
+use beasync::time::timeout;
+use beasync::Handle;
+use rattlebell__mysql::{Limits, NulByte, Options};
+use rattlebell__net_async::{self as net, Connector};
+use rattlebell__secure_random::array;
+use rattlebell__tls_async::{read_roots, read_system_roots, ClientConfig, ServerName};
+
+use crate::connection::Connection;
+use crate::error::{ConnectError, SetupError};
+use crate::login::{log_in, Protection, ServerProof};
+use crate::protocol::{KeySource, Login, PublicKey};
+use crate::session::{Bounds, Session};
+use crate::settings::{ServerKey, Settings, SslMode, Trust};
+
+/// The most bytes of the file of a server key. One of 8192 bits has about 1.5 KiB.
+const MAX_KEY_FILE_BYTES: u64 = 64 * 1024;
+
+/// One server with one login. It opens connections by `connect`, and a `Pool` is made of it.
+///
+/// It holds the password, so it has no `Debug`, no comparison, and no `Hash`.
+pub struct Client<C> {
+    handle: Handle,
+    connector: C,
+    pub(crate) settings: Settings,
+    // What was made of the settings once, for every connection.
+    options: Options,
+    key: KeySource,
+    protection: Protection,
+}
+
+impl<C: Connector> Client<C> {
+    /// Reads what `settings` name: the roots and the key of the server. It connects to nothing. Every deadline runs on
+    /// the runtime of `handle`, which has to outlive the client and its connections.
+    ///
+    /// It blocks the thread while it reads, which is no matter at the start of a program. In a task call it on a thread
+    /// that may block, by `Handle::spawn_blocking`.
+    #[unconfined]
+    pub fn new(handle: &Handle, connector: C, settings: Settings) -> Result<Client<C>, SetupError> {
+        let options = options_of(&settings).map_err(|_| SetupError::NulByte)?;
+        let protection = match settings.ssl_mode {
+            SslMode::Disabled => Protection::Plain,
+            SslMode::Preferred => Protection::Preferred(read_proof(&settings)?),
+            SslMode::Verified => Protection::Verified(read_proof(&settings)?),
+        };
+        let key = read_key(&settings.server_key)?;
+        Ok(Client { handle: handle.clone(), connector, settings, options, key, protection })
+    }
+
+    pub(crate) fn handle(&self) -> &Handle {
+        &self.handle
+    }
+
+    /// Opens a connection within `Settings::connect_timeout`, logs in, and puts the session into the known state.
+    ///
+    /// A call that is dropped before it is ready closes what it opened.
+    #[unconfined]
+    pub async fn connect(&self) -> Result<Connection<C::Socket>, ConnectError> {
+        match timeout(&self.handle, self.settings.connect_timeout, self.open()).await {
+            Ok(result) => result,
+            Err(_) => Err(ConnectError::TimedOut),
+        }
+    }
+
+    #[unconfined]
+    async fn open(&self) -> Result<Connection<C::Socket>, ConnectError> {
+        let settings = &self.settings;
+        let most = settings.connect_timeout;
+        let connecting = net::connect(&self.handle, &self.connector, &settings.host, settings.port, most);
+        let socket = connecting.await.map_err(ConnectError::Unreachable)?;
+        let login = Login {
+            options: self.options.clone(),
+            password: settings.password.clone(),
+            key: self.key.clone(),
+            seed: array().map_err(ConnectError::Random)?,
+        };
+        let (link, accepted) = log_in(&self.handle, socket, login, &self.protection, most).await?;
+        let bounds = Bounds {
+            answer_timeout: settings.answer_timeout,
+            statement_cache: settings.statement_cache,
+            max_result_bytes: settings.max_result_bytes,
+        };
+        let mut session = Session::new(&self.handle, link, bounds);
+        session.set_up().await.map_err(ConnectError::Failed)?;
+        Ok(Connection::new(session, accepted))
+    }
+}
+
+fn options_of(settings: &Settings) -> Result<Options, NulByte> {
+    let limits = Limits::default().with_max_packet_bytes(settings.max_packet_bytes);
+    let options = Options::new(&settings.user)?.with_password(settings.password.as_str())?.with_limits(limits);
+    match &settings.database {
+        Some(database) => options.with_database(database),
+        None => Ok(options),
+    }
+}
+
+#[unconfined]
+fn read_proof(settings: &Settings) -> Result<ServerProof, SetupError> {
+    let name = ServerName::parse(&settings.host).map_err(SetupError::Host)?;
+    let anchors = match &settings.trust {
+        Trust::System => read_system_roots().map_err(SetupError::Roots)?.anchors,
+        Trust::File(path) => read_roots(path).map_err(SetupError::Roots)?.anchors,
+        Trust::Anchors(anchors) => anchors.clone(),
+    };
+    Ok(ServerProof { config: ClientConfig::new(anchors).map_err(SetupError::Config)?, name })
+}
+
+#[unconfined]
+fn read_key(key: &ServerKey) -> Result<KeySource, SetupError> {
+    let pem = match key {
+        ServerKey::Unused => return Ok(KeySource::None),
+        ServerKey::Asked => return Ok(KeySource::Asked),
+        ServerKey::File(path) => read_key_file(path).map_err(SetupError::KeyFile)?,
+        ServerKey::Pem(text) => text.as_bytes().to_vec(),
+    };
+    Ok(KeySource::Given(PublicKey::from_pem(&pem).map_err(SetupError::ServerKey)?))
+}
+
+/// The start of the file, as much as a key can take, so that a file of another kind is not read whole.
+#[unconfined]
+fn read_key_file(path: &Path) -> io::Result<Vec<u8>> {
+    let mut text = Vec::new();
+    File::open(path)?.take(MAX_KEY_FILE_BYTES).read_to_end(&mut text)?;
+    Ok(text)
+}

@@ -1,0 +1,170 @@
+//! The typed reading of a value.
+
+use std::fmt::Debug;
+
+use beasync::Handle;
+use rattlebell__mysql_async::{Date, DateTime, Decimal, FromValue, ReadError, Time, Value, ValueError};
+
+use super::server::{Answer, Server};
+use crate::lawful::holds_laws;
+use crate::runtime::run_on_runtime;
+
+pub fn run() {
+    integers();
+    bounds_of_the_integers();
+    booleans();
+    kinds();
+    contents();
+    options();
+    run_on_runtime(columns_of_a_row);
+}
+
+fn read<T: FromValue>(value: impl Into<Value>) -> Result<T, ValueError> {
+    T::from_value(&value.into())
+}
+
+fn integers() {
+    assert_eq!(read::<i64>(i64::MIN), Ok(i64::MIN));
+    assert_eq!(read::<u64>(u64::MAX), Ok(u64::MAX));
+    // The sign of the column does not matter where the number fits.
+    assert_eq!(read::<i32>(7u64), Ok(7));
+    assert_eq!(read::<u32>(7i64), Ok(7));
+    assert_eq!(read::<i64>(u64::MAX), Err(ValueError::OutOfRange));
+    assert_eq!(read::<u64>(-1i64), Err(ValueError::OutOfRange));
+    assert_eq!(read::<i128>(u64::MAX), Ok(i128::from(u64::MAX)));
+    assert_eq!(read::<u128>(-1i64), Err(ValueError::OutOfRange));
+    assert_eq!(read::<usize>(7i64), Ok(7));
+    assert_eq!(read::<isize>(-7i64), Ok(-7));
+    assert_eq!(read::<usize>(-7i64), Err(ValueError::OutOfRange));
+}
+
+fn bounds_of_the_integers() {
+    fn check<T: FromValue + Debug + PartialEq + TryFrom<i64>>(least: i64, most: i64) {
+        for bound in [least, most] {
+            assert_eq!(read::<T>(bound).ok(), T::try_from(bound).ok());
+            assert!(read::<T>(bound).is_ok());
+        }
+        assert_eq!(read::<T>(least - 1), Err(ValueError::OutOfRange));
+        assert_eq!(read::<T>(most + 1), Err(ValueError::OutOfRange));
+        assert_eq!(read::<T>(most as u64 + 1), Err(ValueError::OutOfRange));
+    }
+    check::<i8>(-128, 127);
+    check::<i16>(-32768, 32767);
+    check::<i32>(-2147483648, 2147483647);
+    check::<u8>(0, 255);
+    check::<u16>(0, 65535);
+    check::<u32>(0, 4294967295);
+}
+
+fn booleans() {
+    assert_eq!((read::<bool>(0i64), read::<bool>(1i64)), (Ok(false), Ok(true)));
+    assert_eq!((read::<bool>(0u64), read::<bool>(1u64)), (Ok(false), Ok(true)));
+    for number in [-1i64, 2, i64::MAX] {
+        assert_eq!(read::<bool>(number), Err(ValueError::OutOfRange));
+    }
+    assert_eq!(read::<bool>(2u64), Err(ValueError::OutOfRange));
+}
+
+fn date() -> Date {
+    Date::new(2024, 2, 29).unwrap()
+}
+
+fn time() -> Time {
+    Time::new(true, 838, 59, 58, 999_999).unwrap()
+}
+
+fn date_time() -> DateTime {
+    DateTime::new(date(), 23, 59, 58, 999_999).unwrap()
+}
+
+/// One value of each kind but `NULL`.
+fn samples() -> Vec<(&'static str, Value)> {
+    vec![
+        ("int", Value::Int(1)),
+        ("uint", Value::UInt(1)),
+        ("double", Value::Double(1.0)),
+        ("decimal", Value::Decimal(Decimal::parse("1.50").unwrap())),
+        ("text", Value::from("1")),
+        ("bytes", Value::Bytes(vec![1])),
+        ("json", Value::Json(String::from("1"))),
+        ("date", Value::Date(date())),
+        ("time", Value::Time(time())),
+        ("date_time", Value::DateTime(date_time())),
+    ]
+}
+
+/// Each type reads the kinds its doc names, and says of every other one that it is of another kind.
+fn kinds() {
+    fn check<T: FromValue + Debug>(kinds: &[&str]) {
+        for (kind, value) in samples() {
+            match T::from_value(&value) {
+                Ok(_) => assert!(kinds.contains(&kind), "{}", kind),
+                Err(error) => assert_eq!((error, kinds.contains(&kind)), (ValueError::WrongKind, false), "{}", kind),
+            }
+        }
+        assert_eq!(T::from_value(&Value::Null).err(), Some(ValueError::Null));
+    }
+    let integers = ["int", "uint"];
+    check::<i8>(&integers);
+    check::<i16>(&integers);
+    check::<i32>(&integers);
+    check::<i64>(&integers);
+    check::<i128>(&integers);
+    check::<isize>(&integers);
+    check::<u8>(&integers);
+    check::<u16>(&integers);
+    check::<u32>(&integers);
+    check::<u64>(&integers);
+    check::<u128>(&integers);
+    check::<usize>(&integers);
+    check::<bool>(&integers);
+    check::<f64>(&["double"]);
+    check::<Decimal>(&["decimal"]);
+    check::<String>(&["text", "json"]);
+    check::<Vec<u8>>(&["bytes", "text"]);
+    check::<Date>(&["date"]);
+    check::<Time>(&["time"]);
+    check::<DateTime>(&["date_time"]);
+}
+
+fn contents() {
+    assert_eq!(read::<f64>(-0.1), Ok(-0.1));
+    assert_eq!(read::<f64>(f64::INFINITY), Ok(f64::INFINITY));
+    // The zeros of a scale stay.
+    let decimal = Decimal::parse("-12345678901234567890.1200").unwrap();
+    assert_eq!(read::<Decimal>(decimal.clone()).unwrap().as_str(), "-12345678901234567890.1200");
+    assert_eq!(read::<String>(" Moby-Dick 🐳 "), Ok(String::from(" Moby-Dick 🐳 ")));
+    assert_eq!(String::from_value(&Value::Json(String::from("{\"a\": 1}"))), Ok(String::from("{\"a\": 1}")));
+    assert_eq!(read::<Vec<u8>>(vec![0u8, 255]), Ok(vec![0, 255]));
+    assert_eq!(read::<Vec<u8>>("ä"), Ok(vec![0xc3, 0xa4]));
+    assert_eq!(read::<Date>(date()), Ok(date()));
+    assert_eq!(read::<Time>(time()), Ok(time()));
+    assert_eq!(read::<DateTime>(date_time()), Ok(date_time()));
+}
+
+fn options() {
+    assert_eq!(read::<Option<i64>>(Value::Null), Ok(None));
+    assert_eq!(read::<Option<i64>>(5i64), Ok(Some(5)));
+    assert_eq!(read::<Option<i8>>(500i64), Err(ValueError::OutOfRange));
+    assert_eq!(read::<Option<i64>>("5"), Err(ValueError::WrongKind));
+    assert_eq!(read::<Option<Value>>(Value::Null), Ok(None));
+    assert_eq!(read::<Value>(Value::Null), Ok(Value::Null));
+}
+
+async fn columns_of_a_row(handle: Handle) {
+    let server = Server::new();
+    let mut connection = server.connect(&handle).await;
+    let row = vec![Value::Int(300), Value::Null, Value::from("secret")];
+    server.answers("SELECT", Answer::Rows(vec!["id", "note", "name"], vec![row]));
+    let row = connection.fetch_first("SELECT", &[]).await.unwrap().unwrap();
+    assert_eq!(row.get::<u16>(0), Ok(300));
+    assert_eq!(row.get_named::<Option<String>>("note"), Ok(None));
+    assert_eq!(row.get_named::<String>("name"), Ok(String::from("secret")));
+    let refused = |index, error| ReadError::Value { index, error };
+    assert_eq!(row.get::<u8>(0), Err(refused(0, ValueError::OutOfRange)));
+    assert_eq!(row.get::<String>(1), Err(refused(1, ValueError::Null)));
+    let error = row.get_named::<i64>("name").unwrap_err();
+    assert_eq!(error, refused(2, ValueError::WrongKind));
+    assert!(!format!("{} {:?}", error, error).contains("secret"));
+    assert!(holds_laws(&error, &refused(2, ValueError::WrongKind), &refused(2, ValueError::OutOfRange)));
+}

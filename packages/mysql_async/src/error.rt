@@ -1,0 +1,331 @@
+#![dialect(Rust)]
+
+use std::fmt;
+use std::io;
+use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+
+use rattlebell__mysql::{self as mysql, ConnectionError, ProtocolError};
+use rattlebell__secure_random::SourceError;
+use rattlebell__tls_async::{ConfigError, HandshakeError, RootsError, ServerNameError};
+
+use crate::script::Unclosed;
+
+/// How many characters of the name of a method an error keeps. The server sends it, at any length.
+const MAX_METHOD_CHARS: usize = 64;
+
+/// An error of the server.
+///
+/// The text of the server may repeat a value of the statement, so neither `Debug` nor `Display` shows it. Take it from
+/// `message`, and mind where it goes.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ServerError {
+    /// The number of the error, such as 1062 for a duplicate key.
+    pub code: u16,
+    /// The SQLSTATE, five characters whose first two name the class of the error, such as `23000`. It is `HY000` where
+    /// the server sends none.
+    pub sql_state: String,
+    /// The text of the server for a person to read. It may hold a value of the statement.
+    pub message: String,
+}
+
+impl From<mysql::ServerError> for ServerError {
+    fn from(error: mysql::ServerError) -> ServerError {
+        ServerError { code: error.code, sql_state: error.sql_state, message: error.message }
+    }
+}
+
+impl fmt::Debug for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ServerError {{ code: {}, sql_state: {:?}, .. }}", self.code, self.sql_state)
+    }
+}
+
+impl fmt::Display for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "error {} ({}) of the server", self.code, self.sql_state)
+    }
+}
+
+/// Something the server found worth telling about the last statement. Its text may repeat a value of the statement, so
+/// `Debug` does not show it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Warning {
+    /// How grave it is.
+    pub level: WarningLevel,
+    /// Its number, one of those of `ServerError::code`.
+    pub code: u16,
+    /// The text of the server for a person to read. It may hold a value of the statement.
+    pub message: String,
+}
+
+impl fmt::Debug for Warning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Warning {{ level: {:?}, code: {}, .. }}", self.level, self.code)
+    }
+}
+
+/// How grave a `Warning` is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WarningLevel {
+    /// The statement did what it says, and this is worth knowing.
+    Note,
+    /// The statement did something else than it says, such as storing a shorter text.
+    Warning,
+    /// The statement failed with it.
+    Error,
+}
+
+/// Why a statement gave no answer. It may hold an error of the kernel, which has no comparison and no hash, so it has
+/// none. No variant shows a value, a statement, or a text of the server.
+///
+/// After `Server`, `ParameterCount`, `CommandTooLarge`, `ResultTooLarge`, `TransactionLost`, and `LockRefused` the
+/// connection goes on. After every other one it has ended, and a statement without its answer may have run or not.
+#[derive(Debug)]
+pub enum Error {
+    /// The server refused the statement or gave it up.
+    Server(ServerError),
+    /// The server ended the connection with this error, as with 1153 for a statement above its `max_allowed_packet`. Or
+    /// it refused a reset, the known state, or to take back what a dropped guard left behind, without which nobody can
+    /// rely on the session.
+    EndedByServer(ServerError),
+    /// The server sent what is not the protocol, or a part of it that is always refused, such as the request for a
+    /// file of this machine.
+    Protocol(ProtocolError),
+    /// The socket failed, or the server closed it without a word.
+    Socket(io::Error),
+    /// The server did not answer, or did not take the command, within the answer timeout.
+    TimedOut,
+    /// The connection had ended before.
+    Closed,
+    /// The statement takes another number of values. Nothing was sent.
+    ParameterCount {
+        /// How many `?` the statement has.
+        expected: usize,
+        /// How many values were given.
+        given: usize,
+    },
+    /// The statement with its values is longer than `Settings::max_packet_bytes`. Nothing was sent.
+    CommandTooLarge {
+        /// The limit.
+        limit: usize,
+    },
+    /// The rows take more memory than `Settings::max_result_bytes`. The statement ran all the same.
+    ResultTooLarge {
+        /// The limit.
+        limit: usize,
+    },
+    /// The server has ended the transaction the statement belongs to: a deadlock rolled it back, or a statement such as
+    /// `CREATE TABLE` committed it. The statement was not sent, since it would have run outside of any transaction. For
+    /// `Transaction::rollback` it means that the rollback came too late to undo anything.
+    TransactionLost,
+    /// The server gave neither the lock nor an error, as MariaDB does for an empty name.
+    LockRefused,
+    /// A reset found another database, role, or account than after the login. A `USE`, a `SET ROLE`, or a
+    /// `SET SESSION AUTHORIZATION` changed it, and no reset takes those back.
+    SessionChanged,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Server(error) => write!(f, "{}", error),
+            Error::EndedByServer(error) => write!(f, "the server ended the connection: {}", error),
+            Error::Protocol(error) => write!(f, "the server broke the protocol: {}", error),
+            Error::Socket(error) => write!(f, "the connection failed: {}", error),
+            Error::TimedOut => write!(f, "the server did not answer in time"),
+            Error::Closed => write!(f, "the connection has ended before"),
+            Error::ParameterCount { expected, given } => {
+                write!(f, "the statement takes {} values, but {} were given", expected, given)
+            }
+            Error::CommandTooLarge { limit } => write!(f, "the statement is longer than {} bytes", limit),
+            Error::ResultTooLarge { limit } => write!(f, "the rows take more than {} bytes", limit),
+            Error::TransactionLost => write!(f, "the server has ended the transaction before"),
+            Error::LockRefused => write!(f, "the server refused the lock"),
+            Error::SessionChanged => write!(f, "the session has another database, role, or account than at its login"),
+        }
+    }
+}
+
+/// Why no connection came about. It may hold an error of the kernel, which has no comparison and no hash, so it has
+/// none. No variant shows the password or a text of the server.
+#[derive(Debug)]
+pub enum ConnectError {
+    /// The host was not reached.
+    Unreachable(rattlebell__net_async::ConnectError),
+    /// The TLS handshake failed, such as for a certificate that is not trusted or is for another name.
+    Tls(HandshakeError),
+    /// The settings demand TLS, and the server offers none, or someone on the way hides that it does.
+    TlsUnavailable,
+    /// The server asks for the password itself, the connection has no TLS, and `Settings::server_key` is
+    /// `ServerKey::Unused`.
+    PasswordNeedsTls,
+    /// The password could not be encrypted under the key the server gave, or under the one of the settings.
+    ServerKey(ServerKeyError),
+    /// The account uses another method than `caching_sha2_password` and `mysql_native_password`.
+    UnsupportedAuthentication {
+        /// The start of the name of the method, as the server sent it.
+        method: String,
+    },
+    /// The server refused the login, as with 1045 for a wrong password or 1040 for too many connections.
+    Refused(ServerError),
+    /// The kernel gave no random bytes to encrypt the password with.
+    Random(SourceError),
+    /// `Settings::connect_timeout` passed.
+    TimedOut,
+    /// The connection failed during the login or during the first statements.
+    Failed(Error),
+}
+
+impl fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConnectError::Unreachable(error) => write!(f, "{}", error),
+            ConnectError::Tls(error) => write!(f, "{}", error),
+            ConnectError::TlsUnavailable => write!(f, "the server offers no TLS"),
+            ConnectError::PasswordNeedsTls => write!(f, "the server asks for the password without TLS"),
+            ConnectError::ServerKey(error) => write!(f, "{}", error),
+            ConnectError::UnsupportedAuthentication { method } => {
+                write!(f, "the account uses the unsupported authentication method {:?}", method)
+            }
+            ConnectError::Refused(error) => write!(f, "the login was refused: {}", error),
+            ConnectError::Random(error) => write!(f, "there are no random bytes for a login: {}", error),
+            ConnectError::TimedOut => write!(f, "the login did not end in time"),
+            ConnectError::Failed(error) => write!(f, "the login failed: {}", error),
+        }
+    }
+}
+
+/// Why settings make no client. It may hold an error of the kernel, which has no comparison and no hash, so it has
+/// none.
+#[derive(Debug)]
+pub enum SetupError {
+    /// The roots of `Settings::trust` could not be read.
+    Roots(RootsError),
+    /// The roots make no TLS config.
+    Config(ConfigError),
+    /// The host is neither a name nor an address that a certificate can be for.
+    Host(ServerNameError),
+    /// The file of `ServerKey::File` could not be read.
+    KeyFile(io::Error),
+    /// The key of `Settings::server_key` is none.
+    ServerKey(ServerKeyError),
+    /// The user, the password, or the database holds a NUL byte, which a login cannot carry.
+    NulByte,
+}
+
+impl fmt::Display for SetupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SetupError::Roots(error) => write!(f, "{}", error),
+            SetupError::Config(error) => write!(f, "the TLS config does not hold: {}", error),
+            SetupError::Host(error) => write!(f, "no certificate can be for the host: {}", error),
+            SetupError::KeyFile(error) => write!(f, "the file of the server key could not be read: {}", error),
+            SetupError::ServerKey(error) => write!(f, "{}", error),
+            SetupError::NulByte => write!(f, "the user, the password, or the database holds a NUL byte"),
+        }
+    }
+}
+
+/// Why a password cannot be encrypted under a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ServerKeyError {
+    /// The text is no PEM text of an RSA public key.
+    Malformed,
+    /// The key has fewer than 2048 bits or more than 8192.
+    UnsupportedLength,
+    /// The public exponent is even, is 1, or has more than 32 bits.
+    UnsupportedExponent,
+    /// The password is too long for the key.
+    PasswordTooLong,
+}
+
+impl fmt::Display for ServerKeyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            ServerKeyError::Malformed => "the server key is no RSA public key in PEM form",
+            ServerKeyError::UnsupportedLength => "the server key has not between 2048 and 8192 bits",
+            ServerKeyError::UnsupportedExponent => "the server key has an exponent that is not supported",
+            ServerKeyError::PasswordTooLong => "the password is too long for the server key",
+        };
+        write!(f, "{}", text)
+    }
+}
+
+/// Why a script stopped. It may hold an error of the kernel, which has no comparison and no hash, so it has none.
+#[derive(Debug)]
+pub enum ScriptError {
+    /// A quote or a comment has no end. No statement ran.
+    Unclosed(Unclosed),
+    /// A statement failed. Those before it ran, and none after it.
+    Statement {
+        /// Which one, counted from 1.
+        number: usize,
+        /// Why.
+        error: Error,
+    },
+}
+
+impl fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ScriptError::Unclosed(error) => write!(f, "{}", error),
+            ScriptError::Statement { number, error } => write!(f, "the statement {} failed: {}", number, error),
+        }
+    }
+}
+
+/// Why a link goes no further, before the login or the session says it in its own terms.
+#[derive(Debug)]
+pub(crate) enum Fault {
+    Connection(ConnectionError),
+    ServerKey(ServerKeyError),
+    Socket(io::Error),
+    TimedOut,
+    /// It had ended before.
+    Closed,
+}
+
+impl From<ConnectionError> for Fault {
+    fn from(error: ConnectionError) -> Fault {
+        Fault::Connection(error)
+    }
+}
+
+/// The fault of a session, whose login is over.
+impl From<Fault> for Error {
+    fn from(fault: Fault) -> Error {
+        match fault {
+            Fault::Connection(ConnectionError::Protocol(error)) => Error::Protocol(error),
+            Fault::Connection(ConnectionError::ClosedByServer(error)) => Error::EndedByServer(error.into()),
+            // The faults of a login, which no session meets.
+            Fault::Connection(
+                ConnectionError::TlsUnavailable
+                | ConnectionError::PasswordNeedsTls
+                | ConnectionError::UnsupportedAuthentication { .. },
+            )
+            | Fault::ServerKey(_)
+            | Fault::Closed => Error::Closed,
+            Fault::Socket(error) => Error::Socket(error),
+            Fault::TimedOut => Error::TimedOut,
+        }
+    }
+}
+
+/// The fault of a login.
+impl From<Fault> for ConnectError {
+    fn from(fault: Fault) -> ConnectError {
+        match fault {
+            Fault::Connection(ConnectionError::ClosedByServer(error)) => ConnectError::Refused(error.into()),
+            Fault::Connection(ConnectionError::TlsUnavailable) => ConnectError::TlsUnavailable,
+            Fault::Connection(ConnectionError::PasswordNeedsTls) => ConnectError::PasswordNeedsTls,
+            Fault::Connection(ConnectionError::UnsupportedAuthentication { method }) => {
+                ConnectError::UnsupportedAuthentication { method: method.chars().take(MAX_METHOD_CHARS).collect() }
+            }
+            Fault::ServerKey(error) => ConnectError::ServerKey(error),
+            Fault::TimedOut => ConnectError::TimedOut,
+            Fault::Connection(ConnectionError::Protocol(_)) | Fault::Socket(_) | Fault::Closed => {
+                ConnectError::Failed(fault.into())
+            }
+        }
+    }
+}

@@ -1,0 +1,227 @@
+#![dialect(Rust)]
+
+//! The machine of `rattlebell__mysql` with the three things it lacks: the reset of a session, the login by the public
+//! key of the server, and TLS where the server offers it. It takes bytes and gives bytes.
+//!
+//! All of them belong into that package. Once it has them this module goes, and `link` and `login` talk to the machine
+//! itself.
+
+mod key_exchange;
+mod server_key;
+
+use rattlebell__mysql::{
+    Connection as Machine, ConnectionError, Event, Options, ProtocolError, SendError, TransactionState,
+};
+
+use crate::error::Fault;
+use crate::settings::{Password, SslMode};
+use key_exchange::KeyExchange;
+
+pub use key_exchange::KeySource;
+pub use server_key::{PublicKey, SEED_BYTES};
+
+/// The first byte of COM_RESET_CONNECTION.
+const RESET_SESSION: u8 = 0x1f;
+
+/// The most bytes of a packet of a login that is read along here. The largest one holds a public key.
+const MAX_LOGIN_PACKET_BYTES: usize = 64 * 1024;
+
+/// The length and the number before each packet.
+const HEADER_BYTES: usize = 4;
+
+/// How many random bytes the greeting of a server holds.
+const NONCE_BYTES: usize = 20;
+
+/// What a login runs with. It holds the password, so it has no `Debug`, no comparison, and no `Hash`.
+pub struct Login {
+    /// They demand TLS and hold the password too, which no other package reads out of them.
+    pub options: Options,
+    pub password: Password,
+    pub key: KeySource,
+    /// Random bytes to encrypt the password with, new for each login.
+    pub seed: [u8; SEED_BYTES],
+}
+
+/// The client side of a connection, without its socket.
+pub struct Protocol {
+    machine: Machine,
+    /// The login where no TLS protects it, or the greeting has yet to tell. Its packets are read here first.
+    plain_login: Option<PlainLogin>,
+    /// What goes to the server behind the output of the machine.
+    output: Vec<u8>,
+}
+
+struct PlainLogin {
+    login: Login,
+    /// Whether it goes over TLS where the server offers that.
+    prefers_tls: bool,
+    /// The bytes that are no whole packet yet.
+    received: Vec<u8>,
+    /// `None` until the greeting came.
+    exchange: Option<KeyExchange>,
+}
+
+impl Protocol {
+    /// A connection at its start, whose login is protected as `ssl_mode` says.
+    pub fn new(login: Login, ssl_mode: SslMode) -> Protocol {
+        let machine = Machine::new(&login.options);
+        let plain_login = match ssl_mode {
+            SslMode::Verified => None,
+            SslMode::Preferred | SslMode::Disabled => {
+                let prefers_tls = ssl_mode == SslMode::Preferred;
+                Some(PlainLogin { login, prefers_tls, received: Vec::new(), exchange: None })
+            }
+        };
+        Protocol { machine, plain_login, output: Vec::new() }
+    }
+
+    /// The machine, for its commands and for `Machine::tls_established`.
+    pub fn machine(&mut self) -> &mut Machine {
+        &mut self.machine
+    }
+
+    /// Whether every command has its answer.
+    pub fn is_idle(&self) -> bool {
+        self.machine.is_idle()
+    }
+
+    /// The state of the transaction, by the last thing the server said about it.
+    pub fn transaction(&self) -> TransactionState {
+        self.machine.transaction()
+    }
+
+    /// Has the server give the session its first state again, which `Event::Completed` answers. The statements prepared
+    /// before are gone after it.
+    pub fn reset(&mut self) -> Result<(), SendError> {
+        // Its answer is that of a ping, so the machine sends one. The only byte of that is the last one of the output,
+        // and is changed on the way.
+        self.machine.ping()?;
+        let mut output = self.machine.take_output();
+        if let Some(code) = output.last_mut() {
+            *code = RESET_SESSION;
+        }
+        self.output.append(&mut output);
+        Ok(())
+    }
+
+    /// The bytes to write to the socket, each given once.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        let mut output = self.machine.take_output();
+        output.append(&mut self.output);
+        output
+    }
+
+    /// Takes `bytes` as the next part of what the server sent. `next_event` reads them.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), Fault> {
+        match &mut self.plain_login {
+            Some(plain_login) => plain_login.received.extend_from_slice(bytes),
+            None => self.machine.receive(bytes)?,
+        }
+        Ok(())
+    }
+
+    /// The next event of the bytes received, or `None` until more of them come. The login may have output then.
+    pub fn next_event(&mut self) -> Result<Option<Event>, Fault> {
+        loop {
+            if let Some(event) = self.machine.next_event()? {
+                if matches!(event, Event::Ready { .. }) {
+                    self.leave_login()?;
+                }
+                return Ok(Some(event));
+            }
+            let Some(plain_login) = &mut self.plain_login else { return Ok(None) };
+            let Some((number, payload)) = plain_login.next_packet()? else { return Ok(None) };
+            self.read_along(number, payload)?;
+        }
+    }
+
+    /// The last bytes to write before the socket is closed.
+    pub fn quit(self) -> Vec<u8> {
+        self.machine.quit()
+    }
+
+    /// Takes a packet of a login that no TLS protects so far, before the machine does.
+    fn read_along(&mut self, number: u8, payload: Vec<u8>) -> Result<(), Fault> {
+        let Some(plain_login) = &mut self.plain_login else { return Ok(()) };
+        if let Some(exchange) = &mut plain_login.exchange {
+            let step = exchange.take(number, payload)?;
+            self.output.extend_from_slice(&step.to_server);
+            if let Some((number, payload)) = step.to_machine {
+                self.machine.receive(&packet(number, &payload))?;
+            }
+            return Ok(());
+        }
+        // One that cannot be read here is no greeting for the machine either, which gives the reason.
+        let greeting = Greeting::read(&payload).unwrap_or(Greeting { nonce: [0; NONCE_BYTES], offers_tls: false });
+        if plain_login.prefers_tls && greeting.offers_tls {
+            self.machine.receive(&packet(number, &payload))?;
+            return self.leave_login();
+        }
+        // The machine has read nothing yet, so another one can take its place.
+        self.machine = Machine::new(&plain_login.login.options.clone().without_tls());
+        self.machine.receive(&packet(number, &payload))?;
+        plain_login.exchange = Some(KeyExchange::new(&plain_login.login, greeting.nonce));
+        Ok(())
+    }
+
+    /// Has the machine read by itself from here on.
+    fn leave_login(&mut self) -> Result<(), Fault> {
+        if let Some(plain_login) = self.plain_login.take() {
+            self.machine.receive(&plain_login.received)?;
+        }
+        Ok(())
+    }
+}
+
+impl PlainLogin {
+    /// The number and the payload of the next whole packet, or `None` until more of it comes.
+    fn next_packet(&mut self) -> Result<Option<(u8, Vec<u8>)>, Fault> {
+        let [low, middle, high, number, rest @ ..] = self.received.as_slice() else { return Ok(None) };
+        let (length, number) = (u32::from_le_bytes([*low, *middle, *high, 0]) as usize, *number);
+        if length > MAX_LOGIN_PACKET_BYTES {
+            let error = ProtocolError::PacketTooLarge { limit: MAX_LOGIN_PACKET_BYTES };
+            return Err(Fault::Connection(ConnectionError::Protocol(error)));
+        }
+        let Some(payload) = rest.get(..length) else { return Ok(None) };
+        let payload = payload.to_vec();
+        self.received.drain(..HEADER_BYTES + length);
+        Ok(Some((number, payload)))
+    }
+}
+
+/// What the start of a login needs of the greeting of a server.
+struct Greeting {
+    nonce: [u8; NONCE_BYTES],
+    offers_tls: bool,
+}
+
+impl Greeting {
+    /// The version of the protocol a greeting starts with.
+    const PROTOCOL_VERSION: u8 = 10;
+    /// The bit of TLS in the lower half of the capabilities.
+    const WITH_TLS: u16 = 0x0800;
+
+    /// Reads a greeting: its version, the version of the server up to a NUL, the number of the connection, the first 8
+    /// bytes of the nonce and a NUL, the lower half of the capabilities, 16 bytes that are no matter here, and the
+    /// other 12 bytes of the nonce.
+    fn read(payload: &[u8]) -> Option<Greeting> {
+        let (version, rest) = payload.split_first()?;
+        if *version != Greeting::PROTOCOL_VERSION {
+            return None;
+        }
+        let version_end = rest.iter().position(|byte| *byte == 0)?;
+        let fixed = &rest[version_end + 1..];
+        let capabilities = u16::from_le_bytes([*fixed.get(13)?, *fixed.get(14)?]);
+        let mut nonce = [0; NONCE_BYTES];
+        let (start, end) = nonce.split_at_mut(8);
+        start.copy_from_slice(fixed.get(4..12)?);
+        end.copy_from_slice(fixed.get(31..43)?);
+        Some(Greeting { nonce, offers_tls: capabilities & Greeting::WITH_TLS != 0 })
+    }
+}
+
+/// `payload`, which is shorter than a full part, as the packet with the number `number`.
+fn packet(number: u8, payload: &[u8]) -> Vec<u8> {
+    let [low, middle, high, ..] = (payload.len() as u32).to_le_bytes();
+    [&[low, middle, high, number], payload].concat()
+}

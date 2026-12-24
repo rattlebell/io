@@ -1,0 +1,41 @@
+//! A client for MySQL and MariaDB on the runtime `beasync`, over the protocol machine `rattlebell__mysql`.
+//!
+//! `Settings::from_url` reads where the server is, `Client` connects, and a `Connection` runs statements as a
+//! `Session`: prepared, with bound values, whose rows come as a whole or as a stream. A session is always in the known
+//! state `session_state` names, and a call that is dropped in the middle leaves nothing behind for the next one.
+//! `Transaction` and `NamedLock` are guards over a session, and a `Pool` lends connections out.
+
+mod client;
+mod connection;
+mod error;
+mod from_value;
+mod ledger;
+mod link;
+mod lock;
+mod login;
+mod pool;
+mod protocol;
+mod results;
+mod row;
+mod session;
+mod settings;
+mod statement_cache;
+mod transaction;
+
+pub mod script;
+pub mod session_state;
+
+pub use client::Client;
+pub use connection::Connection;
+pub use error::{ConnectError, Error, ScriptError, ServerError, ServerKeyError, SetupError, Warning, WarningLevel};
+pub use from_value::{FromValue, ReadError, ValueError};
+pub use lock::NamedLock;
+pub use pool::{Pool, PooledConnection};
+pub use rattlebell__mysql::{Column, Completion, Date, DateTime, Decimal, InvalidValue, ProtocolError, Time, Value};
+pub use rattlebell__net_async::{beasync_connector, beasync_sockets, Connector, Socket};
+pub use rattlebell__pool_async::{Limits as PoolLimits, TakeError};
+pub use results::Results;
+pub use row::{ResultSet, Row};
+pub use session::Session;
+pub use settings::{Password, ServerKey, Settings, SettingsError, SslMode, Trust};
+pub use transaction::{Isolation, Transaction, TransactionOptions};

@@ -1,0 +1,190 @@
+//! The settings a URL holds.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use beasync::Handle;
+use rattlebell__mysql_async::{ServerKey, Settings, SettingsError, SslMode, Trust};
+
+use super::server::Server;
+use crate::lawful::holds_laws;
+use crate::runtime::run_on_runtime;
+
+pub fn run() {
+    every_part();
+    defaults();
+    escapes();
+    hosts();
+    ssl_modes();
+    server_keys();
+    numbers();
+    faults();
+    run_on_runtime(password_reaches_the_login);
+    assert!(holds_laws(&SettingsError::Malformed, &SettingsError::Malformed, &SettingsError::NotUtf8));
+    assert!(holds_laws(&SslMode::Disabled, &SslMode::Disabled, &SslMode::Verified));
+    let file = |name: &str| PathBuf::from(name);
+    assert!(holds_laws(&Trust::File(file("a")), &Trust::File(file("a")), &Trust::File(file("b"))));
+    assert!(holds_laws(&ServerKey::File(file("a")), &ServerKey::File(file("a")), &ServerKey::File(file("b"))));
+}
+
+fn read(url: &str) -> Settings {
+    Settings::from_url(url).unwrap_or_else(|error| panic!("{}: {}", url, error))
+}
+
+fn every_part() {
+    let settings = read(
+        "mysql://app:secret@db.example:3307/shop?ssl-mode=PREFERRED&ssl-ca=/etc/db/my%20ca.pem\
+         &server-public-key-path=/etc/db/key.pem&connect-timeout=3&answer-timeout=120&statement-cache=7",
+    );
+    assert_eq!((settings.host.as_str(), settings.port), ("db.example", 3307));
+    assert_eq!((settings.user.as_str(), settings.database.as_deref()), ("app", Some("shop")));
+    assert_eq!(settings.ssl_mode, SslMode::Preferred);
+    assert_eq!(settings.trust, Trust::File(PathBuf::from("/etc/db/my ca.pem")));
+    assert_eq!(settings.server_key, ServerKey::File(PathBuf::from("/etc/db/key.pem")));
+    assert_eq!(settings.connect_timeout, Duration::from_secs(3));
+    assert_eq!(settings.answer_timeout, Duration::from_secs(120));
+    assert_eq!(settings.statement_cache, 7);
+}
+
+fn defaults() {
+    let expected = Settings::new("db.example", "app");
+    for rest in ["app@db.example", "app:@db.example:/", "app@db.example/?", "app@db.example?&"] {
+        let settings = read(&format!("MariaDB://{}", rest));
+        assert_eq!((&settings.host, settings.port, &settings.user), (&expected.host, 3306, &expected.user));
+        assert_eq!(settings.database, None);
+        assert_eq!(settings.ssl_mode, SslMode::Verified);
+        assert_eq!(settings.trust, Trust::System);
+        assert_eq!(settings.server_key, ServerKey::Unused);
+        assert_eq!(settings.connect_timeout, expected.connect_timeout);
+        assert_eq!(settings.answer_timeout, expected.answer_timeout);
+        assert_eq!(settings.statement_cache, expected.statement_cache);
+        assert_eq!(settings.max_packet_bytes, expected.max_packet_bytes);
+        assert_eq!(settings.max_result_bytes, expected.max_result_bytes);
+    }
+}
+
+/// A `+` is itself before the query, and a blank in it.
+fn escapes() {
+    let settings = read("mysql://a%40b+c%3a:x@db%2Eexample/my%2Fshop+%C3%A4?ssl-ca=/a+b%2Bc");
+    assert_eq!(settings.user, "a@b+c:");
+    assert_eq!(settings.host, "db.example");
+    assert_eq!(settings.database.as_deref(), Some("my/shop+ä"));
+    assert_eq!(settings.trust, Trust::File(PathBuf::from("/a b+c")));
+}
+
+fn hosts() {
+    let hosts = [("127.0.0.1", "127.0.0.1"), ("[2001:db8::7]", "2001:db8::7"), ("localhost", "localhost")];
+    for (written, host) in hosts {
+        let settings = read(&format!("mysql://app@{}:65535/shop", written));
+        assert_eq!((settings.host.as_str(), settings.port), (host, 65535));
+    }
+}
+
+fn ssl_modes() {
+    let modes = [
+        ("DISABLED", SslMode::Disabled),
+        ("disabled", SslMode::Disabled),
+        ("Preferred", SslMode::Preferred),
+        ("REQUIRED", SslMode::Verified),
+        ("VERIFY_CA", SslMode::Verified),
+        ("verify_identity", SslMode::Verified),
+    ];
+    for (name, mode) in modes {
+        assert_eq!(read(&format!("mysql://app@db?ssl-mode={}", name)).ssl_mode, mode);
+    }
+}
+
+fn server_keys() {
+    assert_eq!(read("mysql://app@db?get-server-public-key=true").server_key, ServerKey::Asked);
+    assert_eq!(read("mysql://app@db?get-server-public-key=false").server_key, ServerKey::Unused);
+}
+
+fn numbers() {
+    assert_eq!(read("mysql://app@db?statement-cache=0").statement_cache, 0);
+    assert_eq!(read("mysql://app@db?connect-timeout=1").connect_timeout, Duration::from_secs(1));
+    let longest = read("mysql://app@db?answer-timeout=18446744073709551615").answer_timeout;
+    assert_eq!(longest, Duration::from_secs(u64::MAX));
+}
+
+/// Each fault has its case, and none of them shows a part of the password, wherever a badly escaped one ends up.
+fn faults() {
+    let refused = |name, fault| SettingsError::Parameter { name, fault };
+    let no_mode = refused("ssl-mode", "is none of DISABLED, PREFERRED, REQUIRED, VERIFY_CA, and VERIFY_IDENTITY");
+    let no_flag = refused("get-server-public-key", "is neither true nor false");
+    let no_connect_timeout = refused("connect-timeout", "is no whole number of seconds from 1 on");
+    let no_answer_timeout = refused("answer-timeout", "is no whole number of seconds from 1 on");
+    let no_count = refused("statement-cache", "is no whole number");
+    let faults = [
+        ("", SettingsError::Scheme),
+        ("db.example", SettingsError::Scheme),
+        ("//app:{password}@db", SettingsError::Scheme),
+        ("postgres://app:{password}@db", SettingsError::Scheme),
+        ("mysqlx://app:{password}@db", SettingsError::Scheme),
+        ("mysql://app:{password} 1@db", SettingsError::Malformed),
+        ("mysql://app:1%{password}@db", SettingsError::Malformed),
+        ("mysql://app:{password}/1@db", SettingsError::Malformed),
+        ("mysql://app:{password}@1@{password}@db", SettingsError::Malformed),
+        ("mysql://app:{password}@[db]", SettingsError::Malformed),
+        ("mysql://app:{password}@[v1.db]", SettingsError::Malformed),
+        ("mysql://app:{password}%FF@db", SettingsError::NotUtf8),
+        ("mysql://{password}%FF@db", SettingsError::NotUtf8),
+        ("mysql://app:{password}@db%FF", SettingsError::NotUtf8),
+        ("mysql://app:{password}@db/%FF", SettingsError::NotUtf8),
+        ("mysql://app:{password}@db?{password}=%FF", SettingsError::NotUtf8),
+        ("mysql://db", SettingsError::NoUser),
+        ("mysql://@db", SettingsError::NoUser),
+        ("mysql://:{password}@db", SettingsError::NoUser),
+        ("mysql:app", SettingsError::NoHost),
+        ("mysql:///shop", SettingsError::NoHost),
+        ("mysql://app:{password}@", SettingsError::NoHost),
+        ("mysql://app:{password}@:3306/shop", SettingsError::NoHost),
+        ("mysql://app:{password}@db:0", SettingsError::Port),
+        ("mysql://app:{password}@db:65536", SettingsError::Port),
+        ("mysql://app:{password}@db/shop/", SettingsError::Database),
+        ("mysql://app:{password}@db//shop", SettingsError::Database),
+        ("mysql://app:{password}@db/shop#", SettingsError::Fragment),
+        ("mysql://app:2#{password}@db", SettingsError::Fragment),
+        ("mysql://app@db?{password}@db", SettingsError::UnknownParameter),
+        ("mysql://app@db?{password}=1", SettingsError::UnknownParameter),
+        ("mysql://app@db?sslmode=REQUIRED", SettingsError::UnknownParameter),
+        ("mysql://app@db?SSL-MODE=REQUIRED", SettingsError::UnknownParameter),
+        ("mysql://app@db?ssl-mode=REQUIRED&ssl-mode=REQUIRED", SettingsError::RepeatedParameter),
+        ("mysql://app@db?ssl-mode=REQUIRED&ssl%2Dmode=DISABLED", SettingsError::RepeatedParameter),
+        ("mysql://app@db?ssl-mode={password}", no_mode),
+        ("mysql://app@db?ssl-mode", no_mode),
+        ("mysql://app@db?ssl-ca=", refused("ssl-ca", "names no file")),
+        ("mysql://app@db?get-server-public-key=TRUE", no_flag),
+        ("mysql://app@db?get-server-public-key", no_flag),
+        ("mysql://app@db?server-public-key-path=", refused("server-public-key-path", "names no file")),
+        ("mysql://app@db?get-server-public-key=false&server-public-key-path=/k", SettingsError::TwoServerKeys),
+        ("mysql://app@db?server-public-key-path=/k&get-server-public-key=true", SettingsError::TwoServerKeys),
+        ("mysql://app@db?connect-timeout=0", no_connect_timeout),
+        ("mysql://app@db?connect-timeout=%2B1", no_connect_timeout),
+        ("mysql://app@db?connect-timeout=1.5", no_connect_timeout),
+        ("mysql://app@db?answer-timeout=0", no_answer_timeout),
+        ("mysql://app@db?answer-timeout=18446744073709551616", no_answer_timeout),
+        ("mysql://app@db?answer-timeout=", no_answer_timeout),
+        ("mysql://app@db?statement-cache=-1", no_count),
+        ("mysql://app@db?statement-cache=", no_count),
+    ];
+    for (url, expected) in faults {
+        let error = Settings::from_url(&url.replace("{password}", "hunter2")).err();
+        assert_eq!(error, Some(expected), "{}", url);
+        let text = format!("{} {:?}", expected, expected);
+        for part in ["hun", "ter2", "0x"] {
+            assert!(!text.contains(part), "{}", text);
+        }
+    }
+}
+
+/// The password has no reader, so a server that asks for it over TLS tells which one the URL gave.
+async fn password_reaches_the_login(handle: Handle) {
+    for written in ["p%40ss%3Aw%C3%B6+rd", "p%40ss:w%C3%B6+rd"] {
+        let server = Server::new();
+        server.asks_for_password();
+        let mut settings = read(&format!("mysql://app:{}@localhost", written));
+        settings.trust = Server::settings().trust;
+        server.connect_with(&handle, settings).await;
+        assert_eq!(server.logins()[1], "p@ss:wö+rd\0".as_bytes());
+    }
+}

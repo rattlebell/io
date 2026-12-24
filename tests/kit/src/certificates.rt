@@ -1,14 +1,17 @@
-//! The certificates of both test servers, the one in memory and the one of `openssl`, as PEM texts.
+//! The certificates of the test servers, the one in memory and those a script starts, as PEM texts.
 //!
-//! They were made once with python3 `cryptography`: two roots, and two certificates of the first root for one server
-//! key, all of Ed25519, with a subjectAltName and the use serverAuth in those of the server. They are valid from
-//! 2025-01-01 to 2125-01-01, but for `EXPIRED`, which ended on 2025-07-01. A year past 2049 stands there as a
-//! GeneralizedTime. The keys of the roots were thrown away.
+//! They were made once with python3 `cryptography`: three roots, and three certificates for one server key, all of
+//! Ed25519, with a subjectAltName and the use serverAuth in those of the server. They are valid from 2025-01-01 to
+//! 2125-01-01, but for `EXPIRED`, which ended on 2025-07-01. A year past 2049 stands there as a GeneralizedTime. The
+//! keys of the roots were thrown away.
 //!
-//! `KEY` is public with this file and signs for tests alone, so nothing may ever trust `ROOT` but a test.
+//! `KEY` is public with this file and signs for tests alone, so nothing but a test may ever trust `ROOT` or
+//! `LOCAL_ROOT`.
 //!
 //! `scripts/peer.sh` takes the texts out of this file: each constant starts at `pub const <NAME>:` and ends at a line
 //! of `";`, with the lines of the PEM text between them.
+
+use rattlebell__base64::decode;
 
 /// The root of `SERVER` and `EXPIRED`.
 pub const ROOT: &str = "\
@@ -60,9 +63,40 @@ ZXhhbXBsZTATBgNVHSUEDDAKBggrBgEFBQcDATAFBgMrZXADQQDQuW8MDH0Aeghh
 -----END CERTIFICATE-----
 ";
 
-/// The private key of both certificates of the server.
+/// The root of `LOCAL`.
+pub const LOCAL_ROOT: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBEDCBw6ADAgECAhQzs4IZUorMFwWJ46xmxGUppZzmizAFBgMrZXAwFTETMBEG
+A1UEAwwKTG9jYWwgUm9vdDAgFw0yNTAxMDEwMDAwMDBaGA8yMTI1MDEwMTAwMDAw
+MFowFTETMBEGA1UEAwwKTG9jYWwgUm9vdDAqMAUGAytlcAMhAJ19QTgG85BVt2ri
+kdbCUoN3TRsKISL4/fIyB2qLGkX+oyMwITAPBgNVHRMBAf8EBTADAQH/MA4GA1Ud
+DwEB/wQEAwICBDAFBgMrZXADQQBMy1QQVXqn5mlWj2ncIgePo5SFDOtJBeLHG92P
+5kj0Ftm/QufNaiJeJu/Qg4GIF65t611NC7rkYQqB8BMIx6EL
+-----END CERTIFICATE-----
+";
+
+/// The certificate for `localhost` and `127.0.0.1`, for a client that looks its server up.
+pub const LOCAL: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBHzCB0qADAgECAhQB1MrLh4pCUFqz2tf4Ve4wfBDafjAFBgMrZXAwFTETMBEG
+A1UEAwwKTG9jYWwgUm9vdDAgFw0yNTAxMDEwMDAwMDBaGA8yMTI1MDEwMTAwMDAw
+MFowFDESMBAGA1UEAwwJbG9jYWxob3N0MCowBQYDK2VwAyEALtS1QSoqwjPH/yzo
+YagYIdvYJVlCEx6tac8b/ulJ6ECjMzAxMBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcE
+fwAAATATBgNVHSUEDDAKBggrBgEFBQcDATAFBgMrZXADQQAFBHhN13PbZ3tssA5J
+euFm8FE1el1vM8kBkg9TTy9dVMOrynBIRHmC3gvFj6HvjHpzAo3Z5pb/qGwput4T
+wpMC
+-----END CERTIFICATE-----
+";
+
+/// The private key of every certificate of the server.
 pub const KEY: &str = "\
 -----BEGIN PRIVATE KEY-----
 MC4CAQAwBQYDK2VwBCIEIOJt8OpMZVbGRU8C+YAmzFHatRVDxpm2K/tIXsxJTLKb
 -----END PRIVATE KEY-----
 ";
+
+/// The bytes a PEM text holds.
+pub fn der(pem: &str) -> Vec<u8> {
+    let body: String = pem.lines().filter(|line| !line.starts_with("-----")).collect();
+    decode(&body).unwrap()
+}

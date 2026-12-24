@@ -1,0 +1,30 @@
+{
+  "name": "mysql_async_tests",
+  "version": "0.0.0",
+  "description": "The test program of @rattlebell/mysql_async.",
+  "license": "Apache-2.0",
+  "root": "src/main.rt",
+  "private": true,
+  "rattle": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+  "minimumReleaseAgeExclude": ["rattlebell__*", "beasync"],
+  "dependencies": {
+    "beasync": "0.1.0",
+    "io_test_kit": {
+      "path": "../kit"
+    },
+    "rattlebell__base64": "^0.1.0",
+    "rattlebell__hex": "^0.1.0",
+    "rattlebell__modular": "^0.1.0",
+    "rattlebell__mysql_async": {
+      "path": "../../packages/mysql_async"
+    },
+    "rattlebell__net_async": {
+      "path": "../../packages/net_async"
+    },
+    "rattlebell__rand": "^0.1.0",
+    "rattlebell__sha1": "^0.1.0",
+    "rattlebell__tls_async": {
+      "path": "../../packages/tls_async"
+    }
+  }
+}

@@ -1,0 +1,87 @@
+//! The results of a real server: several of one call, a long one, and those nobody reads to their end.
+
+use rattlebell__mysql_async::{ResultSet, Value};
+
+use super::sessions::{wait_for_state, SLEEPS};
+use super::{Connection, Server};
+use crate::runtime::until_ready;
+
+/// 100 000 rows of a number and a text, out of the ten rows of `digits`.
+const MANY: &str = "SELECT a.n + 10 * b.n + 100 * c.n + 1000 * d.n + 10000 * e.n AS number, REPEAT('x', 20) AS text \
+    FROM digits a, digits b, digits c, digits d, digits e";
+
+pub async fn run(server: &Server) {
+    let mut connection = server.connect(server.modes()[0]).await;
+    let script = [
+        "DROP TABLE IF EXISTS digits",
+        "CREATE TABLE digits (n INT)",
+        "INSERT INTO digits VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)",
+        "DROP PROCEDURE IF EXISTS several",
+        "CREATE PROCEDURE several(IN least INT) BEGIN
+            SELECT n FROM digits WHERE n >= least ORDER BY n; SELECT 'end' AS word, least AS least;
+        END",
+    ];
+    for statement in script {
+        connection.run_text(statement).await.unwrap();
+    }
+    for mode in server.modes() {
+        let mut connection = server.connect(*mode).await;
+        several_results(&mut connection).await;
+        long_result(&mut connection).await;
+        result_left_early(&mut connection).await;
+        dropped_while_it_runs(&mut connection, &mut server.connect(*mode).await).await;
+    }
+}
+
+async fn several_results(connection: &mut Connection) {
+    let by_prepared = connection.fetch_results("CALL several(?)", &[Value::Int(8)]).await.unwrap();
+    let by_text = connection.run_text("CALL several(8)").await.unwrap();
+    for results in [by_prepared, by_text] {
+        let [numbers, words, end] = results.as_slice() else { panic!("{} results", results.len()) };
+        assert_eq!(rows_of(numbers), [vec![Value::Int(8)], vec![Value::Int(9)]]);
+        assert_eq!(rows_of(words), [vec![Value::from("end"), Value::Int(8)]]);
+        assert_eq!(words.columns[0].name, "word");
+        assert!(end.columns.is_empty() && !end.completion.has_more_results);
+    }
+}
+
+fn rows_of(result: &ResultSet) -> Vec<Vec<Value>> {
+    result.rows.iter().map(|row| row.values().to_vec()).collect()
+}
+
+async fn long_result(connection: &mut Connection) {
+    let mut results = connection.stream(MANY, &[]).await.unwrap();
+    let (mut count, mut sum) = (0, 0);
+    while let Some(row) = results.next_row().await.unwrap() {
+        let [Value::Int(number), Value::Text(text)] = row.values() else { panic!("{:?}", row) };
+        assert_eq!(text.len(), 20);
+        count += 1;
+        sum += number;
+    }
+    assert_eq!((count, sum), (100_000, 4_999_950_000));
+    assert!(results.completion().is_some());
+}
+
+async fn result_left_early(connection: &mut Connection) {
+    let mut results = connection.stream(MANY, &[]).await.unwrap();
+    for _ in 0..10 {
+        assert!(results.next_row().await.unwrap().is_some());
+    }
+    drop(results);
+    check_next(connection).await;
+}
+
+/// The statement goes on at the server, and its answer to nobody.
+async fn dropped_while_it_runs(connection: &mut Connection, other: &mut Connection) {
+    let id = connection.connection_id();
+    let running = connection.execute("DO SLEEP(0.5)", &[]);
+    until_ready(running, wait_for_state(other, id, SLEEPS)).await;
+    check_next(connection).await;
+}
+
+/// The next statement gets its own answer.
+async fn check_next(connection: &mut Connection) {
+    let row = connection.fetch_first("SELECT 'next' AS word, ? AS number", &[Value::Int(7)]).await.unwrap().unwrap();
+    assert_eq!(row.columns()[0].name, "word");
+    assert_eq!(row.values(), [Value::from("next"), Value::Int(7)]);
+}

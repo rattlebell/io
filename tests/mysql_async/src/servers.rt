@@ -1,0 +1,144 @@
+//! Real servers of MySQL and MariaDB, where the environment names them. They confirm what the server in memory is
+//! written by: each behaviour here is also held without them.
+//!
+//! Each list of tests is a module with a `run` for one server, and a line in `run_lists` here. The servers are asked at
+//! the same time, and each of them runs one list after the other, since the lists share its database.
+
+mod logins;
+mod pools;
+mod results;
+mod sessions;
+mod statements;
+mod transactions;
+mod values;
+
+use std::time::Duration;
+
+use beasync::{block_on, Handle, Runtime};
+use rattlebell__mysql_async::{beasync_connector, beasync_sockets, Client, Settings, SslMode, Trust};
+use rattlebell__tls_async::pem::parse_roots;
+
+use crate::certificates::LOCAL_ROOT;
+use crate::runtime::{join_tests, within};
+
+beasync_sockets!(Stream);
+beasync_connector!(Connecting, Stream);
+
+type Connection = rattlebell__mysql_async::Connection<Stream>;
+
+/// The variable `scripts/with-mysql-servers.sh` hands the servers over in, such as
+/// `mysql-8.4:32768:sha2,native mysql-9.7:32769:sha2`: the name of each, its port, and its accounts with a password.
+const SERVERS: &str = "MYSQL_SERVERS";
+
+/// The password of the accounts that have one.
+const PASSWORD: &str = "open sesame";
+
+/// What the script starts. A server it names is one of these, and none of them may be missing.
+const KNOWN: [Known; 6] = [
+    Known { name: "mysql-8.4", collation: "utf8mb4_0900_ai_ci" },
+    Known { name: "mysql-9.7", collation: "utf8mb4_0900_ai_ci" },
+    Known { name: "mariadb-10.11", collation: "utf8mb4_general_ci" },
+    Known { name: "mariadb-11.4", collation: "utf8mb4_uca1400_ai_ci" },
+    Known { name: "mariadb-11.8", collation: "utf8mb4_uca1400_ai_ci" },
+    Known { name: "mariadb-12.3", collation: "utf8mb4_uca1400_ai_ci" },
+];
+
+/// What is known of a server before a test asks it.
+struct Known {
+    /// The program and its version.
+    name: &'static str,
+    /// The one of `utf8mb4` by default.
+    collation: &'static str,
+}
+
+pub fn run() {
+    let Ok(named) = std::env::var(SERVERS) else {
+        println!("mysql_async: the real servers are left out, since {} names none", SERVERS);
+        return;
+    };
+    let runtime = Runtime::new().unwrap();
+    let handle = runtime.handle();
+    let servers = read_servers(&handle, &named);
+    let tasks = servers.into_iter().map(|server| handle.spawn(run_in_time(server))).collect();
+    block_on(join_tests(tasks));
+    println!("mysql_async: held against {}", named);
+}
+
+/// The servers of `named`, which are those of `KNOWN` in its order.
+fn read_servers(handle: &Handle, named: &str) -> Vec<Server> {
+    let parts: Vec<Vec<&str>> = named.split(' ').map(|server| server.split(':').collect()).collect();
+    let names: Vec<&str> = parts.iter().map(|server| server[0]).collect();
+    assert_eq!(names, KNOWN.iter().map(|known| known.name).collect::<Vec<_>>());
+    let servers = KNOWN.into_iter().zip(parts).map(|(known, parts)| {
+        let [_, port, accounts] = parts[..] else { panic!("{:?} is no name, port, and accounts", parts) };
+        let accounts = accounts.split(',').map(String::from).collect();
+        Server { handle: handle.clone(), known, port: port.parse().unwrap(), accounts }
+    });
+    servers.collect()
+}
+
+/// How long one server may take for all lists together.
+fn patience_for_the_lists() -> Duration {
+    Duration::from_secs(60)
+}
+
+/// Runs the lists against `server`. A failed check ends the program with its line, and a list that hangs with the name
+/// of the server.
+async fn run_in_time(server: Server) {
+    let end = format!("the end of the tests at {}", server.known.name);
+    within(&server.handle, patience_for_the_lists(), &end, run_lists(&server)).await;
+}
+
+async fn run_lists(server: &Server) {
+    logins::run(server).await;
+    sessions::run(server).await;
+    values::run(server).await;
+    statements::run(server).await;
+    results::run(server).await;
+    transactions::run(server).await;
+    pools::run(server).await;
+}
+
+/// A real server.
+struct Server {
+    handle: Handle,
+    known: Known,
+    port: u16,
+    /// Those with a password, each named by its method.
+    accounts: Vec<String>,
+}
+
+impl Server {
+    /// Those of the account without a password, in the database the tests use.
+    fn settings(&self, mode: SslMode) -> Settings {
+        let mut settings = Settings::new("localhost", "open");
+        settings.port = self.port;
+        settings.database = Some(String::from("test"));
+        settings.ssl_mode = mode;
+        settings.trust = Trust::Anchors(parse_roots(LOCAL_ROOT.as_bytes()).anchors);
+        settings
+    }
+
+    fn client(&self, settings: Settings) -> Client<Connecting> {
+        Client::new(&self.handle, Connecting, settings).unwrap()
+    }
+
+    async fn connect(&self, mode: SslMode) -> Connection {
+        match self.client(self.settings(mode)).connect().await {
+            Ok(connection) => connection,
+            Err(error) => panic!("{} {:?}: {:?}", self.known.name, mode, error),
+        }
+    }
+
+    /// With TLS and without, between which nothing else differs. MySQL refuses the handshake, as `logins` holds.
+    fn modes(&self) -> &'static [SslMode] {
+        match self.is_mariadb() {
+            true => &[SslMode::Verified, SslMode::Disabled],
+            false => &[SslMode::Disabled],
+        }
+    }
+
+    fn is_mariadb(&self) -> bool {
+        self.known.name.starts_with("mariadb")
+    }
+}

@@ -6,14 +6,13 @@
 
 use std::sync::Arc;
 
-use rattlebell__base64::decode;
 use rattlebell__modular::Modulus;
 use rattlebell__net_async::{write_all, Socket};
 use rattlebell__sha2::{Digest, Sha512};
 use rattlebell__tls_keys::{CipherSuite, HandshakeKeys, TrafficKeys, Transcript, TAG_LEN};
 use rattlebell__x25519::{PrivateKey, PublicKey};
 
-use crate::certificates::{EXPIRED, KEY, SERVER};
+use crate::certificates::{der, EXPIRED, KEY, LOCAL, SERVER};
 use crate::memory::MemorySocket;
 
 pub const CHANGE_CIPHER_SPEC: u8 = 20;
@@ -101,8 +100,8 @@ pub struct Writer {
 }
 
 impl Server {
-    /// Shakes hands as a server that has a certificate for `expired.example`, and gives that of `server.example` to
-    /// everyone else.
+    /// Shakes hands as a server that has a certificate for `expired.example` and one for `localhost`, and gives that of
+    /// `server.example` to everyone else.
     pub async fn accept(socket: MemorySocket, script: Script) -> Result<Server, Refusal> {
         let socket = Arc::new(socket);
         let mut reader = Reader { socket: socket.clone(), keys: None, received: Vec::new() };
@@ -224,7 +223,12 @@ impl Writer {
 
     /// Sends the bytes as they are.
     pub async fn send_raw(&mut self, bytes: &[u8]) {
-        write_all(&*self.socket, bytes).await.unwrap();
+        assert!(self.try_send_raw(bytes).await);
+    }
+
+    /// The same to a client that may be gone, and gives whether it was there.
+    pub async fn try_send_raw(&mut self, bytes: &[u8]) -> bool {
+        write_all(&*self.socket, bytes).await.is_ok()
     }
 
     /// Sends some of `bytes`, and gives the count.
@@ -296,7 +300,11 @@ impl Flight {
         let HandshakeKeys { client: receiving, server: mut keys, master } =
             HandshakeKeys::new(secret.as_bytes(), &transcript.hash());
         let selected = script.alpn_protocol.map(|name| (ALPN, vector(2, &vector(1, name))));
-        let certificate = der(if asks_for(client_hello, b"expired.example") { EXPIRED } else { SERVER });
+        let certificate = der(match () {
+            _ if asks_for(client_hello, b"expired.example") => EXPIRED,
+            _ if asks_for(client_hello, b"localhost") => LOCAL,
+            _ => SERVER,
+        });
         let entry = [vector(3, &certificate), vec![0, 0]].concat();
         let mut messages = message(ENCRYPTED_EXTENSIONS, &extensions(&selected.into_iter().collect::<Vec<_>>()));
         messages.extend(message(CERTIFICATE, &[vec![0], vector(3, &entry)].concat()));
@@ -344,12 +352,6 @@ pub fn randoms_of(client_hello: &[u8]) -> [Vec<u8>; 3] {
 
 fn asks_for(client_hello: &[u8], name: &[u8]) -> bool {
     find_extension(client_hello, SERVER_NAME).is_some_and(|names| names.ends_with(name))
-}
-
-/// The bytes a PEM text holds.
-fn der(pem: &str) -> Vec<u8> {
-    let body: String = pem.lines().filter(|line| !line.starts_with("-----")).collect();
-    decode(&body).unwrap()
 }
 
 /// The Ed25519 signature of the server over the messages of `transcript_hash`, RFC 8446, 4.4.3, and RFC 8032, 5.1.6.
