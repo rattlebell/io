@@ -6,4 +6,4 @@ What changed for a user of `rattlebell__mysql_async` in each release, the newest
 
 ### Features
 
-- add the package rattlebell__mysql_async (#0)
+- add the package rattlebell__mysql_async (#13)
