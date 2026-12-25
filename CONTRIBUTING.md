@@ -86,17 +86,19 @@ Every public item has a doc comment.
 CI holds every package, each test program, and each example to `bell check`, the verified build of bell. "Checking it on
 your machine" in the README says how to run it.
 
-It proves a program as one, in a number of steps that nothing raises. A program past it ends as undecided, and the log
-says "in `Program`" and "stopped at the step limit". The tests of eight packages fit into one program, those of nine did
-not. So a new package has a test program of its own.
+It proves a program as one, in a number of steps that nothing raises. A program past it fails, and the log says "in
+`Program`" and "stopped at the step limit". The tests of eight packages fit into one program, those of nine did not. So
+a new package has a test program of its own.
 
-With the bell of the image `scripts/check-verified-build.sh` runs in, which calls itself 0.3.0, the verified build
-leaves a crate undecided, and so fails, at forms that `bell build` takes:
+With the bell and the toolchain this repository pins, the verified build fails at forms that `bell build` takes. It
+calls the crate refused where Rattle names a place in it, and else undecided. Whoever raises one of the two pins probes
+the forms again:
 
-- **A constant in three forms**: a `const` whose value calls a `const fn`, a `const` table whose rows name another
-  `const`, and a `const` array to which an `async fn` takes a reference. The log shows the fault as "the codegen
-  interfaces don't describe" a generated name. Write a value of the first two out and hold it by a test, as "The
-  verified build" of `fundamentals` describes, and make the array a slice, such as `const ROWS: &[Row] = &[…]`.
+- **A constant in three forms**: a `const` whose value calls a `const fn`, a `const` reference to a table whose rows
+  name another `const`, such as `&[ROW]`, and a `const` array to which an `async fn` takes a reference. The log shows
+  the fault as "the codegen interfaces don't describe" a generated name. Write the first value out and hold it by a
+  test, and declare the table without the reference, as "The verified build" of `fundamentals` describes. Make the
+  array a slice, such as `const ROWS: &[Row] = &[…]`.
 - **A library that names a socket future of `beasync`**, the one of `TcpStream::read`, `write`, and what calls them, and
   of `TcpListener::accept`. The log says "the MIR of" the crate "fails its type check". A program that names the same
   future is accepted. The cause is no fault of `beasync`: it takes a public `async fn` that awaits a private generic

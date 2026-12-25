@@ -16,6 +16,7 @@ const buildManifest = (packagePath) =>
 const packageFiles = {
   'scripts/none.test.mjs': '',
   'node_modules/.bin/bell': '#!/bin/sh\nexit 1\n',
+  'node_modules/rattlebell/dist/bell.mjs': '    COMPILER_CONTAINER_IMAGE = "registry.example/runner@sha256:0";\n',
   LICENSE: '',
   'proofs/Lib.antt': '',
   'packages/hex/LICENSE': '',
@@ -97,4 +98,12 @@ describe('check.sh', () =>
       assert.match(await runCheck(testFiles), /packages\/hex has no tests/u);
     });
   }
+
+  it('refuses a bell that names no image', async () =>
+  {
+    const errorOutput = await runCheck({ 'node_modules/rattlebell/dist/bell.mjs': '' });
+
+    assert.match(errorOutput, /the installed bell names no COMPILER_CONTAINER_IMAGE/u);
+    assert.match(errorOutput, /step "read the image bell builds in" failed/u);
+  });
 });

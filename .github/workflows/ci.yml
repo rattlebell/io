@@ -84,6 +84,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-bell
       # The proof of io_tests is one step, which takes more than the 16 GB of the runner at its end. Without swap the
       # kernel kills it, and bell calls the program undecided. The disk behind /mnt has the room.
       - run: |
@@ -96,4 +97,5 @@ jobs:
       - run: |
           mkdir -p "$RUNNER_TEMP/empty/scripts"
           cp scripts/check-verified-build.sh scripts/common.sh "$RUNNER_TEMP/empty/scripts/"
+          ln -s "$PWD/node_modules" "$RUNNER_TEMP/empty/node_modules"
           ! "$RUNNER_TEMP/empty/scripts/check-verified-build.sh"
