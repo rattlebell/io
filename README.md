@@ -50,6 +50,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `tests/<name>`                    | the private test program of one package                                                   |
 | `tests/src/<name>.rt`             | the checks of a package without one, in `io_tests`, the program they share                |
 | `tests/kit`                       | what the test programs share                                                              |
+| `tests/callers`                   | a library that awaits the calls of the packages, and its program for the verified build   |
 | `examples/<name>`                 | a private program that shows a package at work                                            |
 | `proofs/Lib.antt`                 | the default tactic of the verified build, which each package carries a copy of            |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |

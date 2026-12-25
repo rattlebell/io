@@ -57,6 +57,11 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
    "The verified build" below says. The older ones share `tests`, the program `io_tests`, with a module
    `tests/src/<name>.rt` each. One moves out of it once the program comes near that bound again.
 
+   **Differs:** the verified build can take a call that waits in the package and in a program, and refuse each library
+   that awaits it. So the library in `tests/callers/library` awaits every such call, with a module `src/<name>.rt` for
+   each package, and the program `tests/callers` takes it through the verified build. A package whose calls another
+   package here awaits, such as `net_async`, needs no module, since that package is such a library.
+
    **Differs:** a test may open sockets, on the loopback interface alone, on a port the system picks. It waits for what
    it expects and not for a time, and where a deadline is the thing tested, it sets a short one. `tests/kit`, a library,
    holds what the programs share: `runtime.rt` the runtime, the port, and the patience of such a test, `memory.rt` two
@@ -101,13 +106,17 @@ the form failed in the package it names, and what else it takes to fail is not k
   as "the codegen interfaces don't describe" a generated name. Write the first table out and hold it by a test, and
   declare the second without the reference, as "The verified build" of `fundamentals` describes. Make the array a
   slice, such as `const ROWS: &[Row] = &[…]`.
+- **An `async` block or a closure of a package that a generic `async fn` takes**, be it `timeout` or `race` of `beasync`
+  or one of the package, where the future of a public call holds it. The package passes, and so does a program that
+  awaits the call, but no library that does: the log says "the MIR of" that library "fails its type check". So hand over
+  the future of a named `async fn` in place of a block, as `ask` in `shared` of `redis_async` does with `ask_task`. Give
+  a closure to a function that is not `async`, behind the wait, as `start_query` of `mysql_async` does. A block in a
+  `Box<dyn Future>` or in a task that the package spawns passes, since the future of the call does not hold it. The
+  library of rule 7 fails at a new case.
 - **A library that names a socket future of `beasync`**, the one of `TcpStream::read`, `write`, and what calls them, and
-  of `TcpListener::accept`. The log says "the MIR of" the crate "fails its type check". A program that names the same
-  future is accepted. The cause is no fault of `beasync`: it takes a public `async fn` that awaits a private generic
-  `async fn` with a closure behind an `FnMut` bound, and a second library that awaits the first. So a package that needs
-  sockets is generic over the traits of `net_async`, whose macros implement them in the program of the caller. For the
-  same reason, no public `async fn` of a package here hands a closure of its own to a private generic
-  `async fn`.
+  of `TcpListener::accept`. It is the form above in a package that is not ours: these futures hold a closure that a
+  private generic `async fn` of `beasync` takes. So a package that needs sockets is generic over the traits of
+  `net_async`, whose macros implement them in the program of the caller.
 - **A closure that has to be `'static` in a function with a type parameter that need not be**, also where the closure
   holds no value of that type, seen in `websocket_async`, while a small case passes. The log says "a generic type may
   not live long enough". Make the closure in a function of its own without that parameter, as `upgrade` beside `accept`
@@ -167,6 +176,8 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
   `tests/rattlebell.json` and the dependency `"rattlebell__<name>": { "path": "../../packages/<name>" }`, the lock that
   `bell install` writes, and `src/main.rt`, which takes what it needs from `tests/kit`. With each new test program,
   `timeout-minutes` of the job `verified-build` in `.github/workflows/ci.yml` grows by 60.
+- `tests/callers/library/src/<name>.rt`, which awaits each public call that waits, as rule 7 says, with its `mod` line in
+  `lib.rt` and the package as a dependency of that library.
 - **Differs:** the section `0.1.0` of `CHANGELOG.md` comes with the pull request that adds the package, once its number
   is known, so that the package stands on `main` ready for its release tag.
 - An example is a private program in `examples/<name>/`, with its own manifest and lock and the toolchain of
