@@ -135,7 +135,9 @@ impl<S: Socket> Session<S> {
     /// Asks the server for an answer that changes nothing.
     #[unconfined]
     pub(crate) async fn ping(&mut self) -> Result<(), Error> {
-        self.complete(|machine| machine.ping()).await?;
+        self.make_ready().await?;
+        self.start_unchecked(|machine| machine.ping())?;
+        self.read_completion().await?;
         Ok(())
     }
 
@@ -192,32 +194,28 @@ impl<S: Socket> Session<S> {
         Ok(())
     }
 
-    /// Starts a command, once nothing is owed any more and where the transaction it belongs to still stands.
+    /// Waits until a command may start: nothing is owed any more, and the transaction it belongs to still stands.
+    ///
+    /// The command goes out behind it, by `start_unchecked`, and is no argument of this: the verified build refuses each
+    /// library that awaits a call whose future holds a closure that is handed to a generic `async fn`.
     #[unconfined]
-    pub(crate) async fn start<F>(&mut self, command: F) -> Result<(), Error>
-    where
-        F: FnOnce(&mut Machine) -> Result<(), SendError>,
-    {
+    async fn make_ready(&mut self) -> Result<(), Error> {
         self.settle().await?;
-        self.check_transaction().await?;
-        self.start_unchecked(command)
+        self.check_transaction().await
     }
 
-    /// Runs a command that gives no rows, or whose rows are no matter, to its end.
+    /// Starts the statement `sql` as it stands, once a command may start.
     #[unconfined]
-    pub(crate) async fn complete<F>(&mut self, command: F) -> Result<Completion, Error>
-    where
-        F: FnOnce(&mut Machine) -> Result<(), SendError>,
-    {
-        self.start(command).await?;
-        self.read_completion().await
+    pub(crate) async fn start_query(&mut self, sql: &str) -> Result<(), Error> {
+        self.make_ready().await?;
+        self.start_unchecked(|machine| machine.query(sql))
     }
 
     /// Starts the statement `sql` of a caller as it stands.
     #[unconfined]
     pub(crate) async fn start_text(&mut self, sql: &str) -> Result<(), Error> {
         self.forget_outdated(sql).await?;
-        self.start(|machine| machine.query(sql)).await
+        self.start_query(sql).await
     }
 
     /// Starts the statement `sql` of a caller with `values`, prepared now or before.
@@ -228,7 +226,8 @@ impl<S: Socket> Session<S> {
             Some(statement) => statement,
             None => self.prepare(sql).await?,
         };
-        self.start(|machine| machine.execute(&statement, values)).await
+        self.make_ready().await?;
+        self.start_unchecked(|machine| machine.execute(&statement, values))
     }
 
     /// Closes every kept statement where `sql`, which goes out next, may change how the server reads them. A prepared
@@ -308,7 +307,8 @@ impl<S: Socket> Session<S> {
 
     #[unconfined]
     async fn prepare(&mut self, sql: &str) -> Result<Statement, Error> {
-        self.start(|machine| machine.prepare(sql)).await?;
+        self.make_ready().await?;
+        self.start_unchecked(|machine| machine.prepare(sql))?;
         let Event::Prepared(statement) = self.next_event().await? else { return Err(self.refuse_event()) };
         if let Some(dropped) = self.statements.keep(sql, statement.clone()) {
             self.start_unchecked(|machine| machine.close_statement(&dropped))?;
@@ -318,7 +318,7 @@ impl<S: Socket> Session<S> {
 
     #[unconfined]
     async fn ask_identity(&mut self) -> Result<Vec<Value>, Error> {
-        self.start(|machine| machine.query(IDENTITY)).await?;
+        self.start_query(IDENTITY).await?;
         let identity = self.read_first_row(self.answer_timeout).await?;
         self.read_completion().await?;
         Ok(identity)

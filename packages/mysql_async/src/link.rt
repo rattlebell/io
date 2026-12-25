@@ -130,12 +130,7 @@ impl<S: Socket> Link<S> {
     pub async fn close(self, most: Duration) {
         let mut last = self.outgoing[self.sent..].to_vec();
         last.append(&mut self.protocol.quit());
-        let ending = async {
-            // A server that is gone needs no goodbye.
-            let _ = write_all(&self.socket, &last).await;
-            let _ = self.socket.shutdown().await;
-        };
-        let _ = timeout(&self.handle, most, ending).await;
+        let _ = timeout(&self.handle, most, say_goodbye(&self.socket, &last)).await;
     }
 
     /// The socket and the protocol, for a socket of another kind over this one. Every byte has to be sent before.
@@ -223,4 +218,11 @@ impl<S: Socket> Link<S> {
         }
         Ok(())
     }
+}
+
+/// Sends `last`, the bytes that are left for the server, and ends the socket. A server that is gone needs no goodbye.
+#[unconfined]
+async fn say_goodbye<S: Socket>(socket: &S, last: &[u8]) {
+    let _ = write_all(socket, last).await;
+    let _ = socket.shutdown().await;
 }

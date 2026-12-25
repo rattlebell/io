@@ -1,6 +1,6 @@
 {
   "name": "rattlebell__mysql_async",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A client for MySQL and MariaDB on beasync: checked TLS, prepared statements with bound parameters alone, rows read typed or as a stream, transactions that roll back when dropped, named locks, and a pool that resets each session.",
   "license": "Apache-2.0",
   "repository": "https://github.com/rattlebell/io",
