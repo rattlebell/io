@@ -8,7 +8,7 @@ use beasync::sync::{channel, oneshot};
 /// has ended.
 ///
 /// It is a function of its own, and no `async` block at the `timeout` around it: the verified build refuses each
-/// library that awaits a call whose future holds a block that is handed to a generic function.
+/// library that awaits a call whose future holds a block that is handed to a generic `async fn`.
 #[unconfined]
 pub(crate) async fn ask_task<O, A>(
     queue: &channel::Sender<O>,
