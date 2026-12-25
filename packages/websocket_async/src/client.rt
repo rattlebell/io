@@ -36,11 +36,8 @@ pub async fn connect<C: Connector>(
     settings: Settings,
     most: Duration,
 ) -> Result<Connection, ConnectError> {
-    let reaching = async {
-        let socket = reach(handle, connector, tls, request, most).await?;
-        shake_hands(handle, socket, request, settings).await
-    };
-    timeout(handle, most, reaching).await.unwrap_or(Err(ConnectError::TimedOut))
+    let opening = open_from(handle, connector, tls, request, settings, most);
+    timeout(handle, most, opening).await.unwrap_or(Err(ConnectError::TimedOut))
 }
 
 /// The same over a `socket` that is connected already, such as one through a proxy. For a `wss` URL that is the TLS
@@ -55,6 +52,20 @@ pub async fn connect_over<S: Socket>(
 ) -> Result<Connection, ConnectError> {
     let shaking_hands = shake_hands(handle, socket, request, settings);
     timeout(handle, most, shaking_hands).await.unwrap_or(Err(ConnectError::TimedOut))
+}
+
+/// `connect` without the deadline over the whole.
+#[unconfined]
+async fn open_from<C: Connector>(
+    handle: &Handle,
+    connector: &C,
+    tls: Option<&ClientConfig>,
+    request: &Request,
+    settings: Settings,
+    most: Duration,
+) -> Result<Connection, ConnectError> {
+    let socket = reach(handle, connector, tls, request, most).await?;
+    shake_hands(handle, socket, request, settings).await
 }
 
 /// Connects the socket the URL asks for.
