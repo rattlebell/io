@@ -36,7 +36,7 @@ done
 for container in ${POSTGRES_TLS_PEER_CONTAINERS:-}; do
   # The server names these files by itself, in the folder of its data, and refuses a key that others can read.
   for file in SERVER:server.crt KEY:server.key; do
-    print_pem "$root/tests/kit/src/certificates.rt" "${file%%:*}" |
+    print_pem "${file%%:*}" |
       docker exec --interactive --user postgres "$container" sh -euc 'umask 077; cat >"$PGDATA/$1"' sh "${file#*:}"
   done
   docker exec --user postgres "$container" psql --quiet --output /dev/null --set ON_ERROR_STOP=1 \

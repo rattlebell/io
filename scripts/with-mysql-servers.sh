@@ -68,7 +68,7 @@ pulls=
 # else gets past the folder, which is open to its owner alone.
 mkdir "$folder/server"
 for name in LOCAL KEY; do
-  print_pem "$root/tests/kit/src/certificates.rt" "$name" >"$folder/server/$name.pem"
+  print_pem "$name" >"$folder/server/$name.pem"
 done
 chmod 755 "$folder/server"
 chmod 644 "$folder"/server/*.pem

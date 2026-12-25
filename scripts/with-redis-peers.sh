@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Runs a command beside servers of Redis and Valkey: with-redis-peers.sh <command> [<argument>...]
 #
-# REDIS_PEER_CONTAINERS names their docker containers, with a space between two. Each runs an image of Redis or Valkey and
-# publishes the ports 6379 and 6380. The script gives each the certificate SERVER of
-# tests/src/redis_async/certificates.rt and switches TLS on at its port 6380. The command finds the servers in
-# REDIS_PEERS, each by a URL without TLS and one with it, with a space between two. The containers stand as before when
-# it ends, but for TLS, and the exit status is the one of the command.
+# REDIS_PEER_CONTAINERS names their docker containers, with a space between two. Each runs an image of Redis or Valkey
+# and publishes the ports 6379 and 6380. The script gives each the certificate LOCAL of tests/kit/src/certificates.rt
+# and switches TLS on at its port 6380. The command finds the servers in REDIS_PEERS, each by a URL without TLS and one
+# with it, with a space between two. The containers stand as before when it ends, but for TLS, and the exit status is
+# the one of the command.
 #
-# Without REDIS_PEER_CONTAINERS the command runs alone and REDIS_PEERS is not set. A container that is named and does not
-# answer is a failure.
+# Without REDIS_PEER_CONTAINERS the command runs alone and REDIS_PEERS is not set. A container that is named and does
+# not answer is a failure.
 set -eu
 . "$(dirname "$0")/peer.sh"
 
@@ -24,8 +24,8 @@ set_up
 
 # The user of the server in the container is another one, so all may read. The key is public anyway.
 chmod 755 "$folder"
-for name in SERVER KEY; do
-  print_pem "$root/tests/src/redis_async/certificates.rt" "$name" >"$folder/$name.pem"
+for name in LOCAL KEY; do
+  print_pem "$name" >"$folder/$name.pem"
 done
 chmod 644 "$folder"/*.pem
 
@@ -35,7 +35,7 @@ for container in $REDIS_PEER_CONTAINERS; do
   # Both images have the client under this name. It ends with 0 after an error of the server too, hence the look at what
   # it says.
   answer=$(docker exec "$container" redis-cli CONFIG SET \
-    tls-cert-file /tls-of-the-tests/SERVER.pem tls-key-file /tls-of-the-tests/KEY.pem \
+    tls-cert-file /tls-of-the-tests/LOCAL.pem tls-key-file /tls-of-the-tests/KEY.pem \
     tls-auth-clients no tls-port 6380)
   [ "$answer" = OK ] || fail "the server in $container did not switch TLS on: $answer"
   plain=$(published "$container" 6379)

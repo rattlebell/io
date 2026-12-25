@@ -34,7 +34,7 @@ fi
 set_up
 
 for name in SERVER EXPIRED KEY; do
-  print_pem "$root/tests/kit/src/certificates.rt" "$name" >"$folder/$name.pem"
+  print_pem "$name" >"$folder/$name.pem"
 done
 
 openssl s_server -accept 127.0.0.1:0 -tls1_3 -www -cert "$folder/SERVER.pem" -key "$folder/KEY.pem" \

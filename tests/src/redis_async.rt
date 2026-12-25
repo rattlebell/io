@@ -1,5 +1,4 @@
 mod backlog;
-mod certificates;
 mod commands;
 mod lock;
 mod opening;
