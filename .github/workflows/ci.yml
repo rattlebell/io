@@ -73,12 +73,12 @@ jobs:
       - run: scripts/check-autobahn.sh
 
   # --timeout bounds each of two runs of Bazel per program, the probe of the version of Bazel and the build, at 1800
-  # seconds, so bell reports within an hour per program. The build of io_tests is the long one, 20 minutes and more. The
-  # job has the most minutes GitHub gives one, so that it does not end before bell reports, and a further program
-  # changes nothing here.
+  # seconds, so an hour per program: four for the three test programs and one example. The build of io_tests is the long
+  # one, 20 minutes and more. The limit of the job leaves 15 minutes more for the pull of the image and the installs, so
+  # the job does not end before bell reports. Each further program needs an hour more, up to the six a job may have.
   verified-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 255
     steps:
       - *checkout
       - uses: ./.github/actions/setup-bell
