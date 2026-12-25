@@ -10,13 +10,6 @@
 set -eu
 . "$(dirname "$0")/common.sh"
 
-bell="$root/node_modules/.bin/bell"
-
-# The distroless image bell builds in. A copy of COMPILER_CONTAINER_IMAGE in
-# apps/cli/src/toolchain/container.ts of rattlebell/rattlebell at the bell version package.json pins;
-# no command of bell prints it, so renew it with that version.
-runner_image="gcr.io/distroless/static-debian13@sha256:7f8dc7b7524fd10b4b855490a1837aacb4fb0be153f80e181c56902210f6a94f"
-
 finish() {
   status=$?
   if [ "$status" -ne 0 ]; then
@@ -30,7 +23,11 @@ step="test the scripts"
 node --test "$root/scripts/**/*.test.mjs"
 
 step="find bell"
-[ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
+find_bell
+
+step="read the image bell builds in"
+# The distroless image a test program runs in on a machine that cannot run it.
+runner_image=$(read_image_of_bell COMPILER_CONTAINER_IMAGE)
 
 for dir in "$root"/packages/*/; do
   name=$(basename "$dir")
@@ -78,11 +75,8 @@ for dir in "$root"/packages/*/; do
   (cd "$dir" && "$bell" publish --dry-run)
 done
 
-for dir in "$root"/examples/*/ "$root"/tests/ "$root"/tests/*/; do
-  dir=${dir%/}
-  # Without a main it is no program, such as tests/kit, which is built with those that use it.
-  [ -f "$dir/src/main.rt" ] || continue
-  program=${dir#"$root/"}
+for program in $(list_programs); do
+  dir=$root/$program
   step="hold $program to the toolchain of tests"
   node -e '
     const [manifest, tests] = process.argv.slice(1);

@@ -61,7 +61,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI    |
 | `scripts/common.sh`, `peer.sh`    | what the scripts beside them share                                                        |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
-| `package.json`                    | pins the bell that builds, tests, and publishes, on every machine and in CI               |
+| `package.json`                    | pins the bell that builds, tests, proves, and publishes, on every machine and in CI       |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                     |
 
 `tests/rattlebell.json` pins the Rattle toolchain of the whole repository, and `tests/rattlebell.lock` its integrity.

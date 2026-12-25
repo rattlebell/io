@@ -1,4 +1,4 @@
-//! The certificates of the test servers, the one in memory and those a script starts, as PEM texts.
+//! The certificates of the test servers, the one in memory and those a script runs a program beside, as PEM texts.
 //!
 //! They were made once with python3 `cryptography`: three roots, and three certificates for one server key, all of
 //! Ed25519, with a subjectAltName and the use serverAuth in those of the server. They are valid from 2025-01-01 to

@@ -51,9 +51,9 @@ wait_until() {
   done
 }
 
-# Prints the PEM text of the constant $2 in $1, a file of the tests with certificates.
+# Prints the PEM text of the constant $1 in the certificates of the test kit.
 print_pem() {
-  sed -n "/^pub const $2:/,/^\";/p" "$1" | sed -n '/^-----BEGIN/,/^-----END/p'
+  sed -n "/^pub const $1:/,/^\";/p" "$root/tests/kit/src/certificates.rt" | sed -n '/^-----BEGIN/,/^-----END/p'
 }
 
 # Prints the port of this machine that the port $2 of the container $1 is published at.

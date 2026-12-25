@@ -1,0 +1,4 @@
+# pnpm holds back a version younger than a day, and rattlebell 0.8.0 was published on 2026-12-25 at 13:45 UTC. This
+# exact version alone is exempt; delete this file once it is older than that.
+minimumReleaseAgeExclude:
+  - rattlebell@0.8.0

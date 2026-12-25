@@ -16,7 +16,7 @@ use rattlebell__redis_async::{Client, Command, Deadlines, Reply, Request, Settin
 use rattlebell__tls_async::pem::parse_roots;
 use rattlebell__tls_async::ClientConfig;
 
-use super::certificates::ROOT;
+use crate::certificates::LOCAL_ROOT;
 use crate::memory::{pair, MemorySocket, ROOMY};
 use crate::runtime::{read_more, within_patience};
 
@@ -257,9 +257,9 @@ pub fn hurried(milliseconds: u64) -> Settings {
     plain().with_deadlines(Deadlines { answer: Duration::from_millis(milliseconds), ..Deadlines::default() })
 }
 
-/// The config of TLS that trusts `ROOT` alone.
+/// The config of TLS that trusts `LOCAL_ROOT` alone.
 pub fn trusting_config() -> ClientConfig {
-    ClientConfig::new(parse_roots(ROOT.as_bytes()).anchors).unwrap()
+    ClientConfig::new(parse_roots(LOCAL_ROOT.as_bytes()).anchors).unwrap()
 }
 
 /// The command of `line`, whose words have one space between two.

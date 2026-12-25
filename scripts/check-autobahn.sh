@@ -10,7 +10,6 @@
 set -eu
 . "$(dirname "$0")/peer.sh"
 
-bell="$root/node_modules/.bin/bell"
 program="$root/tests/.rattlebell/build/io_tests"
 
 # The digest the tag 25.10.1 of crossbario/autobahn-testsuite names.
@@ -19,7 +18,7 @@ suite_image="crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae
 # How many cases the suite has beside those of 12 and 13. A report with fewer has missed some.
 case_count=301
 
-[ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
+find_bell
 (cd "$root/tests" && "$bell" toolchain install && "$bell" install && "$bell" build)
 
 suite=

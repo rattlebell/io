@@ -36,12 +36,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version-file: .tool-versions
-          package-manager-cache: false
-      - run: pnpm install --frozen-lockfile
+      - uses: ./.github/actions/setup-bell
       - id: tag
         env:
           TAG: ${{ github.ref_name }}

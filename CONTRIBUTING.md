@@ -86,17 +86,21 @@ Every public item has a doc comment.
 CI holds every package, each test program, and each example to `bell check`, the verified build of bell. "Checking it on
 your machine" in the README says how to run it.
 
-It proves a program as one, in a number of steps that nothing raises. A program past it ends as undecided, and the log
-says "in `Program`" and "stopped at the step limit". The tests of eight packages fit into one program, those of nine did
-not. So a new package has a test program of its own.
+It proves a program as one, in a number of steps that nothing raises. A program past it fails, and the log says "in
+`Program`" and "stopped at the step limit". The tests of eight packages fit into one program, those of nine did not. So
+a new package has a test program of its own.
 
-With the bell of the image `scripts/check-verified-build.sh` runs in, which calls itself 0.3.0, the verified build
-leaves a crate undecided, and so fails, at forms that `bell build` takes:
+With the bell and the toolchain this repository pins, the verified build fails at forms that `bell build` takes. It
+calls the crate refused where Rattle names a place in it, and undecided where Rattle names none or calls the fault a
+compiler bug. Whoever raises one of the two pins probes the forms again. Where an entry says that a small case passes,
+the form failed in the package it names, and what else it takes to fail is not known:
 
-- **A constant in three forms**: a `const` whose value calls a `const fn`, a `const` table whose rows name another
-  `const`, and a `const` array to which an `async fn` takes a reference. The log shows the fault as "the codegen
-  interfaces don't describe" a generated name. Write a value of the first two out and hold it by a test, as "The
-  verified build" of `fundamentals` describes, and make the array a slice, such as `const ROWS: &[Row] = &[…]`.
+- **A constant in three forms**: a `const` table that a `const fn` computes, a `const` reference to a table whose rows
+  hold a reference and name another `const`, such as `&[ROW]` with a `&str` in `ROW`, and a `const` array to which an
+  `async fn` takes a reference, seen in the tests of `redis_async`, while a small case passes. The log shows the fault
+  as "the codegen interfaces don't describe" a generated name. Write the first table out and hold it by a test, and
+  declare the second without the reference, as "The verified build" of `fundamentals` describes. Make the array a
+  slice, such as `const ROWS: &[Row] = &[…]`.
 - **A library that names a socket future of `beasync`**, the one of `TcpStream::read`, `write`, and what calls them, and
   of `TcpListener::accept`. The log says "the MIR of" the crate "fails its type check". A program that names the same
   future is accepted. The cause is no fault of `beasync`: it takes a public `async fn` that awaits a private generic
@@ -105,13 +109,14 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes:
   same reason, no public `async fn` of a package here hands a closure of its own to a private generic
   `async fn`.
 - **A closure that has to be `'static` in a function with a type parameter that need not be**, also where the closure
-  holds no value of that type. The log says "a generic type may not live long enough". Make the closure in a function of
-  its own without that parameter, as `upgrade` beside `accept` in `websocket_async` does.
+  holds no value of that type, seen in `websocket_async`, while a small case passes. The log says "a generic type may
+  not live long enough". Make the closure in a function of its own without that parameter, as `upgrade` beside `accept`
+  there does.
 - **A function with an `impl Future` in what it returns and type parameters behind two traits**, seen in
-  `websocket_async` with `Socket` as one of them. The log says "expected type" and a generated name that ends in
-  `ByLifetimes`. Return a struct with an `async` method in its place, as the `Driver` there. A test helper generic over
-  a `Socket` that returned a handler as `impl Fn` beside a channel failed the same way; return the part that names no
-  socket, as `handing_out` in the tests of `websocket_async`.
+  `websocket_async` with `Socket` as one of them, while a small case passes. The log says "expected type" and a
+  generated name that ends in `ByLifetimes`. Return a struct with an `async` method in its place, as the `Driver` there.
+  A test helper generic over a `Socket` that returned a handler as `impl Fn` beside a channel failed the same way;
+  return the part that names no socket, as `handing_out` in the tests of `websocket_async`.
 - **A type of a program that rests on an impl whose methods give futures**, such as a struct with a field
   `Pool<Lifecycle>` or `Client<Stream>` where the parameter has the bound of an `async` trait. The log says "proofs
   don't support a type" that "depends on an impl whose method gives a future yet". A value in a function passes. So a
@@ -124,8 +129,8 @@ leaves a crate undecided, and so fails, at forms that `bell build` takes:
 - **A `join` of `beasync` around a call whose output borrows**, such as one that gives a `Transaction<'_>`. The log says
   that "the proof generated for" the function "doesn't check". `timeout` and `race` around the same call pass, and so
   does a `join` within a function of your own whose output is a type parameter: `T` with `F: Future<Output = T>`.
-- **A task whose future holds a struct with public and with private fields** of another crate. The log says "no proof can
-  be generated yet for sending this future", at the `spawn` of the program and not at the package, whose own check
+- **A task whose future holds a struct with public and with private fields** of another crate. The log says "no proof
+  can be generated yet for sending this future", at the `spawn` of the program and not at the package, whose own check
   passes. So give a struct that a program holds across an `await`, such as an error, public fields alone or private
   fields alone.
 
