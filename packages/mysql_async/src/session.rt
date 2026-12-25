@@ -204,18 +204,12 @@ impl<S: Socket> Session<S> {
         self.check_transaction().await
     }
 
-    /// Starts the statement `sql` as it stands, once a command may start.
+    /// Starts the statement `sql` as it stands, one of a caller or of this package.
     #[unconfined]
     pub(crate) async fn start_query(&mut self, sql: &str) -> Result<(), Error> {
+        self.forget_outdated(sql).await?;
         self.make_ready().await?;
         self.start_unchecked(|machine| machine.query(sql))
-    }
-
-    /// Starts the statement `sql` of a caller as it stands.
-    #[unconfined]
-    pub(crate) async fn start_text(&mut self, sql: &str) -> Result<(), Error> {
-        self.forget_outdated(sql).await?;
-        self.start_query(sql).await
     }
 
     /// Starts the statement `sql` of a caller with `values`, prepared now or before.

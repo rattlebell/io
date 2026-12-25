@@ -90,8 +90,7 @@ impl<S: Socket> Transaction<'_, S> {
             0 => String::from("COMMIT"),
             depth => format!("RELEASE SAVEPOINT {}", savepoint_name(depth)),
         };
-        self.session.start_query(&command).await?;
-        self.session.read_completion().await?;
+        self.session.complete_query(&command).await?;
         self.session.ledger().close(self.depth);
         Ok(())
     }
