@@ -15,7 +15,9 @@ const buildManifest = (packagePath) =>
 // where it checks the package as a publish would, which is behind the search for its tests.
 const packageFiles = {
   'scripts/none.test.mjs': '',
+  'package.json': '{"devDependencies":{"rattlebell":"1.1.0"}}',
   'node_modules/.bin/bell': '#!/bin/sh\nexit 1\n',
+  'node_modules/rattlebell/package.json': '{"version":"1.1.0"}',
   'node_modules/rattlebell/dist/bell.mjs': '    COMPILER_CONTAINER_IMAGE = "registry.example/runner@sha256:0";\n',
   LICENSE: '',
   'proofs/Lib.antt': '',
@@ -26,13 +28,13 @@ const packageFiles = {
   'tests/src/main.rt': 'fn main() {\n}\n',
 };
 
-const runCheck = async (testFiles) =>
+const runCheck = async (caseFiles) =>
 {
   let errorOutput = '';
 
   await withTestRepository(async (repositoryFolder) =>
   {
-    for (const [path, content] of Object.entries({ ...packageFiles, ...testFiles }))
+    for (const [path, content] of Object.entries({ ...packageFiles, ...caseFiles }))
     {
       await mkdir(dirname(join(repositoryFolder, path)), { recursive: true });
       await writeFile(join(repositoryFolder, path), content, { mode: 0o755 });
@@ -105,5 +107,14 @@ describe('check.sh', () =>
 
     assert.match(errorOutput, /the installed bell names no COMPILER_CONTAINER_IMAGE/u);
     assert.match(errorOutput, /step "read the image bell builds in" failed/u);
+  });
+
+  it('refuses a bell of another version than package.json pins', async () =>
+  {
+    const errorOutput = await runCheck({ 'node_modules/rattlebell/package.json': '{"version":"1.0.0"}' });
+
+    assert.match(errorOutput, /bell 1\.0\.0 is installed, but package\.json pins 1\.1\.0/u);
+    assert.match(errorOutput, /pnpm install --frozen-lockfile/u);
+    assert.match(errorOutput, /step "find bell" failed/u);
   });
 });

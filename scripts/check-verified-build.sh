@@ -18,11 +18,9 @@ docker run --rm --init --platform linux/amd64 --user checker --env HOME=/home/ch
   --env BELL="/io/${bell#"$root/"}" --env PROGRAMS="$(list_programs)" \
   --volume "$root:/io:ro" --workdir /home/checker --entrypoint sh "$checker_image" -euc '
     mkdir project
-    # With no condition, so a checkout the container cannot read fails here in place of passing with nothing checked.
-    cp -R /io/tests project/
-    for folder in packages examples; do
-      [ ! -d "/io/$folder" ] || cp -R "/io/$folder" project/
-    done
+    # With no condition, so a checkout that lacks a folder, or that the container cannot read, fails here in place of
+    # passing with nothing checked.
+    cp -R /io/tests /io/packages /io/examples project/
     # Without what an earlier build on the machine left behind, the copy starts as a fresh checkout does.
     find project -name .rattlebell -prune -exec rm -rf {} +
     for program in $PROGRAMS; do

@@ -11,10 +11,15 @@ fail() {
   exit 1
 }
 
-# Sets bell to the bell that package.json pins.
+# Sets bell to the bell that package.json pins, and fails unless node_modules holds exactly that version.
 find_bell() {
   bell="$root/node_modules/.bin/bell"
   [ -x "$bell" ] || fail "no bell at node_modules/.bin/bell: run pnpm install --frozen-lockfile"
+  pinned=$(node -p 'require(process.argv[1]).devDependencies.rattlebell' "$root/package.json")
+  installed=$(node -p 'require(process.argv[1]).version' "$root/node_modules/rattlebell/package.json")
+  if [ "$installed" != "$pinned" ]; then
+    fail "bell $installed is installed, but package.json pins $pinned: run pnpm install --frozen-lockfile"
+  fi
 }
 
 # Prints the image that the constant $1 in the code of the installed bell names. No command of bell prints it.
