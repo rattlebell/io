@@ -1,6 +1,6 @@
 {
   "name": "rattlebell__redis_async",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A client for Redis and Valkey on beasync: one connection many tasks share, a pool for blocking commands and transactions, publish and subscribe that connects again, locks, TLS, and RESP3 with a way back to RESP2.",
   "license": "Apache-2.0",
   "repository": "https://github.com/rattlebell/io",

@@ -6,6 +6,7 @@
 //! that depends on what it read, `Client::subscriber` one that receives messages and connects again by itself, and
 //! `Client::lock` takes a lock that only its owner can extend or release.
 
+mod asking;
 mod backlog;
 mod batch;
 mod client;
