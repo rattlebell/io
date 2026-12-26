@@ -73,8 +73,9 @@ jobs:
       - *setup-bell
       - run: scripts/check-autobahn.sh
 
-  # --timeout bounds the proof of each program at an hour, so bell reports on one that hangs. The job has the most
-  # minutes GitHub gives one, so a proof that hangs takes no verdict from the programs behind it.
+  # --timeout bounds the proof of each program at two hours, so bell reports on one that hangs. The longest took 94
+  # minutes, on a machine that ran others beside it. The job has the most minutes GitHub gives one, so that the programs
+  # behind a proof that hangs get their verdict too.
   verified-build:
     runs-on: ubuntu-latest
     timeout-minutes: 360
@@ -89,4 +90,4 @@ jobs:
           sudo mkdir "$group"
           echo 13G | sudo tee "$group/memory.max"
           echo $$ | sudo tee "$group/cgroup.procs"
-          scripts/check-verified-build.sh --timeout 3600
+          scripts/check-verified-build.sh --timeout 7200
