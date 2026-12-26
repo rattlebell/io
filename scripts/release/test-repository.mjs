@@ -56,8 +56,8 @@ export const writeTestFiles = async (repositoryFolder, files) =>
   }
 };
 
-// Runs a script in the folder of the repository, and gives its status and what it printed. It has a process group of its
-// own, so a program of the test can send the group Ctrl-C.
+// Runs a script in the folder of the repository, and gives its status and what it printed. The script has a process
+// group of its own, so a program of the test can send the group Ctrl-C.
 export const runTestScript = async (repositoryFolder, [script, ...scriptArguments], environment = {}) =>
 {
   const run = spawn(script, scriptArguments, {

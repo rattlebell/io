@@ -57,8 +57,8 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
    "The verified build" below says. The older ones share `tests`, the program `io_tests`, with a module
    `tests/src/<name>.rt` each. One moves out of it once the program comes near that bound again.
 
-   **Differs:** the verified build can take a call that waits in the package and in a program, and refuse each library
-   that awaits it. So the library in `tests/callers/library` awaits every such call, with a module `src/<name>.rt` for
+   **Differs:** the verified build can take a call that waits in the package and in a program, and take no library that
+   awaits it. So the library in `tests/callers/library` awaits every such call, with a module `src/<name>.rt` for
    each package, and the program `tests/callers` takes it through the verified build. A package whose calls another
    package here awaits, such as `net_async`, needs no module, since that package is such a library.
 
@@ -82,7 +82,7 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
 
    **Differs:** the packages here depend on published versions, so the private programs of this repository, those of the
    tests and those under `examples`, name `rattlebell__*` there, and `beasync` alone beside it while the pinned version
-   is younger than 72 hours. Version 0.1.0 of `beasync` is older than that from 2026-12-26 on: take its name out then.
+   is younger than 72 hours.
 
 Every public item has a doc comment.
 
@@ -95,17 +95,15 @@ It proves a program as one, in a number of steps that nothing raises. A program 
 `Program`" and "stopped at the step limit". The tests of eight packages fit into one program, those of nine did not. So
 a new package has a test program of its own.
 
-With the bell and the toolchain this repository pins, the verified build fails at forms that `bell build` takes. It
-calls the crate refused where Rattle names a place in it, and undecided where Rattle names none or calls the fault a
-compiler bug. Whoever raises one of the two pins probes the forms again. Where an entry says that a small case passes,
-the form failed in the package it names, and what else it takes to fail is not known:
+With the bell and the compiler this repository pins, the verified build fails at forms that `bell build` takes. It calls
+the crate refused where Rattle names a place in it, undecided where Rattle names none or calls the fault a compiler bug,
+and uncheckable where the proofs do not support a part of the language yet. The packages below that crate stay undecided
+then, which says nothing about them. Whoever raises one of the two pins probes the forms again. Where an entry says that
+a small case passes, the form failed in the package it names, and what else it takes to fail is not known:
 
-- **A constant in three forms**: a `const` table that a `const fn` computes, a `const` reference to a table whose rows
-  hold a reference and name another `const`, such as `&[ROW]` with a `&str` in `ROW`, and a `const` array to which an
-  `async fn` takes a reference, seen in the tests of `redis_async`, while a small case passes. The log shows the fault
-  as "the codegen interfaces don't describe" a generated name. Write the first table out and hold it by a test, and
-  declare the second without the reference, as "The verified build" of `fundamentals` describes. Make the array a
-  slice, such as `const ROWS: &[Row] = &[…]`.
+- **A `const` array to which an `async fn` takes a reference**, seen in the tests of `redis_async`, while a small case
+  passes. The log shows the fault as "the codegen interfaces don't describe" a generated name. Make the array a slice,
+  such as `const ROWS: &[Row] = &[…]`.
 - **An `async` block or a closure of a package that a generic `async fn` takes**, be it `timeout` or `race` of `beasync`
   or one of the package, where the future of a public call holds it. The package passes, and so does a program that
   awaits the call, but no library that does: the log says "the MIR of" that library "fails its type check". So hand over
@@ -127,11 +125,11 @@ the form failed in the package it names, and what else it takes to fail is not k
   A test helper generic over a `Socket` that returned a handler as `impl Fn` beside a channel failed the same way;
   return the part that names no socket, as `handing_out` in the tests of `websocket_async`.
 - **A type of a program that rests on an impl whose methods give futures**, such as a struct with a field
-  `Pool<Lifecycle>` or `Client<Stream>` where the parameter has the bound of an `async` trait. The log says "proofs
-  don't support a type" that "depends on an impl whose method gives a future yet". A value in a function passes. So a
-  package whose types a program keeps in its own structs hides the sockets once behind a `dyn`, as `dialing` of
-  `postgres_async` does, and gives types without a parameter. Or it keeps the parameter without the bound on the type
-  and on its `Drop`, as `Transaction` of `mysql_async` does.
+  `Pool<Lifecycle>` or `Client<Stream>` where the parameter has the bound of an `async` trait. The program is
+  uncheckable for a `language-feature`, and the log names no place. A value in a function passes. So a package whose
+  types a program keeps in its own structs hides the sockets once behind a `dyn`, as `dialing` of `postgres_async`
+  does, and gives types without a parameter. Or it keeps the parameter without the bound on the type and on its `Drop`,
+  as `Transaction` of `mysql_async` does.
 - **A `dyn` whose boxed future is the future of a trait method itself**, such as `Box::pin(Socket::read(self, buffer))`.
   The log says "no proof can be generated yet for a `dyn` that hides a generic associated type with a lifetime". Box an
   `async` block that awaits it.

@@ -25,10 +25,10 @@ run `bell install` in.
 
 A package that builds on `beasync` needs the name `beasync` in that list too while the version it pins is as young.
 
-**Until the platform accepted it.** rattlebell.com builds each published version itself with `bell check`. Once the
-registry checks a package, bell installs a version of it only after the platform accepted that version. To take a
-version the platform has not answered for yet, add the package with `--unsafe`, which lists it in
-`unsafeDependencies`:
+**Until the platform accepted it.** rattlebell.com proves each published version itself, with the compiler releases of
+the Rattle Foundation. bell installs a version only once the platform accepted it with the release your project pins
+under `rattle`, or with the newest one where it pins none. To take a version the platform has not answered for yet, add
+the package with `--unsafe`, which lists it in `unsafeDependencies`:
 
 ```sh
 bell add @rattlebell/<name> --unsafe
@@ -65,13 +65,16 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `package.json`                    | pins the bell that builds, tests, proves, and publishes, on every machine and in CI       |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                     |
 
-`tests/rattlebell.json` pins the Rattle toolchain of the whole repository, and `tests/rattlebell.lock` its integrity.
-`bell toolchain install <commit>` in `tests/`, and the same in each other test program and each example, renews the pin.
+`tests/rattlebell.json` pins the compiler of the whole repository under `rattle`, a release of the Rattle Foundation
+such as `rattle-foundation@0.1.0-preview.3`, and `tests/rattlebell.lock` its integrity. To renew the pin, run
+`bell toolchain install <release>` and then `bell install` in `tests/`, and the same in each other test program and each
+example. The install moves each package of the registry to a version that is proved with the new release.
 
 ## Checking it on your machine
 
-You need Node.js and pnpm in the versions of `.tool-versions`, and Docker on any machine that is not x86-64 Linux,
-since the compiler and the test programs run in a container there.
+You need Node.js and pnpm in the versions of `.tool-versions`. On x86-64 Linux the compiler and the test programs run on
+the machine itself, and the compiler needs a processor with AVX2 and Python 3.11 or newer. On another machine, such as a
+Mac, both run in Docker. bell fetches the compiler that the lock names with the first build.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -114,17 +117,19 @@ Docker on x86-64 Linux, and takes about a minute behind the pull of the image, a
 scripts/check-autobahn.sh
 ```
 
+Run it behind the check and not beside it, since both build `io_tests`: while one `bell build` of a program runs, a
+second one ends with `project-busy`.
+
 The verified build is another check:
 
 ```sh
 scripts/check-verified-build.sh
 ```
 
-The header of the script says what it runs. It needs Docker on an x86-64 machine with AVX2, and fetches the toolchain
-and its proof kit, about 450 MB, on each run; [Checking](https://rattlebell.com/docs/checking) says what the build costs
-the machine. The proof of `io_tests` takes more than 16 GB of memory, so a machine of that size needs swap, as the job
-of CI adds; without it the program ends as undecided. On another machine, the run of CI on your pull request gives the
-verdict.
+The header of the script says what it runs. It needs what a build needs, and the proof kit of the compiler, which bell
+fetches with the first proof: the two take 3.3 GB of disk, once for all programs. A machine with 16 GB of memory has
+enough for each proof. Where GNU time is installed, the script prints the seconds and the memory each one took, as in
+the log of CI.
 
 ## Releasing a package
 
