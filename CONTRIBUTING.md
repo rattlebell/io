@@ -91,9 +91,10 @@ Every public item has a doc comment.
 CI holds every package, each test program, and each example to `bell check`, the verified build of bell. "Checking it on
 your machine" in the README says how to run it.
 
-It proves a program as one, in a number of steps that nothing raises. A program past it fails, and the log says "in
-`Program`" and "stopped at the step limit". The tests of eight packages fit into one program, those of nine did not. So
-a new package has a test program of its own.
+It proves a program as one, in a number of steps that nothing raises and in memory that grows with the program. The
+tests of the eight packages in `io_tests` take 10 GB of the 13 that CI gives a proof. Those of nine did not fit into the
+steps of the compiler before this one, whose log said "in `Program`" and "stopped at the step limit". So a new package
+has a test program of its own.
 
 With the bell and the compiler this repository pins, the verified build fails at forms that `bell build` takes. It calls
 the crate refused where Rattle names a place in it, undecided where Rattle names none or calls the fault a compiler bug,
