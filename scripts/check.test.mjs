@@ -1,12 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import {
-  buildInstalledBell,
-  runTestScript,
-  withTestRepository,
-  writeTestFiles,
-} from './release/test-repository.mjs';
+import { buildInstalledBell, runTestScript } from './test-repository.mjs';
 
 const buildManifest = (packagePath) =>
 {
@@ -34,16 +29,14 @@ const packageFiles = {
   'tests/callers/library/src/lib.rt': 'pub mod hex;\n',
 };
 
-const runCheck = (caseFiles) =>
+const runCheck = async (caseFiles) =>
 {
-  return withTestRepository(async (repositoryFolder) =>
-  {
-    await writeTestFiles(repositoryFolder, { ...packageFiles, ...caseFiles });
-
-    const { stderr } = await runTestScript(repositoryFolder, ['scripts/check.sh']);
-
-    return stderr;
+  const { stderr } = await runTestScript({
+    files: { ...packageFiles, ...caseFiles },
+    command: ['scripts/check.sh'],
   });
+
+  return stderr;
 };
 
 describe('check.sh', () =>

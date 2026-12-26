@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { runGit, runTestScript, withTestRepository, writeTestFiles } from './test-repository.mjs';
+import { runGit, runTestScript } from '../test-repository.mjs';
 
-// Commits the package hex at 0.1.0 with its changelog and the scripts, and tags the commit on origin/main.
-const tagTestRelease = async (repositoryFolder) =>
+const packageFiles = {
+  'packages/hex/rattlebell.json': '{ "name": "rattlebell__hex", "version": "0.1.0" }\n',
+  'packages/hex/CHANGELOG.md': '# Changelog\n\n## 0.1.0\n',
+};
+
+// Commits all that the repository holds, and tags the commit on origin/main.
+const tagTestRelease = (repositoryFolder) =>
 {
-  await writeTestFiles(repositoryFolder, {
-    'packages/hex/rattlebell.json': '{ "name": "rattlebell__hex", "version": "0.1.0" }\n',
-    'packages/hex/CHANGELOG.md': '# Changelog\n\n## 0.1.0\n',
-  });
   runGit(repositoryFolder, ['add', '.']);
   runGit(repositoryFolder, ['commit', '--quiet', '--message', 'feat(hex): add the package']);
   runGit(repositoryFolder, ['update-ref', 'refs/remotes/origin/main', 'main']);
@@ -20,11 +21,11 @@ describe('check-tag.sh', () =>
 {
   it('prints the name of the package, also by its relative path under an exported CDPATH', async () =>
   {
-    const run = await withTestRepository(async (repositoryFolder) =>
-    {
-      await tagTestRelease(repositoryFolder);
-
-      return runTestScript(repositoryFolder, ['scripts/check-tag.sh', 'hex-v0.1.0'], { CDPATH: '.' });
+    const run = await runTestScript({
+      files: packageFiles,
+      command: ['scripts/check-tag.sh', 'hex-v0.1.0'],
+      environment: { CDPATH: '.' },
+      prepareRepository: tagTestRelease,
     });
 
     assert.deepEqual(run, { status: 0, stdout: 'hex\n', stderr: '' });

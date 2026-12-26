@@ -1,15 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import {
-  buildInstalledBell,
-  runTestScript,
-  withTestRepository,
-  writeTestFiles,
-} from './release/test-repository.mjs';
+import { buildInstalledBell, runTestScript } from './test-repository.mjs';
 
 // Prints what it is asked for, then does what the file named after the command in the folder of the program says.
-const bell = '#!/bin/sh\necho "bell $*"\n[ ! -f "$1" ] || . "./$1"\n';
+const BELL_SCRIPT = '#!/bin/sh\necho "bell $*"\n[ ! -f "$1" ] || . "./$1"\n';
 
 const programFiles = {
   'examples/first/src/main.rt': '',
@@ -20,11 +15,10 @@ const programFiles = {
 
 const checkVerifiedBuild = (files, scriptArguments = [], environment = {}) =>
 {
-  return withTestRepository(async (repositoryFolder) =>
-  {
-    await writeTestFiles(repositoryFolder, { ...buildInstalledBell(bell), ...files });
-
-    return runTestScript(repositoryFolder, ['scripts/check-verified-build.sh', ...scriptArguments], environment);
+  return runTestScript({
+    files: { ...buildInstalledBell(BELL_SCRIPT), ...files },
+    command: ['scripts/check-verified-build.sh', ...scriptArguments],
+    environment: environment,
   });
 };
 
