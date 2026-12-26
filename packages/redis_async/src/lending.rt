@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use beasync::time::timeout;
 use beasync::Handle;
 use rattlebell__pool_async::{ConnectionLifecycle, Limits, Pool, Pooled, TakeError};
-use rattlebell__redis::{Command, Event, Execution, Reply};
+use rattlebell__redis::{Command, Event, Execution, Reply, RequestId};
 
 use crate::dialing::Dialer;
 use crate::error::{Cause, Error, OpenError};
@@ -116,16 +116,7 @@ impl OwnLink {
         let requests = self.link.send(calls)?;
         let mut outstanding = Outstanding::new();
         outstanding.add(requests, (), Instant::now());
-        let gathering = async {
-            let mut buffer = new_buffer();
-            loop {
-                if let Event::Reply { request, reply } = self.link.next_event(&mut buffer).await? {
-                    if let Some(((), replies)) = outstanding.settle(request, reply) {
-                        return Ok(replies);
-                    }
-                }
-            }
-        };
+        let gathering = gather_replies(&self.link, outstanding);
         let replies = await_answer(&self.handle, &self.link, most, gathering).await?;
         self.is_busy = false;
         Ok(replies)
@@ -137,15 +128,7 @@ impl OwnLink {
     pub(crate) async fn execute(&mut self, commands: &[Command], most: Duration) -> Result<Execution, Error> {
         self.begin()?;
         let sent = self.link.send_transaction(commands)?;
-        let gathering = async {
-            let mut buffer = new_buffer();
-            loop {
-                match self.link.next_event(&mut buffer).await? {
-                    Event::Executed { request, execution } if request == sent => return Ok(execution),
-                    _ => {}
-                }
-            }
-        };
+        let gathering = await_execution(&self.link, sent);
         let execution = await_answer(&self.handle, &self.link, most, gathering).await?;
         self.is_busy = false;
         if !matches!(execution, Execution::Separate { .. }) {
@@ -168,6 +151,31 @@ impl OwnLink {
         }
         self.is_busy = true;
         Ok(())
+    }
+}
+
+/// Reads up to the last reply to the requests of `outstanding`, which is one batch.
+#[unconfined]
+async fn gather_replies(link: &Link, mut outstanding: Outstanding<()>) -> Result<Vec<Reply>, Cause> {
+    let mut buffer = new_buffer();
+    loop {
+        if let Event::Reply { request, reply } = link.next_event(&mut buffer).await? {
+            if let Some(((), replies)) = outstanding.settle(request, reply) {
+                return Ok(replies);
+            }
+        }
+    }
+}
+
+/// Reads up to what the server says of the transaction that went out as `sent`.
+#[unconfined]
+async fn await_execution(link: &Link, sent: RequestId) -> Result<Execution, Cause> {
+    let mut buffer = new_buffer();
+    loop {
+        match link.next_event(&mut buffer).await? {
+            Event::Executed { request, execution } if request == sent => return Ok(execution),
+            _ => {}
+        }
     }
 }
 

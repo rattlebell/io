@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # The check of the repository that builds and tests, the same on a machine and in CI, with no
 # argument: the tests of the scripts themselves pass; every package has a test program of its own or is
-# wired into the one of tests, depends on nothing but packages of the scope rattlebell and
-# beasync at its one version, carries the root LICENSE and proofs/Lib.antt, and passes the local rules of
-# a publish; then each example and each test program pins the toolchain of tests and builds, and each test
-# program runs, on x86-64 Linux beside the servers of scripts/with-tls-peer.sh, scripts/with-redis-peers.sh,
-# and scripts/with-postgres-peers.sh, as far as there are any. Exit 0 is a pass.
+# wired into the one of tests, has a module in the library of tests/callers or another package that depends on
+# it, depends on nothing but packages of the scope rattlebell and beasync at its one version, carries the
+# root LICENSE and proofs/Lib.antt, and passes the local rules of a publish; then each example and each test
+# program pins the toolchain of tests and builds, and each test program runs, on x86-64 Linux beside the
+# servers of scripts/with-tls-peer.sh, scripts/with-redis-peers.sh, and scripts/with-postgres-peers.sh, as far
+# as there are any. Exit 0 is a pass.
 # scripts/check-verified-build.sh is the other check.
 set -eu
 . "$(dirname "$0")/common.sh"
@@ -18,6 +19,16 @@ finish() {
   exit "$status"
 }
 trap finish EXIT
+
+# Fails unless the manifest of the folder $1 depends on packages/$2 by the path $3.
+require_dependency() {
+  node -e '
+    const [manifest, name, path] = process.argv.slice(1);
+    const dependency = (require(manifest).dependencies ?? {})["rattlebell__" + name];
+    process.exit(dependency?.path === path ? 0 : 1);
+  ' "$root/$1/rattlebell.json" "$2" "$3" ||
+    fail "packages/$2: $1/rattlebell.json has no dependency rattlebell__$2 with the path $3"
+}
 
 step="test the scripts"
 node --test "$root/scripts/**/*.test.mjs"
@@ -44,12 +55,16 @@ for dir in "$root"/packages/*/; do
     grep -Fqx "    $name::run();" "$root/tests/src/main.rt" ||
       fail "packages/$name has no tests: no tests/$name/src/main.rt, and no line $name::run(); in tests/src/main.rt"
   fi
-  node -e '
-    const [manifest, name, path] = process.argv.slice(1);
-    const dependency = (require(manifest).dependencies ?? {})["rattlebell__" + name];
-    process.exit(dependency?.path === path ? 0 : 1);
-  ' "$root/$program/rattlebell.json" "$name" "$path" ||
-    fail "packages/$name: $program/rattlebell.json has no dependency rattlebell__$name with the path $path"
+  require_dependency "$program" "$name" "$path"
+
+  # Whether the library, or the other package, awaits each call, no script sees.
+  step="find a library that awaits the calls of packages/$name"
+  if grep -Fqx "pub mod $name;" "$root/tests/callers/library/src/lib.rt"; then
+    require_dependency tests/callers/library "$name" "../../../packages/$name"
+  else
+    grep -Fq "\"path\": \"../$name\"" "$root"/packages/*/rattlebell.json ||
+      fail "packages/$name has no module in tests/callers/library/src/lib.rt, which rule 7 of CONTRIBUTING.md asks for"
+  fi
 
   step="hold packages/$name to the dependencies CONTRIBUTING.md allows"
   refused=$(node -e '

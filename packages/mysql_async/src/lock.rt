@@ -40,7 +40,7 @@ pub(crate) async fn lock<'a, S: Socket>(
 ) -> Result<Option<NamedLock<'a, S>>, Error> {
     let seconds = whole_seconds(wait);
     let query = format!("SELECT GET_LOCK({}, {})", text_literal(name), seconds);
-    session.start(|machine| machine.query(&query)).await?;
+    session.start_query(&query).await?;
     // Where this call is dropped now, the session reads the answer, and releases what it gives.
     session.ledger().ask_lock(name);
     let most = Duration::from_secs(seconds).saturating_add(session.answer_timeout());

@@ -11,6 +11,7 @@ use beasync::time::{sleep, timeout};
 use beasync::{race, Either, Handle};
 use rattlebell__redis::{Event, Reply};
 
+use crate::asking::ask_task;
 use crate::backlog::{Message, SubscriberEvent, Waiting};
 use crate::client::Client;
 use crate::dialing::Dialer;
@@ -114,13 +115,10 @@ impl Subscriber {
         let topics = names.iter().map(|name| topic(name.to_vec())).collect();
         let (answer, reply) = oneshot::channel();
         let order = Order { waiter: Waiter { topics, answer }, is_wanted };
-        let asking = async {
-            match self.orders.send(order).await {
-                Ok(()) => reply.await.unwrap_or(Err(Error::Closed)),
-                Err(_) => Err(Error::Closed),
-            }
-        };
-        timeout(&self.handle, self.answer_deadline, asking).await.unwrap_or(Err(Error::FateUnknown(Cause::TimedOut)))
+        match timeout(&self.handle, self.answer_deadline, ask_task(&self.orders, order, reply)).await {
+            Ok(answer) => answer.unwrap_or(Err(Error::Closed)),
+            Err(_) => Err(Error::FateUnknown(Cause::TimedOut)),
+        }
     }
 }
 

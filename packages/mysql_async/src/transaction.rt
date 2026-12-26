@@ -90,7 +90,7 @@ impl<S: Socket> Transaction<'_, S> {
             0 => String::from("COMMIT"),
             depth => format!("RELEASE SAVEPOINT {}", savepoint_name(depth)),
         };
-        self.session.complete(|machine| machine.query(&command)).await?;
+        self.session.complete_query(&command).await?;
         self.session.ledger().close(self.depth);
         Ok(())
     }
@@ -117,7 +117,7 @@ impl<S: Socket> Transaction<'_, S> {
     pub async fn savepoint(&mut self) -> Result<Transaction<'_, S>, Error> {
         let depth = self.depth.saturating_add(1);
         let command = format!("SAVEPOINT {}", savepoint_name(depth));
-        self.session.start(|machine| machine.query(&command)).await?;
+        self.session.start_query(&command).await?;
         self.session.ledger().open(depth);
         let savepoint = Transaction { session: &mut *self.session, depth };
         savepoint.session.read_completion().await?;

@@ -1,0 +1,22 @@
+#![dialect(Rust)]
+
+use std::time::Duration;
+
+use beasync::Handle;
+use rattlebell__net_async::{Connector, Socket};
+use rattlebell__websocket_async::{connect, connect_over, ConnectError, Connection, Ending, Message, Request, Settings};
+
+pub async fn open<C: Connector>(handle: &Handle, connector: &C, request: &Request) -> Result<Connection, ConnectError> {
+    connect(handle, connector, None, request, Settings::default(), Duration::from_secs(1)).await
+}
+
+pub async fn open_over<S: Socket>(handle: &Handle, socket: S, request: &Request) -> Result<Connection, ConnectError> {
+    connect_over(handle, socket, request, Settings::default(), Duration::from_secs(1)).await
+}
+
+pub async fn talk(connection: Connection) -> Result<Message, Ending> {
+    let (sender, mut receiver) = connection.split();
+    // Where the connection is over, `receive` says why.
+    let _ = sender.send("message").await;
+    receiver.receive().await
+}

@@ -8,11 +8,16 @@ import { withTestRepository } from './release/test-repository.mjs';
 
 const buildManifest = (packagePath) =>
 {
-  return JSON.stringify({ dependencies: { rattlebell__hex: { path: packagePath } } });
+  return JSON.stringify({ dependencies: { rattlebell__hex: { path: packagePath } } }, null, 2);
 };
 
-// A checkout with the package hex and no tests of it. Its bell refuses each command, so check.sh ends at the latest
-// where it checks the package as a publish would, which is behind the search for its tests.
+const testProgramFiles = {
+  'tests/hex/rattlebell.json': buildManifest('../../packages/hex'),
+  'tests/hex/src/main.rt': 'fn main() {\n}\n',
+};
+
+// A checkout with the package hex, a library that awaits its calls, and no tests of it. Its bell refuses each command,
+// so check.sh ends at the latest where it checks the package as a publish would, which is behind the search for both.
 const packageFiles = {
   'scripts/none.test.mjs': '',
   'package.json': '{"devDependencies":{"rattlebell":"1.1.0"}}',
@@ -26,6 +31,8 @@ const packageFiles = {
   'packages/hex/rattlebell.json': '{}',
   'tests/rattlebell.json': '{}',
   'tests/src/main.rt': 'fn main() {\n}\n',
+  'tests/callers/library/rattlebell.json': buildManifest('../../../packages/hex'),
+  'tests/callers/library/src/lib.rt': 'pub mod hex;\n',
 };
 
 const runCheck = async (caseFiles) =>
@@ -56,10 +63,7 @@ describe('check.sh', () =>
   const acceptedCases = [
     {
       name: 'a test program of its own',
-      testFiles: {
-        'tests/hex/rattlebell.json': buildManifest('../../packages/hex'),
-        'tests/hex/src/main.rt': 'fn main() {\n}\n',
-      },
+      testFiles: testProgramFiles,
     },
     {
       name: 'a call in io_tests, beside a folder that a build of another branch left behind',
@@ -100,6 +104,31 @@ describe('check.sh', () =>
       assert.match(await runCheck(testFiles), /packages\/hex has no tests/u);
     });
   }
+
+  it('takes another package that depends on a package in place of a module that awaits its calls', async () =>
+  {
+    const errorOutput = await runCheck({
+      ...testProgramFiles,
+      'tests/callers/library/src/lib.rt': '',
+      'packages/hex_text/rattlebell.json': buildManifest('../hex'),
+    });
+
+    assert.match(errorOutput, /step "check packages\/hex as a publish would" failed/u);
+  });
+
+  it('refuses a package that no library awaits', async () =>
+  {
+    const errorOutput = await runCheck({ ...testProgramFiles, 'tests/callers/library/src/lib.rt': '' });
+
+    assert.match(errorOutput, /packages\/hex has no module in tests\/callers\/library\/src\/lib\.rt/u);
+  });
+
+  it('refuses a module that awaits another copy of the package', async () =>
+  {
+    const errorOutput = await runCheck({ ...testProgramFiles, 'tests/callers/library/rattlebell.json': '{}' });
+
+    assert.match(errorOutput, /packages\/hex: tests\/callers\/library\/rattlebell\.json has no dependency/u);
+  });
 
   it('refuses a bell that names no image', async () =>
   {

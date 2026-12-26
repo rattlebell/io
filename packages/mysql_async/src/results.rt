@@ -69,7 +69,7 @@ impl<S: Socket> Session<S> {
     /// The bound of `fetch_results` holds here too.
     #[unconfined]
     pub async fn run_text(&mut self, statement: &str) -> Result<Vec<ResultSet>, Error> {
-        self.start_text(statement).await?;
+        self.start_query(statement).await?;
         Results::begin(self).await?.collect().await
     }
 
@@ -81,15 +81,16 @@ impl<S: Socket> Session<S> {
     pub async fn run_script(&mut self, script: &str) -> Result<(), ScriptError> {
         let statements = cut_statements(script).map_err(ScriptError::Unclosed)?;
         for (index, statement) in statements.into_iter().enumerate() {
-            let result = self.complete_text(statement).await;
+            let result = self.complete_query(statement).await;
             result.map_err(|error| ScriptError::Statement { number: index + 1, error })?;
         }
         Ok(())
     }
 
+    /// Runs `statement` as it stands to its end, and leaves its rows out.
     #[unconfined]
-    async fn complete_text(&mut self, statement: &str) -> Result<Completion, Error> {
-        self.start_text(statement).await?;
+    pub(crate) async fn complete_query(&mut self, statement: &str) -> Result<Completion, Error> {
+        self.start_query(statement).await?;
         self.read_completion().await
     }
 

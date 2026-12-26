@@ -13,6 +13,7 @@ use beasync::time::{sleep, timeout};
 use beasync::{race, Either, Handle};
 use rattlebell__redis::{Event, Reply};
 
+use crate::asking::ask_task;
 use crate::batch::Calls;
 use crate::dialing::Dialer;
 use crate::error::{Cause, Error};
@@ -82,13 +83,7 @@ impl Shared {
         let (answer, reply) = oneshot::channel();
         let claim = Claim(Arc::new(AtomicBool::new(false)));
         let envelope = Envelope { calls: calls.clone(), claim: claim.clone(), answer };
-        let asking = async {
-            match self.queue.send(envelope).await {
-                Ok(()) => reply.await.ok(),
-                Err(_) => None,
-            }
-        };
-        let answer = timeout(&self.handle, most, asking).await;
+        let answer = timeout(&self.handle, most, ask_task(&self.queue, envelope, reply)).await;
         match answer {
             Ok(Some(answer)) => answer,
             // The task ended without an answer, with the client or with the runtime.
