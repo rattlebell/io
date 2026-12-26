@@ -19,7 +19,7 @@ suite_image="crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae
 case_count=301
 
 find_bell
-(cd "$root/tests" && "$bell" toolchain install && "$bell" install && "$bell" build)
+(cd "$root/tests" && "$bell" install && "$bell" build)
 
 suite=
 remove_suite() {

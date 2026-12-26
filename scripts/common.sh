@@ -22,19 +22,15 @@ find_bell() {
   fi
 }
 
-# Prints the image that the constant $1 in the code of the installed bell names. No command of bell prints it.
-read_image_of_bell() {
-  image=$(sed -nE "s/^[[:space:]]*$1 = \"(.*)\";\$/\1/p" "$root/node_modules/rattlebell/dist/bell.mjs")
-  [ -n "$image" ] || fail "the installed bell names no $1"
-  echo "$image"
-}
-
-# Prints the folder of each program of the repository below root, one a line.
+# Prints the folder of each program of the repository below root, one a line, and fails where there is none. A script
+# calls it as programs=$(list_programs), which ends the script then: set -e sees no failure in the list of a for.
 list_programs() {
+  program=
   for main in "$root"/examples/*/src/main.rt "$root"/tests/src/main.rt "$root"/tests/*/src/main.rt; do
     # Without a main it is no program, such as tests/kit, which is built and checked with those that use it.
     [ -f "$main" ] || continue
     program=${main#"$root/"}
     echo "${program%/src/main.rt}"
   done
+  [ -n "$program" ] || fail "the checkout holds no program"
 }

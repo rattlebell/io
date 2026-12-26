@@ -1,5 +1,5 @@
 {
-  "formatVersion": 1,
+  "formatVersion": 2,
   "packages": {
     "beasync": {
       "source": "registry",
@@ -23,20 +23,20 @@
     },
     "rattlebell__aead": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-hBrcpwI3iwHZnL8uSa9Sb3frjepAAYiBR5vXMfniGM8=",
+      "version": "0.1.1",
+      "integrity": "sha256-VoSaY9OsfxXlzsyBy60a/aEPYIuMVY5bZo1dXPFN5l8=",
       "dependencies": []
     },
     "rattlebell__base64": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-dmJyObX+tET5+g//ldTIg+IMFq/HR2Nqqo0o3ki2ltU=",
+      "version": "0.1.1",
+      "integrity": "sha256-2wQNaPQHzXweqnCFrOvBj18dIBnMXuoSsF4M2JUg+Lw=",
       "dependencies": []
     },
     "rattlebell__cookie": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-2EnXZHzwboGRLImx9plLKIGZcYBAEFkxsbkqSdq4ZFI=",
+      "version": "0.1.1",
+      "integrity": "sha256-kU+x7vd+G/7QM6AiutLjAUzSiZ2i3BUCeIroGA+Xd1U=",
       "dependencies": [
         "rattlebell__base64",
         "rattlebell__datetime",
@@ -46,20 +46,20 @@
     },
     "rattlebell__datetime": {
       "source": "registry",
-      "version": "0.1.1",
-      "integrity": "sha256-V5nVFwPh5xuE1GDUnI6m8dC/isAAlv9ku6124k/vMxo=",
+      "version": "0.1.2",
+      "integrity": "sha256-uX6/yIxCtlll4iyG5Wzu0brGJwF4xwhHeDWJUKDc/iE=",
       "dependencies": []
     },
     "rattlebell__der": {
       "source": "registry",
-      "version": "0.1.1",
-      "integrity": "sha256-VLZOWGlw9e1b0PoETvU1PJOnrpBZAi1D6ZX/fq3j+WY=",
+      "version": "0.1.2",
+      "integrity": "sha256-sNfMwK4cXUTWWbEw5amw+/Onsh9tkC8qg+xSpcbH3AE=",
       "dependencies": []
     },
     "rattlebell__ecdsa": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-ZDT24EMJo5dM0j5YZz45DgckUGqTiWDiXf5cBn/m1nA=",
+      "version": "0.1.1",
+      "integrity": "sha256-gAwBYZ2IxSzTlYZHfhyzttFztkKcYpKL2YDdpYVdjfQ=",
       "dependencies": [
         "rattlebell__der",
         "rattlebell__modular",
@@ -68,8 +68,8 @@
     },
     "rattlebell__ed25519": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-OjHiBMPaMAboBOg4pXoo7f+xUtdkiioe3sbSCxad0sU=",
+      "version": "0.1.1",
+      "integrity": "sha256-XiWsZDBZi00aex6T23S5YXkd7QqCpxd6e/H0Gb4NeDc=",
       "dependencies": [
         "rattlebell__modular",
         "rattlebell__sha2"
@@ -77,14 +77,14 @@
     },
     "rattlebell__hex": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-g65SAHB8mCTOsJVL1cAmDJfKNoEIr5KmL98QzCfAEB8=",
+      "version": "0.1.1",
+      "integrity": "sha256-Hv60DqJqfe5KixZWa/BCj/9BS+WZivP5+cNhKvNhbt4=",
       "dependencies": []
     },
     "rattlebell__hkdf": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-1MTgRbMOTUIN5DweqXzQ2jIRrQz9RYeYqhrp2Cj9Euc=",
+      "version": "0.1.1",
+      "integrity": "sha256-1HVmpIaiNYCO/PksTQIglP5SFTUnnBzsznY6oeL58M8=",
       "dependencies": [
         "rattlebell__hmac",
         "rattlebell__sha2"
@@ -92,8 +92,8 @@
     },
     "rattlebell__hmac": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-N3mcAM3eLymZecKcf8uwLyEaHWum01IstuVP6Z2nOuA=",
+      "version": "0.1.1",
+      "integrity": "sha256-gxC7O0bKme4BD76Pfej5VGQO/TDThgYuF77OK+QPtrw=",
       "dependencies": [
         "rattlebell__sha2"
       ]
@@ -110,8 +110,8 @@
     },
     "rattlebell__http_client": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-kL1SN/58TYyrEtnGNf5l2Msigo6i2do28AWWPPiKwn4=",
+      "version": "0.1.1",
+      "integrity": "sha256-uZpZjlGcZLpx5S6pUmsnxxcnT3VL1lV7rjmzj1Y2Pv0=",
       "dependencies": [
         "rattlebell__base64",
         "rattlebell__datetime",
@@ -138,28 +138,28 @@
     },
     "rattlebell__json": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-Jd4xo4kMlV3KD7iI5tNgPHrVQuQTu6dNMDoKhhOOxUA=",
+      "version": "0.1.1",
+      "integrity": "sha256-xWQIsNXG/R5fM8DObEICxbQQ1F++wVTI6lJX7AokqFI=",
       "dependencies": []
     },
     "rattlebell__modular": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-UYd11XfKl214HigJdRWu1R2TKIbA+AbVwMTg6XO8hZI=",
+      "version": "0.1.1",
+      "integrity": "sha256-KdD8IJSVRSvE9tPUZ0z2LI1mZvhjYdIcU6mH4eERAf4=",
       "dependencies": []
     },
     "rattlebell__multipart": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-EW59g2xsmNIbfqsYLdHoL31Y3Tt6akyL5huquZdrViQ=",
+      "version": "0.1.1",
+      "integrity": "sha256-wkA2FrjpEeA02465veK37PRUIWmkg7GGAXWOvVxYW3w=",
       "dependencies": [
         "rattlebell__hex"
       ]
     },
     "rattlebell__mysql": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-uJRvstgwpg9OUH14O1aGzIYMA2lZOGHfLboJ6fTzX2A=",
+      "version": "0.1.1",
+      "integrity": "sha256-jkZkJxEMYR/ipUDlImr188AU2uNw1qBFYQFxeC9sYzY=",
       "dependencies": [
         "rattlebell__sha1",
         "rattlebell__sha2"
@@ -191,8 +191,8 @@
     },
     "rattlebell__pbkdf2": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-qxpP88kj/NzhtVqyB+uZ2jtN8wfZjZKivWqG2RAGHI0=",
+      "version": "0.1.1",
+      "integrity": "sha256-F4Y0BhqoH6/tdDb4QhHiPc9W3MG+2yErElpuVe1rCzs=",
       "dependencies": [
         "rattlebell__hmac",
         "rattlebell__sha2"
@@ -207,8 +207,8 @@
     },
     "rattlebell__postgres": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-58NRjhOydAg5wkUM8v41y8xX27Eb2rXojCR8LDtNWI0=",
+      "version": "0.1.1",
+      "integrity": "sha256-EOSuOocPzluj7t7Dy2wIidIknRVRlACgfB0fmUms9uM=",
       "dependencies": [
         "rattlebell__base64",
         "rattlebell__datetime",
@@ -234,14 +234,14 @@
     },
     "rattlebell__rand": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-21M1lLAohonxxPsyFFstzwT1apOEkb7UASIVrvUPB5I=",
+      "version": "0.1.1",
+      "integrity": "sha256-daY/Dy/neQ7sI2F0uwRCL0ay/Vk9XAuhyXkB/sSJfTk=",
       "dependencies": []
     },
     "rattlebell__redis": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-lPbu9KYALgKOeF9MECU327pYouNycA7y0AQ2QMBrKSY=",
+      "version": "0.1.1",
+      "integrity": "sha256-W5P6MIxN8/UUbIHmeRxl1Db1jF5UKBGsBaFk5mTnn00=",
       "dependencies": [
         "rattlebell__hex"
       ]
@@ -262,8 +262,8 @@
     },
     "rattlebell__rsa": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-puwNweRtA5qq79/Wo9wYAAweE3NCdwLeDSdt9TPxjps=",
+      "version": "0.1.1",
+      "integrity": "sha256-8OB5u2219oeaKBffNobcM8c3HXKeoCilYM6hUPQeMc0=",
       "dependencies": [
         "rattlebell__modular",
         "rattlebell__sha2"
@@ -280,22 +280,22 @@
     },
     "rattlebell__sha1": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-7cBUV+wOODCrT1+C7cTE+FJrtAmIfCi8NHRxCUEMk2M=",
+      "version": "0.1.1",
+      "integrity": "sha256-P1ZG4gv5R6Fpu8T3Zy2Xo2Ro8PLG4G+sHzRzHoo+PPA=",
       "dependencies": [
         "rattlebell__sha2"
       ]
     },
     "rattlebell__sha2": {
       "source": "registry",
-      "version": "0.1.1",
-      "integrity": "sha256-8mOlbzoHtsb4SczJSXBTxiIy9QEcmK+wM/T12D/BQEc=",
+      "version": "0.1.2",
+      "integrity": "sha256-8dCWcCvdgU4GEMEP9N/GsgEwtOlfIRv4VU/mha/UGaM=",
       "dependencies": []
     },
     "rattlebell__tls": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-mAqES+hrYCutz9C3I6NzlRYgqtiLZIAYpiIsuK4TFE0=",
+      "version": "0.1.1",
+      "integrity": "sha256-zMsceb4FMSt6mfUpJ+I62sDD4cr3pSeQLmOiom9Xw2Q=",
       "dependencies": [
         "rattlebell__datetime",
         "rattlebell__tls_keys",
@@ -318,8 +318,8 @@
     },
     "rattlebell__tls_keys": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-PaJwv4veLIqObqsx1NMtztMw76YDSpQVBM3wHUg6hRw=",
+      "version": "0.1.1",
+      "integrity": "sha256-Sr4xBaLzVCTx6UK3xpxqaf5tmTn28wsMH5njtBLJRJE=",
       "dependencies": [
         "rattlebell__aead",
         "rattlebell__hkdf",
@@ -329,14 +329,14 @@
     },
     "rattlebell__url": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-LQeak8m1s27hIKefP8TTnsqeHrmbSrlLilBX2jImLAw=",
+      "version": "0.1.1",
+      "integrity": "sha256-HYoUpRvr4+9jxZu9/61aB4OoIX9ykdpGTl9g2AjFmfs=",
       "dependencies": []
     },
     "rattlebell__websocket": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-SldLkuIvtbYSNdXKlhTqGz/k8Q+WEUsdM7Rn/AkSVcM=",
+      "version": "0.1.1",
+      "integrity": "sha256-5sN2G5rfrpXmczOS1jd/n/p4/icpEYBBGWRF3leKweo=",
       "dependencies": [
         "rattlebell__base64",
         "rattlebell__sha1"
@@ -358,16 +358,16 @@
     },
     "rattlebell__x25519": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-jtzpMvYmb4eCjnLr3/adADPjguzbv8X0Y1hb+4jZxrU=",
+      "version": "0.1.1",
+      "integrity": "sha256-ibCPry1taupmiulFjhPfx120AV+RdZ8mUgCZQjXJIZs=",
       "dependencies": [
         "rattlebell__modular"
       ]
     },
     "rattlebell__x509": {
       "source": "registry",
-      "version": "0.1.0",
-      "integrity": "sha256-G/o763Ye4TsCRERx/+PqQPLkm63dTooLwMS4nOvJ6jQ=",
+      "version": "0.1.1",
+      "integrity": "sha256-/+0sxYbEwBomTnpGnKmqy0Y/VUfdf4XmAMjnsZk7sOo=",
       "dependencies": [
         "rattlebell__datetime",
         "rattlebell__der",
@@ -379,8 +379,14 @@
     }
   },
   "toolchain": {
-    "rattle": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
-    "target": "x86_64-linux",
-    "integrity": "sha256-9S3dTIS9zMB+1hBepQjG5SikPk34H1w4z7Q9X0aIsJc="
+    "compiler": {
+      "distribution": "rattle-foundation",
+      "version": "0.1.0-preview.3",
+      "commit": "5e4eded2ac5599c3f13a62d70219694c4853e85e",
+      "target": "x86_64-linux"
+    },
+    "compilerIntegrity": "sha256-M1Jbpl23hklOGxNb0G1pN9/n0iJnJH5o9sCZgKZnbMU=",
+    "buildIntegrity": "sha256-fnhGNKbIJjRZFU0Ocksnf3gJs/UOMeDxN/AgBBqyFlM=",
+    "proofKitIntegrity": "sha256-XIwe7U7n2v59yVtO5bqxJGJlokNiXjmfonLadaJPjx0="
   }
 }

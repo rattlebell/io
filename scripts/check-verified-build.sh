@@ -1,32 +1,39 @@
 #!/usr/bin/env bash
 # The verified build of every package, each test program, and each example: bell check with the bell package.json pins,
-# the image that bell names for a check, its Bazel, and the toolchain each program pins. rattlebell.com checks a
-# published version in such an image too, but with the bell of the image, which may be older or newer: a pass here is no
-# promise that the platform accepts. The checkout is mounted read-only: the build runs on a copy inside the container,
-# with each rattlebell.lock as it stands. The arguments go to each bell check. Once the installs are through, the exit
-# status is the one of the first bell check that fails, which https://rattlebell.com/docs/checking explains under "Exit
-# status", or 0.
+# the compiler each program pins, and each rattlebell.lock as it stands. rattlebell.com proves a published version with
+# that compiler too, but below a program of its own and with the versions that are newest then: a pass here is no
+# promise that the platform accepts. The arguments go to each bell check. Each program gets its verdict, also behind one
+# that failed. The exit status is the one of the first program that failed, which https://rattlebell.com/docs/checking
+# explains under "Exit status", or 0; Ctrl-C ends the script with 130.
 set -eu
 . "$(dirname "$0")/common.sh"
 
 find_bell
-checker_image=$(read_image_of_bell BAZEL_CONTAINER_IMAGE)
+programs=$(list_programs)
 
-# TINI_KILL_PROCESS_GROUP makes the init of --init pass Ctrl-C on to bell below the shell, so it still reports what it
-# decided.
-docker run --rm --init --platform linux/amd64 --user checker --env HOME=/home/checker --env TINI_KILL_PROCESS_GROUP=1 \
-  --env BELL="/io/${bell#"$root/"}" --env PROGRAMS="$(list_programs)" \
-  --volume "$root:/io:ro" --workdir /home/checker --entrypoint sh "$checker_image" -euc '
-    mkdir project
-    # With no condition, so a checkout that lacks a folder, or that the container cannot read, fails here in place of
-    # passing with nothing checked.
-    cp -R /io/tests /io/packages /io/examples project/
-    # Without what an earlier build on the machine left behind, the copy starts as a fresh checkout does.
-    find project -name .rattlebell -prune -exec rm -rf {} +
-    for program in $PROGRAMS; do
-      cd "/home/checker/project/$program"
-      "$BELL" toolchain install --proof-kit --frozen-lockfile
-      "$BELL" install --frozen-lockfile
-      "$BELL" check "$@"
-    done
-  ' sh "$@"
+# bell takes Ctrl-C itself, reports what it decided, and exits as after a failure, so the next check would start.
+trap 'exit 130' INT
+
+# GNU time prints what a check took. macOS has another time, and some machines have none.
+if env time --quiet --format= true 2>/dev/null; then
+  run_measured() {
+    env time --quiet --format "check-verified-build.sh: $program: %e s, at most %M KB in one process" "$@"
+  }
+else
+  run_measured() { "$@"; }
+fi
+
+check_program() {
+  cd "$root/$program" && "$bell" install --frozen-lockfile && run_measured "$bell" check "$@"
+}
+
+first_failure=0
+for program in $programs; do
+  # Before the check, so the log names a program whose check takes the machine down.
+  echo "check-verified-build.sh: $program"
+  check_program "$@" || {
+    failure=$?
+    [ "$first_failure" -ne 0 ] || first_failure=$failure
+  }
+done
+exit "$first_failure"

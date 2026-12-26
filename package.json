@@ -8,6 +8,6 @@
     "check": "scripts/check.sh"
   },
   "devDependencies": {
-    "rattlebell": "0.8.0"
+    "rattlebell": "0.9.0"
   }
 }
