@@ -14,7 +14,7 @@ import {
   mergeLogArguments,
   parseMergeLog,
 } from './changelog.mjs';
-import { runGit, withTestRepository } from './test-repository.mjs';
+import { runGit, withTestRepository } from '../test-repository.mjs';
 
 // A merge commit as git prints it with mergeLogArguments: the subject, the body from the next line on, and a NUL.
 const buildMergeCommit = (subject, bodyLines) =>

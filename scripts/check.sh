@@ -20,6 +20,10 @@ finish() {
 }
 trap finish EXIT
 
+# What a test program runs in on a machine that cannot run it. The compiler links it statically, so it needs nothing of
+# the image, which holds no shell and no library.
+runner_image=gcr.io/distroless/static-debian13@sha256:7f8dc7b7524fd10b4b855490a1837aacb4fb0be153f80e181c56902210f6a94f
+
 # Fails unless the manifest of the folder $1 depends on packages/$2 by the path $3.
 require_dependency() {
   node -e '
@@ -35,10 +39,6 @@ node --test "$root/scripts/**/*.test.mjs"
 
 step="find bell"
 find_bell
-
-step="read the image bell builds in"
-# The distroless image a test program runs in on a machine that cannot run it.
-runner_image=$(read_image_of_bell COMPILER_CONTAINER_IMAGE)
 
 for dir in "$root"/packages/*/; do
   name=$(basename "$dir")
@@ -90,7 +90,10 @@ for dir in "$root"/packages/*/; do
   (cd "$dir" && "$bell" publish --dry-run)
 done
 
-for program in $(list_programs); do
+step="list the programs"
+programs=$(list_programs)
+
+for program in $programs; do
   dir=$root/$program
   step="hold $program to the toolchain of tests"
   node -e '
@@ -99,8 +102,6 @@ for program in $(list_programs); do
   ' "$dir/rattlebell.json" "$root/tests/rattlebell.json" ||
     fail "$program/rattlebell.json pins another toolchain than tests/rattlebell.json"
   cd "$dir"
-  step="bell toolchain install in $program"
-  "$bell" toolchain install
   step="bell install in $program"
   "$bell" install
   step="bell build in $program"

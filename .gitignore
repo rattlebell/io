@@ -1,3 +1,5 @@
 node_modules/
 .rattlebell/
+# Each bell install writes it, for the language server of an editor alone, with paths into .rattlebell/.
+Rattle.json
 *.tgz

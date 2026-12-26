@@ -15,8 +15,8 @@ use rattlebell__postgres_async::{
     AdvisoryLock, Connection, CopyIn, CopyOut, Database, Pool, PooledConnection, RowStream, Subscription, Transaction,
 };
 
-/// A program may keep each of these in a struct of its own. The verified build refuses this one where one of the types
-/// rests on an impl whose methods give futures.
+/// A program may keep each of these in a struct of its own. For the verified build this one makes the program
+/// uncheckable where one of the types rests on an impl whose methods give futures.
 #[allow(dead_code)]
 struct Kept<'a> {
     database: Database,

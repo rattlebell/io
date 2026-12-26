@@ -1,10 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { cp, mkdir, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { withTestRepository } from './release/test-repository.mjs';
+import { buildInstalledBell, runTestScript } from './test-repository.mjs';
 
 const buildManifest = (packagePath) =>
 {
@@ -19,11 +16,8 @@ const testProgramFiles = {
 // A checkout with the package hex, a library that awaits its calls, and no tests of it. Its bell refuses each command,
 // so check.sh ends at the latest where it checks the package as a publish would, which is behind the search for both.
 const packageFiles = {
+  ...buildInstalledBell('#!/bin/sh\nexit 1\n'),
   'scripts/none.test.mjs': '',
-  'package.json': '{"devDependencies":{"rattlebell":"1.1.0"}}',
-  'node_modules/.bin/bell': '#!/bin/sh\nexit 1\n',
-  'node_modules/rattlebell/package.json': '{"version":"1.1.0"}',
-  'node_modules/rattlebell/dist/bell.mjs': '    COMPILER_CONTAINER_IMAGE = "registry.example/runner@sha256:0";\n',
   LICENSE: '',
   'proofs/Lib.antt': '',
   'packages/hex/LICENSE': '',
@@ -37,25 +31,12 @@ const packageFiles = {
 
 const runCheck = async (caseFiles) =>
 {
-  let errorOutput = '';
-
-  await withTestRepository(async (repositoryFolder) =>
-  {
-    for (const [path, content] of Object.entries({ ...packageFiles, ...caseFiles }))
-    {
-      await mkdir(dirname(join(repositoryFolder, path)), { recursive: true });
-      await writeFile(join(repositoryFolder, path), content, { mode: 0o755 });
-    }
-
-    for (const name of ['check.sh', 'common.sh'])
-    {
-      await cp(join(import.meta.dirname, name), join(repositoryFolder, 'scripts', name));
-    }
-
-    errorOutput = spawnSync('scripts/check.sh', { cwd: repositoryFolder, encoding: 'utf8' }).stderr;
+  const { stderr } = await runTestScript({
+    files: { ...packageFiles, ...caseFiles },
+    command: ['scripts/check.sh'],
   });
 
-  return errorOutput;
+  return stderr;
 };
 
 describe('check.sh', () =>
@@ -128,14 +109,6 @@ describe('check.sh', () =>
     const errorOutput = await runCheck({ ...testProgramFiles, 'tests/callers/library/rattlebell.json': '{}' });
 
     assert.match(errorOutput, /packages\/hex: tests\/callers\/library\/rattlebell\.json has no dependency/u);
-  });
-
-  it('refuses a bell that names no image', async () =>
-  {
-    const errorOutput = await runCheck({ 'node_modules/rattlebell/dist/bell.mjs': '' });
-
-    assert.match(errorOutput, /the installed bell names no COMPILER_CONTAINER_IMAGE/u);
-    assert.match(errorOutput, /step "read the image bell builds in" failed/u);
   });
 
   it('refuses a bell of another version than package.json pins', async () =>

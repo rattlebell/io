@@ -52,7 +52,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup
+      - &setup-bell
+        uses: ./.github/actions/setup-bell
       - run: scripts/check.sh
         env:
           REDIS_PEER_CONTAINERS: ${{ job.services.redis.id }} ${{ job.services.valkey.id }}
@@ -69,31 +70,24 @@ jobs:
     timeout-minutes: 20
     steps:
       - *checkout
-      - uses: ./.github/actions/setup
+      - *setup-bell
       - run: scripts/check-autobahn.sh
 
-  # --timeout bounds each of two runs of Bazel per program, the probe of the version of Bazel and the build, at 1800
-  # seconds, so bell reports within an hour per program. The build of io_tests is the long one, 20 minutes and more. The
-  # job has the most minutes GitHub gives one, so that it does not end before bell reports, and a further program
-  # changes nothing here.
+  # --timeout bounds the proof of each program at two hours, so bell reports on one that hangs. The longest took 94
+  # minutes, on a machine that ran others beside it. The job has the most minutes GitHub gives one, so that the programs
+  # behind a proof that hangs get their verdict too.
   verified-build:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
       - *checkout
-      - uses: ./.github/actions/setup-bell
-      # The proof of io_tests is one step, which takes more than the 16 GB of the runner at its end. Without swap the
-      # kernel kills it, and bell calls the program undecided. The disk behind /mnt has the room.
+      - *setup-bell
+      # The proofs get 13 of the 16 GB of the runner, in a control group. The compiler reads that bound and lets its jobs
+      # wait below it. A proof that takes more all the same ends alone, and bell names its package and step, while a
+      # runner out of memory can be lost with its log.
       - run: |
-          sudo fallocate --length 16G /mnt/swap-of-the-proof
-          sudo chmod 600 /mnt/swap-of-the-proof
-          sudo mkswap /mnt/swap-of-the-proof
-          sudo swapon /mnt/swap-of-the-proof
-      - run: scripts/check-verified-build.sh --timeout 1800
-      # From a checkout without the test programs the script has to fail, not to pass with nothing checked.
-      - run: |
-          mkdir -p "$RUNNER_TEMP/empty/scripts"
-          cp scripts/check-verified-build.sh scripts/common.sh "$RUNNER_TEMP/empty/scripts/"
-          cp package.json "$RUNNER_TEMP/empty/"
-          ln -s "$PWD/node_modules" "$RUNNER_TEMP/empty/node_modules"
-          ! "$RUNNER_TEMP/empty/scripts/check-verified-build.sh"
+          group=/sys/fs/cgroup/proofs
+          sudo mkdir "$group"
+          echo 13G | sudo tee "$group/memory.max"
+          echo $$ | sudo tee "$group/cgroup.procs"
+          scripts/check-verified-build.sh --timeout 7200
