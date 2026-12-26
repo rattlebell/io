@@ -61,6 +61,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/check-autobahn.sh`       | holds `websocket_async` against the Autobahn test suite, the same on a machine and in CI  |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI    |
 | `scripts/common.sh`, `peer.sh`    | what the scripts beside them share                                                        |
+| `scripts/test-repository.mjs`     | what the tests of the scripts share                                                       |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
 | `package.json`                    | pins the bell that builds, tests, proves, and publishes, on every machine and in CI       |
 | `.tool-versions`                  | pins Node.js and pnpm                                                                     |
@@ -72,9 +73,10 @@ example. The install moves each package of the registry to a version that is pro
 
 ## Checking it on your machine
 
-You need Node.js and pnpm in the versions of `.tool-versions`. On x86-64 Linux the compiler and the test programs run on
-the machine itself, and the compiler needs a processor with AVX2 and Python 3.11 or newer. On another machine, such as a
-Mac, both run in Docker. bell fetches the compiler that the lock names with the first build.
+You need Node.js and pnpm in the versions of `.tool-versions`. On x86-64 Linux, whose processor needs AVX2, the compiler
+and the test programs run on the machine itself, the compiler in Docker where `python3` is missing or older than 3.11.
+On another machine, such as a Mac, both run in Docker. bell fetches the compiler that the lock names with the first
+build.
 
 ```sh
 pnpm install --frozen-lockfile

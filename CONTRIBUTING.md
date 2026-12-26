@@ -14,9 +14,9 @@ repository and the README of its Rust dialect (`tests/dialect/README.md`) explai
 
    **Differs:** a function that does IO, or calls one that does, is marked `#[unconfined]`, and no other is. The plain
    root keeps the rest of the crate confined, so the compiler itself holds a module without the mark to no IO. Every
-   function of `beasync` counts as IO, a clone of a `Handle` too. The verified build also counts a function that names a
-   type which holds a TLS stream or a `Handle`, though it does no IO, such as a method of `Session` in `mysql_async`
-   that takes `&mut self` and only sets a field. Where it asks for the mark, such a function has it.
+   function of `beasync` counts as IO, a clone of a `Handle` too. The verified build also counts a function that rests on
+   an impl of `Socket` whose methods do IO, though it calls none of them, such as `check_link` of `Session` in
+   `mysql_async`, which only asks its `Link<MaybeTls<S>>` for a flag. Where it asks for the mark, such a function has it.
 
    **Differs:** a trait here has methods that wait. Rattle makes a provided method final that is `async` or gives an
    `impl` type, so one that an implementer may have to override gives a boxed future, as `Socket::flush` of `net_async`
@@ -101,9 +101,6 @@ and uncheckable where the proofs do not support a part of the language yet. The 
 then, which says nothing about them. Whoever raises one of the two pins probes the forms again. Where an entry says that
 a small case passes, the form failed in the package it names, and what else it takes to fail is not known:
 
-- **A `const` array to which an `async fn` takes a reference**, seen in the tests of `redis_async`, while a small case
-  passes. The log shows the fault as "the codegen interfaces don't describe" a generated name. Make the array a slice,
-  such as `const ROWS: &[Row] = &[…]`.
 - **An `async` block or a closure of a package that a generic `async fn` takes**, be it `timeout` or `race` of `beasync`
   or one of the package, where the future of a public call holds it. The package passes, and so does a program that
   awaits the call, but no library that does: the log says "the MIR of" that library "fails its type check". So hand over
@@ -116,9 +113,9 @@ a small case passes, the form failed in the package it names, and what else it t
   private generic `async fn` of `beasync` takes. So a package that needs sockets is generic over the traits of
   `net_async`, whose macros implement them in the program of the caller.
 - **A closure that has to be `'static` in a function with a type parameter that need not be**, also where the closure
-  holds no value of that type, seen in `websocket_async`, while a small case passes. The log says "a generic type may
-  not live long enough". Make the closure in a function of its own without that parameter, as `upgrade` beside `accept`
-  there does.
+  holds no value of that type, seen in `websocket_async`, while a small case passes. The log says "no proof can be
+  generated yet for a closure or a future that outlives a borrow in its type". Make the closure in a function of its
+  own without that parameter, as `upgrade` beside `accept` there does.
 - **A function with an `impl Future` in what it returns and type parameters behind two traits**, seen in
   `websocket_async` with `Socket` as one of them, while a small case passes. The log says "expected type" and a
   generated name that ends in `ByLifetimes`. Return a struct with an `async` method in its place, as the `Driver` there.

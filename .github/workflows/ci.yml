@@ -73,13 +73,20 @@ jobs:
       - *setup-bell
       - run: scripts/check-autobahn.sh
 
-  # --timeout bounds the proof of each program at 1800 seconds, so bell reports on one that hangs. The job has the most
-  # minutes GitHub gives one, so that it does not end before bell reports on the last, and a further program changes
-  # nothing here.
+  # --timeout bounds the proof of each program at an hour, so bell reports on one that hangs. The job has the most
+  # minutes GitHub gives one, so a proof that hangs takes no verdict from the programs behind it.
   verified-build:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
       - *checkout
       - *setup-bell
-      - run: scripts/check-verified-build.sh --timeout 1800
+      # The proofs get 13 of the 16 GB of the runner, in a control group. The compiler reads that bound and lets its jobs
+      # wait below it. A proof that takes more all the same ends alone, and bell names its package and step, while a
+      # runner out of memory can be lost with its log.
+      - run: |
+          group=/sys/fs/cgroup/proofs
+          sudo mkdir "$group"
+          echo 13G | sudo tee "$group/memory.max"
+          echo $$ | sudo tee "$group/cgroup.procs"
+          scripts/check-verified-build.sh --timeout 3600
