@@ -1,8 +1,8 @@
 name: CI
 
 # A pull request from a fork runs this with a read-only token and no secret. Keep it so: no pull_request_target, no
-# secret, and every action pinned by its commit SHA, also in .github/actions. publish.yml calls it as its first job, so
-# the check has one home.
+# secret, and every action pinned by its commit SHA, also in .github/actions. publish.yml takes the verdict of its run
+# on main for the commit of a tag, and calls it where there is none, so the check has one home.
 on:
   pull_request:
   push:
@@ -11,6 +11,12 @@ on:
 
 permissions:
   contents: read
+
+# A push to a pull request cancels the run of its commit before. A run of main or of a tag has a group of its own, the
+# id of the run, so nothing cancels it.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   check:
