@@ -9,15 +9,15 @@ from Rattle.core.specs.Numbers.Radix use AreDigits, IsNumeral, IsRadix, ParsesNa
 from Rattle.core.specs.Text.Char use to_ascii_lowercase
 from Rattle.core.specs.Text.Str use SameButCase, in_lowercase, is_utf8
 from Rattle.core.specs.Traits.Cmp use text_eq
-from Rattle.rattlebell__http_async.specs.Lemmas.Lists use all_ascii
+from Rattle.rattlebell__http_async.specs.Lemmas.Lists use all_ascii, all_joined
 from Rattle.rattlebell__http_async.specs.Syntax use
     is_blank, is_digit, largest_number, number, pieces, same_name, trimmed, without_blank_end, without_blank_start
 from RattleGenerated.Prelude use Err, Ok, Result
 from RattleLanguage.Options use all
 from native.Bool use eqb
-from native.List use drop, drop-drop, drop-take, drop_left, get_elem?, length, length-map, take, take_left
+from native.List use drop, drop-drop, drop-take, drop_left, get_elem?, length, length-map, lengths, take, take_left
 from std.Bool use Bool, false, not, true
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌↔◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
@@ -109,23 +109,37 @@ pub last_stays : (front : List ℕ) (last : ℕ) → is_blank last ≡ false
     → without_blank_end (front ++ [ last ]) ≡ front ++ [ last ]
 last_stays front last blank = end_stays front last [] (grind only blank)
 
-all_after_start : (test : ℕ → Bool) (text : List ℕ) → all test text ≡ true → all test (without_blank_start text) ≡ true
-all_after_start test [] _ = refl
-all_after_start test (x ∷ rest) are = by_bool (is_blank x)
-    (λ blank. grind only (blank, are, all_after_start test rest))
-    (λ blank. grind only (blank, are))
+start_within : (text : List ℕ) → (front : List ℕ) × (text ≡ front ++ without_blank_start text)
+start_within [] = ([], refl)
+start_within (x ∷ rest) = by_bool (is_blank x)
+    (λ blank. let (front, is) = start_within rest in (x ∷ front, grind only (blank, is)))
+    (λ blank. ([], grind only blank))
 
-all_before_end : (test : ℕ → Bool) (text : List ℕ) → all test text ≡ true → all test (without_blank_end text) ≡ true
-all_before_end test [] _ = refl
-all_before_end test (x ∷ rest) are = by_rest (without_blank_end rest) refl (all_before_end test rest (grind only are))
+end_within : (text : List ℕ) → (back : List ℕ) × (text ≡ without_blank_end text ++ back)
+end_within [] = ([], refl)
+end_within (x ∷ rest) = by_rest (without_blank_end rest) refl (end_within rest)
   where
-  by_rest : (left : List ℕ) → without_blank_end rest ≡ left → all test (without_blank_end rest) ≡ true
-      → all test (without_blank_end (x ∷ rest)) ≡ true
-  by_rest [] is _ = by_bool (is_blank x) (λ blank. grind only (is, blank)) (λ blank. grind only (is, blank, are))
-  by_rest (y ∷ left) is left_are = grind only (is, are, left_are)
+  by_rest : (left : List ℕ) → without_blank_end rest ≡ left → (back : List ℕ) × (rest ≡ without_blank_end rest ++ back)
+      → (back : List ℕ) × (x ∷ rest ≡ without_blank_end (x ∷ rest) ++ back)
+  by_rest [] left_is _ = by_bool (is_blank x)
+      (λ blank. (x ∷ rest, grind only (left_is, blank)))
+      (λ blank. (rest, grind only (left_is, blank)))
+  by_rest (y ∷ left) left_is (back, is) = (back, grind only (left_is, is))
+
+-- What is trimmed stands in the text, with something before it and something behind it.
+trimmed_within : (text : List ℕ) → (front back : List ℕ) × (text ≡ front ++ trimmed text ++ back)
+trimmed_within text =
+    let (front, is) = start_within text in
+    let (back, is') = end_within (without_blank_start text) in
+    (front, back, grind only (is, is', append_assoc front (trimmed text) back))
 
 pub all_trimmed : (test : ℕ → Bool) (text : List ℕ) → all test text ≡ true → all test (trimmed text) ≡ true
-all_trimmed test text are = all_before_end test (without_blank_start text) (all_after_start test text are)
+all_trimmed test text are =
+    let (front, back, is) = trimmed_within text in
+    grind only (are, is, all_joined test (front ++ trimmed text) back, all_joined test front (trimmed text))
+
+pub trimmed_shorter : (text : List ℕ) → length (trimmed text) ≤ length text
+trimmed_shorter text = let (front, back, is) = trimmed_within text in grind (is, lengths)
 
 -- ---- The parts between the commas
 
@@ -155,24 +169,6 @@ cut_at_comma start text piece rest is =
         ∙ ap (drop (length piece + 1)) is ∙ sym (drop-drop 1 (length piece) (piece ++ 0x2c ∷ rest))
         ∙ ap (drop 1) behind
     )
-
--- ---- What a text comes to at most
-
-start_shorter : (text : List ℕ) → length (without_blank_start text) ≤ length text
-start_shorter [] = omega
-start_shorter (x ∷ rest) = by_bool (is_blank x) (λ is. grind (is, start_shorter rest)) (λ is. grind (is))
-
-end_shorter : (text : List ℕ) → length (without_blank_end text) ≤ length text
-end_shorter [] = omega
-end_shorter (x ∷ rest) = by_rest (without_blank_end rest) refl (end_shorter rest)
-  where
-  by_rest : (kept : List ℕ) → without_blank_end rest ≡ kept → length (without_blank_end rest) ≤ length rest
-      → length (without_blank_end (x ∷ rest)) ≤ length (x ∷ rest)
-  by_rest [] is _ = by_bool (is_blank x) (λ blank. grind (is, blank)) (λ blank. grind (is, blank))
-  by_rest (y ∷ kept) is shorter = grind (is, shorter)
-
-pub trimmed_shorter : (text : List ℕ) → length (trimmed text) ≤ length text
-trimmed_shorter text = grind (start_shorter text, end_shorter (without_blank_start text))
 
 -- ---- A number in digits
 
