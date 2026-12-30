@@ -170,9 +170,10 @@ nor the variables of libpq, nor its password file.
   byte, and gives `Empty`, `TooLong`, or `ZeroByte` for any other. `Channel::as_str` gives such a name back.
   `Channel::listen_statement` is `LISTEN` and the name in quotes, each quote of its own doubled. By the law
   `name_read_back` the server reads that back as the name, up to the last quote, so nothing of a name is taken as SQL.
-- **The pause of a subscription doubles up to 30 seconds.** After the first failure in a row it is at most 100
-  milliseconds, and at least half of the most. A connection that stood for 30 seconds starts the count anew. The other
-  methods of `listening::Listening` are exact too, such as that a silent server is asked once and then given up.
+- **The pause of a subscription doubles up to 30 seconds.** The longest one is 100 milliseconds after the first failure
+  in a row and doubles with each further one, up to 30 seconds. Each pause lies between half of its longest and its
+  longest. A connection that stood for 30 seconds starts the count anew. The other methods of `listening::Listening` are
+  exact too, such as that a silent server is asked once and then given up.
 - `TransactionOptions::begin_statement` names the isolation level and `READ ONLY` where the options ask for them, and
   nothing else.
 - `Session::mark_sent` takes as many bytes from the front of `Session::unsent` as the socket took, or all of them where

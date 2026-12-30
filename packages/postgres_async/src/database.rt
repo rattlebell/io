@@ -129,13 +129,13 @@ impl Database {
         })?;
         let address = socket.address;
         let is_plain_enough = matches!(config.tls_mode.second_way(Way::Tls, &OpenError::NoTls), Some(Way::Plain));
-        Ok((self.enter(way, socket, is_plain_enough).await?, address))
+        Ok((self.secure_for(way, socket, is_plain_enough).await?, address))
     }
 
-    /// Takes `way` over `socket`, on which nothing was said yet. Where the server has no TLS, the socket stays plain if
-    /// `is_plain_enough`.
+    /// Secures `socket`, on which nothing was said yet, as `way` asks: for `Way::Tls` by the request for TLS and the
+    /// handshake, for `Way::Plain` not at all. Where the server has no TLS, it stays plain if `is_plain_enough`.
     #[unconfined]
-    async fn enter(&self, way: Way, socket: Dialed, is_plain_enough: bool) -> Result<MaybeTls<Dialed>, OpenError>
+    async fn secure_for(&self, way: Way, socket: Dialed, is_plain_enough: bool) -> Result<MaybeTls<Dialed>, OpenError>
         ensures { (made : _) → result ≡ Ok made → is_plain_enough ≡ false → specs.connecting.Goes way made }
     {
         match way {
@@ -154,7 +154,7 @@ impl Database {
             .await
             .map_err(|failures| OpenError::Unreachable(ConnectError::Refused(failures)))?;
         let way = self.config().tls_mode.cancel_way(request.is_encrypted);
-        self.hand_in(request, self.enter(way, socket, false).await?).await
+        self.hand_in(request, self.secure_for(way, socket, false).await?).await
     }
 
     /// Writes `request`, which holds the key of its session, over a socket that goes the way of such a request.

@@ -28,6 +28,7 @@ impl Channel {
         if name.len() > NAME_MAX {
             return Err(ChannelError::TooLong);
         }
+        // Over the bytes, which the contract speaks of. `contains` states where a character begins.
         if name.as_bytes().iter().any(|byte| *byte == 0) {
             return Err(ChannelError::ZeroByte);
         }
@@ -50,6 +51,7 @@ impl Channel {
         ensures { result ≡ specs.channel.listen self.now.name }
     {
         let mut statement = String::from("LISTEN \"");
+        // A loop, since `replace` does not state the exact text it gives.
         for character in self.name.chars() {
             if character == '"' {
                 statement.push('"');
