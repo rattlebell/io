@@ -5,8 +5,8 @@ from Rattle.core.specs.Sequences.Slice.Nested use flattened
 from Rattle.rattlebell__http_async.specs.Chunked use
     ChunkedRead, most_digits, most_extensions, new_chunked, read_chunked
 from Rattle.rattlebell__http_async.specs.Head use is_untouched, new_head, read_head
-from Rattle.rattlebell__http_async.specs.Lines use Read, after_read, data_of, gives, refuses, unread, waits
 from Rattle.rattlebell__http_async.specs.Message use no_headers
+from Rattle.rattlebell__http_async.specs.Reading use Read, after_read, data_of, gives, refuses, unread, waits
 from Rattle.rattlebell__http_async.specs.Syntax use is_empty
 from Rattle.rattlebell__http_async.types use
     Broken, Chunked, NeedMore, Sized, protocol-chunked-ChunkedPart, protocol-decoder-Decoder, protocol-decoder-Event,
@@ -77,7 +77,7 @@ next_of it = heard it.limits (read_event it.limits it.state it.unread)
 
 -- ---- Any run of calls, as the laws tell of it
 
--- A call of `feed` with these bytes, or one of `next`.
+-- What a caller does with a decoder: it hands over the next bytes, or it asks what comes next.
 pub data Call : Type 0 where
   feeds : (bytes : List ℕ) → Call
   asks : Call
@@ -85,7 +85,7 @@ pub data Call : Type 0 where
 abbrev pub Answer : Type 0
 Answer = Result protocol-decoder-Event protocol-fault-Fault
 
--- What the calls of `next` answer, and what the decoder holds after all calls.
+-- What the decoder answers each time it is asked, and what it holds after all calls.
 abbrev pub run : (calls : List Call) → Held → List Answer × Held
 run [] it = ([], it)
 run (feeds bytes ∷ calls) it = run calls (fed it bytes)
@@ -99,11 +99,11 @@ bytes_fed [] = []
 bytes_fed (feeds bytes ∷ calls) = bytes ++ bytes_fed calls
 bytes_fed (asks ∷ calls) = bytes_fed calls
 
--- The bytes that the next call of `next` takes from the front of those that are unread.
+-- The bytes that the decoder takes from the front of those that are unread, once it is asked.
 abbrev pub next_taken : Held → List ℕ
 next_taken it = take (length it.unread - length (next_of it).1.unread) it.unread
 
--- The bytes that each call of `next` takes, one after another.
+-- The bytes that it takes each time it is asked, one after another.
 abbrev pub bytes_taken : (calls : List Call) → Held → List ℕ
 bytes_taken [] it = []
 bytes_taken (feeds bytes ∷ calls) it = bytes_taken calls (fed it bytes)
@@ -120,11 +120,11 @@ told_by (Err _) = []
 abbrev pub told : List Answer → List protocol-decoder-Event
 told answers = flattened (map told_by answers)
 
--- Another call of `next` changes nothing: the decoder asks for more bytes, or it has refused them for good.
+-- Asked once more, the decoder changes nothing: it waits for more bytes, or it has refused them for good.
 abbrev pub IsSettled : Held → Type 0
 IsSettled it = (next_of it).1 ≡ it
 
--- The most bytes that are unread where the decoder asks for more: one line and its carriage return. No setting holds
+-- The most bytes that are unread where the decoder waits for more: one line and its carriage return. No setting holds
 -- the line of a chunk size with its extensions.
 abbrev pub most_unread : protocol-limits-Limits → ℕ
 most_unread limits = max (max limits.request_line limits.headers) (most_digits + most_extensions) + 1

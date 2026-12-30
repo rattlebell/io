@@ -12,7 +12,8 @@ from Rattle.rattlebell__http_async.specs.Lemmas.Framing use HasOneLength
 from Rattle.rattlebell__http_async.specs.Lemmas.Head use
     HeadFits, PartialFits, head_due, head_grows, head_sound
 from Rattle.rattlebell__http_async.specs.Lemmas.Reading use Sound, grown, leaves_all, sound_after
-from Rattle.rattlebell__http_async.specs.Lines use HeadersFit, Read, after_read, gives, refuses, waits
+from Rattle.rattlebell__http_async.specs.Reading use Read, after_read, gives, refuses, waits
+from Rattle.rattlebell__http_async.specs.Section use HeadersFit
 from Rattle.rattlebell__http_async.types use
     Broken, NeedMore, SizeLine, Trailers, message-headers-Headers, message-request-Version,
     protocol-chunked-ChunkedPart, protocol-chunked-ChunkedBody, protocol-chunked-Phase, protocol-decoder-Event,

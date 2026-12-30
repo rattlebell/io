@@ -10,8 +10,9 @@ from Rattle.rattlebell__http_async.specs.Lemmas.Decoder use
 from Rattle.rattlebell__http_async.specs.Lemmas.Framing use HasOneLength
 from Rattle.rattlebell__http_async.specs.Lemmas.Head use HeadFits
 from Rattle.rattlebell__http_async.specs.Lemmas.Reading use Leaves, Sound, grown, leaves_shorter
-from Rattle.rattlebell__http_async.specs.Lines use HeadersFit, gives, refuses, waits
 from Rattle.rattlebell__http_async.specs.Message use no_headers
+from Rattle.rattlebell__http_async.specs.Reading use gives, refuses, waits
+from Rattle.rattlebell__http_async.specs.Section use HeadersFit
 from Rattle.rattlebell__http_async.types use
     Broken, NeedMore, protocol-decoder-Event, protocol-decoder-State, protocol-framing-Head, protocol-limits-Limits
 from RattleGenerated.Prelude use Err, Ok, ⊤

@@ -80,8 +80,8 @@ impl Decoder {
     #[total]
     fn read_event(&mut self) -> Result<Option<Event>, Fault>
         ensures reads {
-            specs.lines.as_read result self.new.state (specs.lines.unread self.new.buffer)
-              ≡ specs.decoder.read_event self.old.limits self.old.state (specs.lines.unread self.old.buffer)
+            specs.reading.as_read result self.new.state (specs.reading.unread self.new.buffer)
+              ≡ specs.decoder.read_event self.old.limits self.old.state (specs.reading.unread self.old.buffer)
         }
         ensures keeps { self.new.limits ≡ self.old.limits }
     {

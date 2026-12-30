@@ -23,7 +23,7 @@ pub(super) struct Section {
 impl Section {
     #[total]
     pub(super) fn new(limits: &Limits) -> Section
-        ensures { result ≡ specs.lines.new_section limits.now.headers limits.now.header_count }
+        ensures { result ≡ specs.section.new_section limits.now.headers limits.now.header_count }
     {
         Section { headers: Headers::new(), bytes_left: limits.headers, fields_left: limits.header_count }
     }
@@ -32,8 +32,8 @@ impl Section {
     #[total]
     pub(super) fn read(&mut self, buffer: &mut Buffer) -> Result<Option<Headers>, Fault>
         ensures {
-            specs.lines.as_read result self.new (specs.lines.unread buffer.new)
-              ≡ specs.lines.read_section self.old (specs.lines.unread buffer.old)
+            specs.reading.as_read result self.new (specs.reading.unread buffer.new)
+              ≡ specs.section.read_section self.old (specs.reading.unread buffer.old)
         }
     {
         loop {

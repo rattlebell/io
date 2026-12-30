@@ -1,13 +1,13 @@
--- The head of a request, RFC 9112, sections 2 and 3: its request line, and its headers behind it. Only the contracts of
--- private functions write these words, so they can change with them.
+-- The head of a request, RFC 9112, sections 2 and 3: its request line, and its headers behind it.
 
 from Prim.Native.Nat use ℕ
 from Rattle.core.specs.Text.Str use is_utf8
 from Rattle.core.specs.Traits.Cmp use text_eq
 from Rattle.rattlebell__http_async.specs.Framing use head_of
-from Rattle.rattlebell__http_async.specs.Lines use
-    Read, after_read, gives, line_of, new_section, read_section, refuses
+from Rattle.rattlebell__http_async.specs.Lines use line_of
 from Rattle.rattlebell__http_async.specs.Message use method_of
+from Rattle.rattlebell__http_async.specs.Reading use Read, after_read, gives, refuses
+from Rattle.rattlebell__http_async.specs.Section use new_section, read_section
 from Rattle.rattlebell__http_async.specs.Syntax use cut_at, is_byte, is_digit, is_empty
 from Rattle.rattlebell__http_async.specs.Target use authority_of, target_of
 from Rattle.rattlebell__http_async.types use

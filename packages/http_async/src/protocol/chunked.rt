@@ -26,7 +26,7 @@ pub(super) struct ChunkedBody {
     /// The bytes of extensions that may still come.
     extensions_left: usize,
     trailers: Section,
-    ghost is_bounded: { extensions_left ≤ 16384 },
+    ghost is_bounded: { extensions_left ≤ specs.chunked.most_extensions },
 }
 
 /// The part of the body that comes next.
@@ -63,8 +63,8 @@ impl ChunkedBody {
     #[total]
     pub(super) fn read(&mut self, buffer: &mut Buffer) -> Result<Option<ChunkedPart>, Fault>
         ensures {
-            specs.lines.as_read result self.new (specs.lines.unread buffer.new)
-              ≡ specs.chunked.read_chunked self.old (specs.lines.unread buffer.old)
+            specs.reading.as_read result self.new (specs.reading.unread buffer.new)
+              ≡ specs.chunked.read_chunked self.old (specs.reading.unread buffer.old)
         }
     {
         loop {

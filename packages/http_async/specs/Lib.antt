@@ -21,6 +21,10 @@ pub mod Message
 pub use Rattle.rattlebell__http_async.specs.Message as message
 pub mod Pace
 pub use Rattle.rattlebell__http_async.specs.Pace as pace
+pub mod Reading
+pub use Rattle.rattlebell__http_async.specs.Reading as reading
+pub mod Section
+pub use Rattle.rattlebell__http_async.specs.Section as section
 pub mod Syntax
 pub use Rattle.rattlebell__http_async.specs.Syntax as syntax
 pub mod Target
