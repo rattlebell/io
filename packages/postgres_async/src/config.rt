@@ -177,6 +177,12 @@ impl TlsMode {
             _ => None,
         }
     }
+
+    /// The way of a request to cancel, where `is_encrypted` says whether TLS protects the connection it is for. The
+    /// request is protected as well as that connection, and as the mode requires.
+    pub(crate) fn cancel_way(self, is_encrypted: bool) -> Way {
+        if is_encrypted || matches!(self, TlsMode::Require) { Way::Tls } else { Way::Plain }
+    }
 }
 
 /// What to tell where both ways failed: the failure of the second one, such as a wrong password. Where the server took
