@@ -119,6 +119,8 @@ struct Attributes<'a> {
     expires: Option<DateTime>,
 }
 
+// A contract sees `max_age` and `expires` as one expiry, since each asks only whether a header names a life at all.
+// Which of the two counts, `read_cookie` decides, and no contract states it.
 impl<'a> Model for Attributes<'a> {
     ghost Value = { specs.reading.Timed };
     ghost Attributes = {
@@ -195,7 +197,9 @@ fn domain_of(place: &Place<'_>, attribute: Option<&[u8]>) -> Option<(String, boo
     ensures { result ≡ specs.reading.domain_for place.now.host (specs.map (λ it. it.now) attribute) }
 {
     let domain = std::str::from_utf8(named_domain(attribute)).ok()?.to_ascii_lowercase();
-    // A name such as `localhost` may set a cookie for itself, and none for all below it.
+    // A name such as `localhost` may set a cookie for itself, and none for all below it. An address such as `[::1]`
+    // has no dot either, but a `Domain` that names it gives a cookie that is not host-only, as one that names `a.test`
+    // does. So `__Host-` refuses that cookie, and it replaces none that came without a `Domain`.
     let is_top = is_single_label(&domain) && !is_address(&domain);
     if domain.is_empty() || (is_top && domain.eq(&place.host)) {
         return Some((place.host.clone(), true));

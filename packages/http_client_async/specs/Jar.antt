@@ -149,8 +149,8 @@ abbrev pub longest_path_first : Cookie → Cookie → Ordering
 longest_path_first one other = nat_cmp (length other.path) (length one.path)
 
 -- What goes to `to`, in the order of the creation.
-abbrev pub going : Place → List Kept → List Cookie
-going to kept = map (λ held. held.cookie) (passing (λ held. goes_to to held.cookie) kept)
+abbrev pub going_as_created : Place → List Kept → List Cookie
+going_as_created to kept = map (λ held. held.cookie) (passing (λ held. goes_to to held.cookie) kept)
 
 abbrev pub named_values : List Cookie → List (List ℕ × List ℕ)
 named_values = map λ it. (it.name, it.value)
@@ -172,7 +172,7 @@ Sends url now old new header = elim (place url) [
       let uses = next_use old.uses in
       (new ≡ jar (touched to uses (live now old).kept) uses)
         × (ordered : List Cookie) × (header ≡ header_of ordered)
-        × IsOrdered (going to (live now old).kept) ordered
+        × IsOrdered (going_as_created to (live now old).kept) ordered
 ]
 
 -- Only the contracts of private functions write the rest, so it may change with those functions.

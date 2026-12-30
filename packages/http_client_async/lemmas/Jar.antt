@@ -7,7 +7,7 @@ from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
 from Rattle.rattlebell__datetime.specs.Instant use DateTime
 from Rattle.rattlebell__http_client_async.specs.Domain use Place, domain_matches, path_matches
 from Rattle.rattlebell__http_client_async.specs.Jar use
-    IsOrdered, Jar, Kept, Takes, going, goes_to, is_same_cookie, jar, live, overlays
+    IsOrdered, Jar, Kept, Takes, goes_to, going_as_created, is_same_cookie, jar, live, overlays
 from Rattle.rattlebell__http_client_async.specs.Reading use Cookie, is_expired
 from RattleLanguage.Options use all, any
 from std.Bool use Bool, Bool-set, false, not, true, ◌&&◌
@@ -17,8 +17,8 @@ from std.Logic use ∥∥₁_elim
 from std.Path use refl, subst, sym, ◌≡◌
 
 created_where_it_goes : (to : Place) (now : DateTime) (kept : List Kept) (uses : ℕ)
-    → all (λ cookie. goes_to to cookie && not (is_expired now cookie)) (going to (live now (jar kept uses)).kept)
-      ≡ true
+    → all (λ cookie. goes_to to cookie && not (is_expired now cookie))
+        (going_as_created to (live now (jar kept uses)).kept) ≡ true
 created_where_it_goes to now [] uses = refl
 created_where_it_goes to now (held ∷ rest) uses =
     let later = created_where_it_goes to now rest uses in
@@ -36,7 +36,7 @@ all_moved test (Permᴰ.trans before after) every = all_moved test after (all_mo
 
 -- Each cookie of the header that `Sends` states goes to the place of the URL and is not expired.
 pub sent_where_it_goes : (to : Place) (now : DateTime) (old : Jar) (ordered : List Cookie)
-    → IsOrdered (going to (live now old).kept) ordered
+    → IsOrdered (going_as_created to (live now old).kept) ordered
     → all (λ cookie. goes_to to cookie && not (is_expired now cookie)) ordered ≡ true
 sent_where_it_goes to now old ordered (moved, _) =
     ∥∥₁_elim moved (Bool-set _ _)
