@@ -100,9 +100,12 @@ impl<W, C> Ledger<W, C> {
         moves
     }
 
-    /// Takes back a place without a connection: one was closed, or none was opened.
+    /// Takes back a place without a connection: one was closed, or none was opened. While no place is lent, there is none
+    /// to take back.
     pub fn free_place(&mut self, now: Duration) -> Moves<W, C> {
-        self.taken = self.taken.saturating_sub(1);
+        if self.is_any_lent() {
+            self.taken -= 1;
+        }
         self.settle(now)
     }
 
@@ -174,6 +177,11 @@ impl<W, C> Ledger<W, C> {
             next = next.min(self.ends_at(idle));
         }
         next
+    }
+
+    /// Whether a place is taken by anything but an idle connection.
+    fn is_any_lent(&self) -> bool {
+        self.idle.len() < self.taken
     }
 
     #[total]
