@@ -13,8 +13,8 @@ Before you put it on a network:
   back a response for what goes wrong, and have a supervisor start the server again.
 - **No deadline holds a handler**, only its peer. Put `beasync::time::timeout` around work that may hang.
 
-The headers, the method, the code of a status, and the deadlines are proven, as "What is proven" says. The rest is built
-without proofs so far, so a `#[total]` caller cannot call it yet.
+The functions that "What is proven" names are proven, and a `#[total]` caller can call them. The rest is built without
+proofs so far, so such a caller cannot call it yet.
 
 ## Example
 
@@ -228,8 +228,10 @@ are total: none panics and each ends.
 
 - **A header cannot split a message.** `Headers::append` and `set`, and `Response::with_header`, take exactly the names
   and the values of RFC 9110, and answer for any other the error with the offset of its first wrong byte. `get`, `text`,
-  `all`, `remove`, `iter`, and `len` answer exactly what the headers hold.
+  `all`, `remove`, `iter`, `len`, and `is_empty` answer exactly what the headers hold. `Headers::new` holds none, and
+  `Response::new` the status and the body it got and no header.
 - `Method::parse` and `Status::new` take exactly the methods and the codes, and `as_str` and `code` give them back.
+  `Status::is_informational` answers exactly whether the code is below 200.
 - **A peer gets no longer than its settings.** Each method of `Pace` and of `HeadWait`, and each function of `pace`,
   gives exactly the time or the size that `specs/Pace.antt` states, for every `Duration` and with no overflow.
   `Pace::left` never gives more than the grace.
@@ -251,9 +253,11 @@ Two more hold of inner functions, whose callers have no contract yet, so no call
 
 - **One message, one length.** The length of a body is the one function of the head that `specs/Framing.antt` states
   after RFC 9112, section 6.3, and what the table above says of `Content-Length`, `Transfer-Encoding`, and `Expect` is
-  refused with its `Fault`. It is stricter than the RFC, which lets a server take equal lengths as one.
+  refused with its `Fault` (`one_length` in `lemmas/Framing.antt`). It is stricter than the RFC, which lets a server
+  take equal lengths as one.
 - The lines the encoder writes for `Headers` read back as the same `Headers`, but for `Content-Length`,
-  `Transfer-Encoding`, and `Connection`, which it leaves out to write its own.
+  `Transfer-Encoding`, and `Connection`, which it leaves out to write its own (`lines_read_back` in
+  `lemmas/Lines.antt`).
 
 Not proven: that `specs/` says what the RFCs ask, which a reader has to compare; that `Decoder` cuts the lines, the
 chunks, and the bodies out of the bytes as it should, wherever a read ends, refuses every other head of the table, and

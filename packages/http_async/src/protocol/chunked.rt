@@ -93,6 +93,7 @@ fn parse_size_line(line: &[u8]) -> Result<(u64, usize), Fault> {
         return Err(Fault::Chunk);
     }
     let size = parse_number(digits, 16).ok_or(Fault::Chunk)?;
+    // The quoted value of an extension holds the bytes a header value does: no control byte but a tab.
     let is_extension = trimmed(extension).starts_with(b";") && find_value_fault(extension).is_none();
     if !extension.is_empty() && !is_extension {
         return Err(Fault::Chunk);
