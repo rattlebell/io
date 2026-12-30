@@ -88,6 +88,8 @@ jobs:
     steps:
       - *checkout
       - *setup-bell
+      # First, since a pass of the proofs says nothing where the script passes what is not proven.
+      - run: node --test scripts/check-verdicts.mjs
       # The proofs get 13 of the 16 GB of the runner, in a control group. The compiler reads that bound and lets its jobs
       # wait below it. A proof that takes more all the same ends alone, and bell names its package and step, while a
       # runner out of memory can be lost with its log.

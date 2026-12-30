@@ -3,11 +3,11 @@
 # argument: the tests of the scripts themselves pass; every package has a test program of its own or is
 # wired into the one of tests, has a module in the library of tests/callers or another package that depends on
 # it, depends on nothing but packages of the scope rattlebell and beasync at its one version, carries the
-# root LICENSE and proofs/Lib.antt, and passes the local rules of a publish; then each example and each test
-# program pins the toolchain of tests and builds, and each test program runs, on x86-64 Linux beside the
-# servers of scripts/with-tls-peer.sh, scripts/with-redis-peers.sh, and scripts/with-postgres-peers.sh, as far
-# as there are any. Exit 0 is a pass.
-# scripts/check-verified-build.sh is the other check.
+# root LICENSE, and passes the local rules of a publish; then each example and each test program pins the
+# toolchain of tests and builds, and each test program runs, on x86-64 Linux beside the servers of
+# scripts/with-tls-peer.sh, scripts/with-redis-peers.sh, and scripts/with-postgres-peers.sh, as far as there
+# are any. Exit 0 is a pass.
+# scripts/check-verified-build.sh is the other check, and the only one that reads a contract or a proof.
 set -eu
 . "$(dirname "$0")/common.sh"
 
@@ -80,10 +80,9 @@ for dir in "$root"/packages/*/; do
   [ -z "$refused" ] ||
     fail "packages/$name may depend on rattlebell__* and on beasync at \"0.1.0\" alone, not on $refused"
 
-  step="compare the files packages/$name carries with those of the root"
-  for file in LICENSE proofs/Lib.antt; do
-    cmp -s "$root/$file" "$dir/$file" || fail "packages/$name/$file is missing or differs from the root $file"
-  done
+  step="compare the LICENSE of packages/$name with the root LICENSE"
+  cmp -s "$root/LICENSE" "$dir/LICENSE" ||
+    fail "packages/$name/LICENSE is missing or differs from the root LICENSE"
 
   # Packs the package in memory and checks it by the rules of a publish, with no login, no request, and no file.
   step="check packages/$name as a publish would"
