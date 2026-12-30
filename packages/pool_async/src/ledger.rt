@@ -43,8 +43,11 @@ pub struct Moves<W, C> {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ledger<W, C> {
     limits: Limits,
-    /// The places in use: connections that are lent out, idle, being opened, or being closed.
+    /// The places in use, each held by an idle connection or lent. One is lent while its connection is out, being
+    /// opened, or being closed.
     taken: usize,
+    /// Connections to close that hold no place, since none was lent when they came back. Their `free_place` frees none.
+    unplaced: u64,
     /// In the order they came back, the latest at the end.
     idle: VecDeque<Idle<C>>,
     /// In the order they came, so sorted by the ticket.
@@ -68,6 +71,7 @@ impl<W, C> Ledger<W, C> {
         Ledger {
             limits,
             taken: 0,
+            unplaced: 0,
             idle: VecDeque::new(),
             line: VecDeque::new(),
             next_ticket: 0,
@@ -89,9 +93,12 @@ impl<W, C> Ledger<W, C> {
         self.line.remove(index).map(|(_, waiter)| waiter)
     }
 
-    /// Takes a lent connection back, to be closed where it is not good any more.
+    /// Takes a lent connection back, to be closed where it is not good any more. While none is lent, one that comes
+    /// back all the same is closed.
     pub fn give_back(&mut self, aged: Aged<C>, is_good: bool, now: Duration) -> Moves<W, C> {
-        if is_good {
+        if !self.is_any_lent() {
+            self.unplaced = self.unplaced.saturating_add(1);
+        } else if is_good {
             self.idle.push_back(Idle { aged, since: now });
             return self.settle(now);
         }
@@ -100,10 +107,13 @@ impl<W, C> Ledger<W, C> {
         moves
     }
 
-    /// Takes back a place without a connection: one was closed, or none was opened. While no place is lent, there is none
-    /// to take back.
+    /// Takes back a place without a connection: one was closed, or none was opened. While no place is lent, there is
+    /// none to take back. The next call after `give_back` closed a connection because none was lent stands for that
+    /// connection, and takes back none either.
     pub fn free_place(&mut self, now: Duration) -> Moves<W, C> {
-        if self.is_any_lent() {
+        if self.unplaced > 0 {
+            self.unplaced -= 1;
+        } else if self.is_any_lent() {
             self.taken -= 1;
         }
         self.settle(now)

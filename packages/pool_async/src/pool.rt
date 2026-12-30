@@ -103,7 +103,8 @@ struct Owner<L: ConnectionLifecycle> {
 impl<L: ConnectionLifecycle> Drop for Owner<L> {
     #[unconfined]
     fn drop(&mut self) {
-        // They leave the lock first and drop then, since the drop of a connection may come back to the pool.
+        // They leave the lock first and drop then, since the drop of a connection may come back to the pool. Their
+        // places stay taken: the last `Pool` is gone, so nobody waits for a place, nor for the ledger to be over.
         let idle = self.shared.update(|ledger, now| {
             let mut moves = ledger.close(now);
             (std::mem::take(&mut moves.closing), moves)
