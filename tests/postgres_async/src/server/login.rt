@@ -1,11 +1,14 @@
 //! The way to a connection: TLS or not, the login, and all that a server can do wrong there. No error of it shows the
 //! password.
 
+use std::io;
+use std::net::SocketAddr;
 use std::time::Instant;
 
 use beasync::{join, join_all, Handle};
+use rattlebell__net_async::{Connector, Socket};
 use rattlebell__postgres_async::{
-    Config, Connection, ConnectionError, Error, OpenError, TlsAnswerError, TlsMode,
+    Config, Connection, ConnectionError, Database, Error, OpenError, TlsAnswerError, TlsMode,
 };
 
 use super::script::{beside, expect_own_answer, plain_config, Host, Peer, Reach, END};
@@ -33,6 +36,7 @@ pub fn run() {
     run_on_runtime(login_refused_within_tls);
     run_on_runtime(both_ways_refused);
     run_on_runtime(no_answer_to_the_request_for_tls);
+    run_on_runtime(counts_of_a_faulty_socket);
     run_on_runtime(password_in_clear_text);
     run_on_runtime(login_without_a_proof);
     run_on_runtime(silence_at_each_step);
@@ -243,6 +247,48 @@ async fn both_ways_refused(handle: Handle) {
     let connection = beside(host.database.connect(), refuse_login(&host, "28P01")).await;
     assert_eq!(code_of(failure_of(connection)), "28P01");
     assert!(host.is_left_alone());
+}
+
+/// Fills every buffer and takes every byte, and counts so many more in a read and in a write.
+#[derive(Clone, Copy)]
+struct Overcounting {
+    in_reads: usize,
+    in_writes: usize,
+}
+
+impl Socket for Overcounting {
+    async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        Ok(buffer.len() + self.in_reads)
+    }
+
+    async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(bytes.len() + self.in_writes)
+    }
+
+    async fn shutdown(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Connector for Overcounting {
+    type Socket = Overcounting;
+
+    async fn connect(&self, _handle: &Handle, _address: SocketAddr) -> io::Result<Overcounting> {
+        Ok(*self)
+    }
+}
+
+/// A faulty socket is an error of the socket and no panic, in the request for TLS and in a login without it.
+async fn counts_of_a_faulty_socket(handle: Handle) {
+    for (tls_mode, in_reads, in_writes) in
+        [(TlsMode::Require, 1, 0), (TlsMode::Require, 0, 1), (TlsMode::Disable, 1, 0), (TlsMode::Disable, 1, 1)]
+    {
+        let database = Database::new(&handle, Overcounting { in_reads, in_writes }, config(tls_mode));
+        match failure_of(database.connect().await) {
+            OpenError::Socket(error) => assert_eq!(error.kind(), io::ErrorKind::InvalidData),
+            other => panic!("{}", other),
+        }
+    }
 }
 
 async fn no_answer_to_the_request_for_tls(handle: Handle) {

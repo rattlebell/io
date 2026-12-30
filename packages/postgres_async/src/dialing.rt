@@ -37,6 +37,8 @@ impl Connector for Dialer {
 }
 
 /// A socket of the program, with the address that answered, which `connect` of `rattlebell__net_async` does not tell.
+///
+/// Every byte of a connection passes here, so this is where the counts of the socket are held to what it was given.
 pub(crate) struct Dialed {
     socket: Box<dyn HiddenSocket>,
     pub(crate) address: SocketAddr,
@@ -45,12 +47,13 @@ pub(crate) struct Dialed {
 impl Socket for Dialed {
     #[unconfined]
     async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.socket.read(buffer).await
+        let room = buffer.len();
+        check_count(self.socket.read(buffer).await?, room)
     }
 
     #[unconfined]
     async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        self.socket.write(bytes).await
+        check_count(self.socket.write(bytes).await?, bytes.len())
     }
 
     #[unconfined]
@@ -62,6 +65,14 @@ impl Socket for Dialed {
     fn flush(&self) -> Hidden<'_, io::Result<()>> {
         self.socket.flush()
     }
+}
+
+/// The `count` a socket says it passed on, which is at most the `most` bytes that it was given or had room for.
+fn check_count(count: usize, most: usize) -> io::Result<usize> {
+    if count > most {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the socket counts more bytes than it was given"));
+    }
+    Ok(count)
 }
 
 /// `Connector` in a form a `dyn` takes.
