@@ -1,16 +1,23 @@
 -- What the contracts of this package say, one file per topic. `Lemmas` holds what follows, `Lemmas.Laws` for a caller.
+pub mod Framing
 pub mod Lemmas
+pub mod Lines
 pub mod Message
 pub mod Syntax
 pub from Rattle.rattlebell__http_async.specs.Message use
     AreFields, Changes, appended, as_text, in_ok, method_of, method_text, no_headers, pairs_of, status_of, values_of,
     without
-pub from Rattle.rattlebell__http_async.specs.Syntax use is_empty
+pub from Rattle.rattlebell__http_async.specs.Syntax use has_item, is_empty, shown
 pub from Rattle.std.specs.Collections.Hashed use referent
 pub from std.List use head? as first, map as map_list
 pub use Rattle.core.specs.Traits.Iterator as iter
 pub use Rattle.core.specs.Traits.Iterator.Ending as ending
 
 -- Only the contracts of private functions write these, so they can change with them.
+pub from Rattle.rattlebell__http_async.specs.Framing use
+    body_length, codings_checked, expectation, head_of, is_chunked, items_among, items_of, offers
+pub from Rattle.rattlebell__http_async.specs.Lines use header_line, header_lines, sent_pairs, with_line
 pub from Rattle.rattlebell__http_async.specs.Message use read_field
-pub from Rattle.rattlebell__http_async.specs.Syntax use is_token_byte, same_name, token_fault, trimmed, value_fault
+pub from Rattle.rattlebell__http_async.specs.Syntax use
+    is_token_byte, list_items, number, same_name, token_fault, trimmed, value_fault
+pub use Rattle.core.specs.Numbers.Radix as radix
