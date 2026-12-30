@@ -241,10 +241,10 @@ impl Session {
         &self.unsent[self.sent..]
     }
 
-    /// The socket took `count` of them.
+    /// The socket took `count` of them, or all where it counts more than there were.
     pub fn mark_sent(&mut self, count: usize) {
-        self.sent += count;
-        if self.sent == self.unsent.len() {
+        self.sent = self.sent.saturating_add(count);
+        if self.sent >= self.unsent.len() {
             self.sent = 0;
             self.unsent.clear();
             self.unsent.shrink_to(KEPT_CAPACITY);
