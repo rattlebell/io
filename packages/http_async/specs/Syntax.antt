@@ -98,9 +98,12 @@ has_item items name = any (λ item. same_name item name) items
 abbrev pub largest_number : ℕ
 largest_number = 2 ^ 64 - 1
 
+abbrev pub is_digit : (radix : ℕ) → ℕ → Bool
+is_digit radix byte = ltb (digit_value byte) radix
+
 -- The number that digits alone write, without a sign, up to the largest of 64 bits.
 abbrev pub number : (radix : ℕ) → List ℕ → Option ℕ
 number radix [] = none
 number radix (x ∷ rest) =
     let value = value_after radix 0 (x ∷ rest) in
-    cond (all (λ byte. ltb (digit_value byte) radix) (x ∷ rest) && leb value largest_number) (some value) none
+    cond (all (is_digit radix) (x ∷ rest) && leb value largest_number) (some value) none

@@ -13,7 +13,7 @@ Before you put it on a network:
   back a response for what goes wrong, and have a supervisor start the server again.
 - **No deadline holds a handler**, only its peer. Put `beasync::time::timeout` around work that may hang.
 
-The headers and the other parts of a message, and the deadlines, are proven, as "What is proven" says. The rest is built
+The headers, the method, the code of a status, and the deadlines are proven, as "What is proven" says. The rest is built
 without proofs so far, so a `#[total]` caller cannot call it yet.
 
 ## Example
@@ -233,7 +233,8 @@ are total: none panics and each ends.
 - **A peer gets no longer than its settings.** Each method of `Pace` and of `HeadWait`, and each function of `pace`,
   gives exactly the time or the size that `specs/Pace.antt` states, for every `Duration` and with no overflow.
   `Pace::left` never gives more than the grace.
-- `is_offered` answers exactly whether the protocol is among the offers.
+- `is_offered` answers exactly whether the protocol is among the offers. `Fault::status` gives the status that the
+  tables above name for each `Fault`.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
 `Rattle.rattlebell__http_async.specs.Lemmas.Laws`:
@@ -249,13 +250,15 @@ are total: none panics and each ends.
 Two more hold of inner functions, whose callers have no contract yet, so no caller of this package can use them:
 
 - **One message, one length.** The length of a body is the one function of the head that `specs/Framing.antt` states
-  after RFC 9112, section 6.3, and each doubtful head of the table above is refused with its status. It is stricter than
-  the RFC, which lets a server take equal lengths as one.
-- The lines the encoder writes for `Headers` read back as the same `Headers`.
+  after RFC 9112, section 6.3, and what the table above says of `Content-Length`, `Transfer-Encoding`, and `Expect` is
+  refused with its `Fault`. It is stricter than the RFC, which lets a server take equal lengths as one.
+- The lines the encoder writes for `Headers` read back as the same `Headers`, but for `Content-Length`,
+  `Transfer-Encoding`, and `Connection`, which it leaves out to write its own.
 
 Not proven: that `specs/` says what the RFCs ask, which a reader has to compare; that `Decoder` cuts the lines, the
-chunks, and the bodies out of the bytes as it should, wherever a read ends, and stays within `Limits`; what `Encoder`
-writes beside the lines of the headers; anything about `serve`, its tasks, and its sockets, such as that it asks `Pace`
+chunks, and the bodies out of the bytes as it should, wherever a read ends, refuses every other head of the table, and
+stays within `Limits`; what `Encoder` writes beside the lines of the headers; `Request::with_body`, `Status::reason`,
+`decide_next`, and `format_http_date`; anything about `serve`, its tasks, and its sockets, such as that it asks `Pace`
 before each wait; the text that `Display` and `Debug` write, so that `Debug` hides a credential is tested; and how much
 memory it takes.
 

@@ -6,31 +6,19 @@ from Rattle.rattlebell__http_async.specs.Pace use
     new_pace, time_since_begun, time_until_begun, whole_time
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
-from std.Path use refl, ◌≡◌
 
--- What bytes earn hangs on the settings alone, not on what is left.
-same_earnings : (pace : Pace) (wait : Wait) (waits : List Wait) → all_earned (after pace wait) waits ≡ all_earned pace waits
-same_earnings pace wait [] = refl
-same_earnings pace (for_bytes time bytes) (for_bytes _ _ ∷ waits) =
-    grind (same_earnings pace (for_bytes time bytes) waits)
-same_earnings pace (for_bytes time bytes) (in_flight _ _ ∷ waits) =
-    grind (same_earnings pace (for_bytes time bytes) waits)
-same_earnings pace (in_flight time bytes) (for_bytes _ _ ∷ waits) =
-    grind (same_earnings pace (in_flight time bytes) waits)
-same_earnings pace (in_flight time bytes) (in_flight _ _ ∷ waits) =
-    grind (same_earnings pace (in_flight time bytes) waits)
-
-paid_from : (pace : Pace) (waits : List Wait) → KeepPace pace waits → all_waited waits ≤ pace.left + all_earned pace waits
+paid_from : (pace : Pace) (waits : List Wait) → KeepPace pace waits
+    → all_waited waits ≤ pace.left + all_earned pace.grace pace.slowest waits
 paid_from pace [] _ = grind
 paid_from pace (for_bytes time bytes ∷ waits) (fits, keep) =
-    grind (paid_from (after pace (for_bytes time bytes)) waits keep, same_earnings pace (for_bytes time bytes) waits, fits)
+    grind (paid_from (after pace (for_bytes time bytes)) waits keep, fits)
 paid_from pace (in_flight time bytes ∷ waits) (fits, keep) =
-    grind (paid_from (after pace (in_flight time bytes)) waits keep, same_earnings pace (in_flight time bytes) waits, fits)
+    grind (paid_from (after pace (in_flight time bytes)) waits keep, fits)
 
 -- A peer that keeps the server waiting pays for it with bytes: all waits of a body or a response together take at most the
 -- grace and what the bytes earned.
 pub waits_are_paid : (grace slowest : ℕ) (waits : List Wait) → KeepPace (new_pace grace slowest) waits
-    → all_waited waits ≤ grace + all_earned (new_pace grace slowest) waits
+    → all_waited waits ≤ grace + all_earned grace slowest waits
 waits_are_paid grace slowest = paid_from (new_pace grace slowest)
 
 -- A head that has begun ends within its time, however many waits it takes.

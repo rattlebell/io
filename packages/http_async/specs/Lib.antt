@@ -6,15 +6,16 @@ pub mod Message
 pub mod Pace
 pub mod Syntax
 pub from Rattle.core.specs.Numbers.Int.Duration use nanos
+pub from Rattle.rattlebell__http_async.specs.Framing use refusal_code
 pub from Rattle.rattlebell__http_async.specs.Message use
-    AreFields, Changes, appended, as_text, in_ok, method_of, method_text, no_headers, pairs_of, status_of, values_of,
-    without
+    AreFields, Changes, appended, as_text, in_ok, method_of, method_text, no_headers, pairs_of, pairs_shown, status_of,
+    values_of, without
 pub from Rattle.rattlebell__http_async.specs.Pace use
     after, after_head_wait, flight_time, for_bytes, for_head, for_next_head, half_closed_wait, head_wait_of, in_flight,
     longest_time, new_pace, pace_of, write_portion, write_slice
 pub from Rattle.rattlebell__http_async.specs.Syntax use has_item, is_empty, shown
 pub from Rattle.std.specs.Collections.Hashed use referent
-pub from std.List use head? as first, map as map_list
+pub from std.List use head? as first
 pub use Rattle.core.specs.Traits.Iterator as iter
 pub use Rattle.core.specs.Traits.Iterator.Ending as ending
 

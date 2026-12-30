@@ -118,7 +118,7 @@ impl Headers {
     pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])>
         ensures gives {
             (items : List _) → specs.iter.Drains result-Iterator.next_gives result items
-            → specs.map_list (λ item. (item.0.now, item.1.now)) items ≡ specs.pairs_of self.now
+            → specs.pairs_shown items ≡ specs.pairs_of self.now
         }
         ensures ends { specs.ending.RunsOut result-Iterator.remaining (result-Iterator.next-total_if this-call) result }
         ensures holds { specs.AreFields self.now.fields }

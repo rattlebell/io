@@ -6,7 +6,7 @@ from Rattle.rattlebell__http_async.crate.given use
 from Rattle.rattlebell__http_async.specs.Message use values_of
 from Rattle.rattlebell__http_async.specs.Syntax use without_blank_end, without_blank_start
 from native.List use length
-from std.List use List, map, ◌++◌
+from std.List use map, ◌++◌
 from std.Path use ◌≡◌
 
 abbrev pub message-syntax-trimmed {𝓁} : message-syntax-trimmed-given {𝓁, _}
