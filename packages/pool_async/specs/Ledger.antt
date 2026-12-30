@@ -25,4 +25,12 @@ mod _ {C : Type 0} where
 mod _ {W C : Type 0} where
   -- The ledger of a pool that was just opened: nothing is taken, and nobody waits.
   abbrev pub opened : limits-Limits → ledger-Ledger W C
-  opened limits = record { limits = limits; taken = 0; idle = []; line = []; next_ticket = 0; is_closed = false }
+  opened limits = record {
+    limits = limits;
+    taken = 0;
+    unplaced = 0;
+    idle = [];
+    line = [];
+    next_ticket = 0;
+    is_closed = false;
+  }
