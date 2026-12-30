@@ -21,7 +21,7 @@ ledger-impl-Ledger-W-C-next_end g = record {
 
 abbrev pub ledger-connections {𝓁} : ⦃hidden : Hidden {𝓁}⦄ (g : _) → ledger-connections-given {𝓁, _} g
 ledger-connections g = record {
-  loop-idle = λ now. now.connections ++ connections now.idle-iterator ≡ connections now.args.idle;
+  loop-idle = λ now. now.taken_out ++ connections now.idle-iterator ≡ connections now.args.queue;
 }
 
 abbrev pub ledger-impl-Ledger-W-C-empty {𝓁} : ⦃hidden : Hidden {𝓁}⦄ (g : _)
