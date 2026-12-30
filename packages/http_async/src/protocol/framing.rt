@@ -6,7 +6,8 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use super::fault::Fault;
 use super::limits::Limits;
-use crate::message::{Headers, Request, Version};
+use super::number::parse_number;
+use crate::message::{is_same_name, trimmed, Headers, Request, Version};
 
 /// How long the body of a request is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -28,30 +29,35 @@ pub struct Head {
     pub keeps_alive: bool,
     /// Whether the peer waits for a `100 Continue` before it sends the body.
     pub expects_continue: bool,
-    /// The protocols the peer offers to upgrade to, in its order. Empty also for a request with a body, whose upgrade
-    /// the server ignores.
+    /// The protocols the peer offers to upgrade to, in its order, without an offer that is no UTF-8. Empty also for a
+    /// request with a body, whose upgrade the server ignores.
     pub upgrades: Vec<String>,
 }
 
-pub(super) fn read_framing(request: Request<()>, limits: &Limits) -> Result<Head, Fault> {
+#[total]
+pub(super) fn read_framing(request: Request<()>, limits: &Limits) -> Result<Head, Fault>
+    ensures { result ≡ specs.framing.head_of limits.now.body request }
+{
     let headers = &request.headers;
-    let is_http11 = request.version == Version::Http11;
-    let body = read_body_length(headers, is_http11, limits)?;
-    let has_body = body != BodyLength::Sized(0);
+    let is_http11 = matches!(request.version, Version::Http11);
+    let body = read_body_length(headers, is_http11, limits.body)?;
+    let has_body = !matches!(body, BodyLength::Sized(0));
     let connection = split_list(headers, "connection");
-    let has_option = |option: &str| connection.iter().any(|item| item.eq_ignore_ascii_case(option.as_bytes()));
-    let keeps_alive = !has_option("close") && (is_http11 || has_option("keep-alive"));
+    let keeps_alive = !has_item(&connection, "close") && (is_http11 || has_item(&connection, "keep-alive"));
     let expects_continue = read_expectation(headers)? && is_http11 && has_body;
-    let upgrades = if is_http11 && !has_body && has_option("upgrade") {
-        let offered = split_list(headers, "upgrade");
-        offered.iter().map(|protocol| String::from_utf8_lossy(protocol).to_string()).collect()
+    let upgrades = if is_http11 && !has_body && has_item(&connection, "upgrade") {
+        read_offers(headers)
     } else {
         Vec::new()
     };
     Ok(Head { request, body, keeps_alive, expects_continue, upgrades })
 }
 
-fn read_body_length(headers: &Headers, is_http11: bool, limits: &Limits) -> Result<BodyLength, Fault> {
+/// The length of a body, of at most `most` bytes.
+#[total]
+fn read_body_length(headers: &Headers, is_http11: bool, most: u64) -> Result<BodyLength, Fault>
+    ensures { result ≡ specs.framing.body_length most is_http11 headers.now }
+{
     let lengths = headers.all("content-length");
     let codings = headers.all("transfer-encoding");
     if !codings.is_empty() {
@@ -67,8 +73,8 @@ fn read_body_length(headers: &Headers, is_http11: bool, limits: &Limits) -> Resu
     match lengths.as_slice() {
         [] => Ok(BodyLength::Sized(0)),
         [value] => {
-            let length = parse_length(value).ok_or(Fault::ContentLength)?;
-            if length > limits.body {
+            let length = parse_number(value, 10).ok_or(Fault::ContentLength)?;
+            if length > most {
                 return Err(Fault::BodyTooLarge);
             }
             Ok(BodyLength::Sized(length))
@@ -79,46 +85,95 @@ fn read_body_length(headers: &Headers, is_http11: bool, limits: &Limits) -> Resu
 
 /// Takes `chunked` alone. RFC 9112, section 6.3, refuses a list that does not name it once and last with a 400, as the
 /// end of the body is then unknown. An empty item is refused with it, since two readers may take such a list two ways.
-fn validate_transfer_codings(values: &[&[u8]]) -> Result<(), Fault> {
-    let mut codings = split_items(values);
-    let is_chunked = |coding: &[u8]| coding.eq_ignore_ascii_case(b"chunked");
-    let ends_chunked = codings.pop().is_some_and(is_chunked);
-    if !ends_chunked || codings.iter().any(|coding| coding.is_empty() || is_chunked(coding)) {
+#[total]
+fn validate_transfer_codings(values: &[&[u8]]) -> Result<(), Fault>
+    ensures { result ≡ specs.framing.codings_checked (specs.framing.items_among (specs.syntax.shown values.now)) }
+{
+    let codings = split_items(values);
+    let [others @ .., last] = codings.as_slice() else {
+        return Err(Fault::TransferCoding);
+    };
+    if !is_chunked(last) || others.iter().any(|coding| coding.is_empty() || is_chunked(coding)) {
         return Err(Fault::TransferCoding);
     }
-    if !codings.is_empty() {
+    if !others.is_empty() {
         return Err(Fault::UnknownTransferCoding);
     }
     Ok(())
 }
 
-/// The number of a text of digits alone, or `None` for any other and for one above `u64::MAX`.
-fn parse_length(value: &[u8]) -> Option<u64> {
-    if value.is_empty() || !value.iter().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    std::str::from_utf8(value).ok()?.parse().ok()
+#[total]
+fn is_chunked(coding: &[u8]) -> bool
+    ensures { result ≡ specs.framing.is_chunked coding.now }
+{
+    is_same_name(coding, b"chunked")
 }
 
-fn read_expectation(headers: &Headers) -> Result<bool, Fault> {
+#[total]
+fn read_expectation(headers: &Headers) -> Result<bool, Fault>
+    ensures { result ≡ specs.framing.expectation headers.now }
+{
     let expectations = split_list(headers, "expect");
-    if expectations.iter().any(|expectation| !expectation.eq_ignore_ascii_case(b"100-continue")) {
+    if expectations.iter().any(|expectation| !is_same_name(expectation, b"100-continue")) {
         return Err(Fault::Expectation);
     }
     Ok(!expectations.is_empty())
 }
 
+/// The protocols of `Upgrade`. Each is a token (RFC 9110, section 7.8), so an offer that is no text names none.
+#[total]
+fn read_offers(headers: &Headers) -> Vec<String>
+    ensures { result ≡ specs.framing.offers headers.now }
+{
+    let mut offers = Vec::new();
+    for offer in split_list(headers, "upgrade") {
+        if let Ok(offer) = std::str::from_utf8(offer) {
+            offers.push(offer.to_string());
+        }
+    }
+    offers
+}
+
+/// Whether one of the items is the name, in any case.
+#[total]
+fn has_item(items: &[&[u8]], name: &str) -> bool
+    ensures { result ≡ specs.syntax.has_item (specs.syntax.shown items.now) name.now }
+{
+    items.iter().any(|item| is_same_name(item, name.as_bytes()))
+}
+
 /// The items of a list over every header of the name (RFC 9110, section 5.6.1), without the empty ones.
-fn split_list<'a>(headers: &'a Headers, name: &str) -> Vec<&'a [u8]> {
+#[total]
+fn split_list<'a>(headers: &'a Headers, name: &str) -> Vec<&'a [u8]>
+    ensures { specs.syntax.shown result ≡ specs.framing.items_of headers.now name.now }
+{
     let mut items = split_items(&headers.all(name));
     items.retain(|item| !item.is_empty());
     items
 }
 
-fn split_items<'a>(values: &[&'a [u8]]) -> Vec<&'a [u8]> {
+/// The items of the lists, one behind the other, the empty ones among them.
+#[total]
+fn split_items<'a>(values: &[&'a [u8]]) -> Vec<&'a [u8]>
+    ensures { specs.syntax.shown result ≡ specs.framing.items_among (specs.syntax.shown values.now) }
+{
     let mut items = Vec::new();
     for value in values {
-        items.extend(value.split(|byte| *byte == b',').map(|item| item.trim_ascii()));
+        push_items(&mut items, value);
     }
     items
+}
+
+#[total]
+fn push_items<'a>(items: &mut Vec<&'a [u8]>, list: &'a [u8])
+    ensures { specs.syntax.shown items.new ≡ specs.syntax.shown items.old ++ specs.syntax.list_items list.now }
+{
+    let mut start = 0;
+    for (index, byte) in list.iter().enumerate() {
+        if *byte == b',' {
+            items.push(trimmed(&list[start..index]));
+            start = index + 1;
+        }
+    }
+    items.push(trimmed(&list[start..]));
 }

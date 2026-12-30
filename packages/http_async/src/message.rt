@@ -9,6 +9,7 @@ mod method;
 mod request;
 mod response;
 mod status;
+mod syntax;
 
 pub use error::MessageError;
 pub use headers::Headers;
@@ -16,3 +17,5 @@ pub use method::{Method, OtherMethod};
 pub use request::{Authority, Request, Target, Version};
 pub use response::Response;
 pub use status::Status;
+
+pub(crate) use syntax::{find_value_fault, is_same_name, trimmed};

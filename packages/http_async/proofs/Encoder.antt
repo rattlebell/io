@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Encoder ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+use Rattle.rattlebell__http_async.crate.needs as needs
+from Rattle.rattlebell__http_async.specs.Lines use header_line, header_lines, is_framing_name, sent_pairs
+from Rattle.rattlebell__http_async.specs.Message use pairs_shown
+from std.List use [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, sym, ◌∙◌
+
+pub protocol-encoder-write_headers-loop-name-init {𝓁} : needs.protocol-encoder-write_headers-loop-name-init-goal {𝓁}
+protocol-encoder-write_headers-loop-name-init known items drains =
+    ap (λ pairs. known.args.bytes.old ++ header_lines (sent_pairs pairs)) (known.iter.ensures.gives items drains)
+
+pub protocol-encoder-write_headers-loop-name-preserved {𝓁} :
+    needs.protocol-encoder-write_headers-loop-name-preserved-goal {𝓁}
+protocol-encoder-write_headers-loop-name-preserved known items drains =
+    let item = known.in-Some.field-0 in
+    let line = header_line item.0.now item.1.now in
+    let later = header_lines (sent_pairs (pairs_shown items)) in
+    let step = rw known.in-Some.is at known.next.ensures.value in
+    let all = known.loop-name.invariant (item ∷ items) (known.borrow-next.new, step, drains) in
+    let joined = append_assoc known.loop-name.bytes line later in
+    by_bool (is_framing_name item.0.now) (λ own. grind (own, all)) (λ other. grind (other, all, joined))
+
+pub protocol-encoder-write_headers-returns {𝓁} : needs.protocol-encoder-write_headers-returns-goal {𝓁}
+protocol-encoder-write_headers-returns known =
+    let step = rw known.in-None.is at known.next.ensures.value in
+    known.end-bytes ∙ sym (append-nil known.loop-name.bytes) ∙ known.loop-name.invariant [] (known.borrow-next.new, step)

@@ -477,6 +477,9 @@ fn upgrade_offers() {
         let head = head_of(&with_lines(version, &format!("Host: a\r\n{}", lines)), Limits::default());
         assert_eq!(head.upgrades, upgrades, "{} {:?}", version, lines);
     }
+    // The name of a protocol is a token, so an offer that is no text names none.
+    let offers = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: \xff, websocket, a\xc3\r\n\r\n";
+    assert_eq!(head_of(offers, Limits::default()).upgrades, vec!["websocket"]);
 }
 
 fn untouched() {

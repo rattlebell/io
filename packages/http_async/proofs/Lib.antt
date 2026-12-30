@@ -1,4 +1,13 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub from Rattle.rattlebell__http_async.crate.proofs.Appends use on_appends as default_tactic
+
+pub mod Appends
+pub mod Course
+pub mod Encoder
+pub mod Framing
+pub mod Headers
+pub mod Number
+pub mod Section
+pub mod Syntax

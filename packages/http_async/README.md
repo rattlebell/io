@@ -13,7 +13,8 @@ Before you put it on a network:
   back a response for what goes wrong, and have a supervisor start the server again.
 - **No deadline holds a handler**, only its peer. Put `beasync::time::timeout` around work that may hang.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+The functions that "What is proven" names are proven, and a `#[total]` caller can call them. The rest is built without
+proofs so far, so such a caller cannot call it yet.
 
 ## Example
 
@@ -219,6 +220,51 @@ Each of these gets the status named, and then the connection closes, since nothi
 | 417    | an `Expect` other than `100-continue`                                                        |
 | 501    | `CONNECT`, or a transfer coding before `chunked`                                             |
 | 505    | a version that is not 1.x                                                                    |
+
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. The functions they name
+are total: none panics and each ends.
+
+- **A header cannot split a message.** `Headers::append` and `set`, and `Response::with_header`, take exactly the names
+  and the values of RFC 9110, and answer for any other the error with the offset of its first wrong byte. `get`, `text`,
+  `all`, `remove`, `iter`, `len`, and `is_empty` answer exactly what the headers hold. `Headers::new` holds none, and
+  `Response::new` the status and the body it got and no header.
+- `Method::parse` and `Status::new` take exactly the methods and the codes, and `as_str` and `code` give them back.
+  `Status::is_informational` answers exactly whether the code is below 200.
+- **A peer gets no longer than its settings.** Each method of `Pace` and of `HeadWait`, and each function of `pace`,
+  gives exactly the time or the size that `specs/Pace.antt` states, for every `Duration` and with no overflow.
+  `Pace::left` never gives more than the grace.
+- `is_offered` answers exactly whether the protocol is among the offers. `Fault::status` gives the status that the
+  tables above name for each `Fault`.
+
+`lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
+`Rattle.rattlebell__http_async.specs.Lemmas.Laws`:
+
+- No name and no value of any `Headers` holds a carriage return, a line feed, or a NUL (`no_line_break`).
+- The text of a method is the one it was read from (`method_reads_back`).
+- All waits that a `Pace` allows for one body or one response take together at most the grace and what the bytes of the
+  waits earned at `slowest` (`waits_are_paid`).
+- All waits that a `HeadWait` allows take together at most `head`, however many bytes come one by one. Behind another
+  request they take at most `idle` until the first byte, and at most `head` from then on (`head_ends`,
+  `next_head_ends`).
+
+Two more hold of inner functions, whose callers have no contract yet, so no caller of this package can use them:
+
+- **One message, one length.** The length of a body is the one function of the head that `specs/Framing.antt` states
+  after RFC 9112, section 6.3, and what the table above says of `Content-Length`, `Transfer-Encoding`, and `Expect` is
+  refused with its `Fault` (`one_length` in `lemmas/Framing.antt`). It is stricter than the RFC, which lets a server
+  take equal lengths as one.
+- The lines the encoder writes for `Headers` read back as the same `Headers`, but for `Content-Length`,
+  `Transfer-Encoding`, and `Connection`, which it leaves out to write its own (`lines_read_back` in
+  `lemmas/Lines.antt`).
+
+Not proven: that `specs/` says what the RFCs ask, which a reader has to compare; that `Decoder` cuts the lines, the
+chunks, and the bodies out of the bytes as it should, wherever a read ends, refuses every other head of the table, and
+stays within `Limits`; what `Encoder` writes beside the lines of the headers; `Request::with_body`, `Status::reason`,
+`decide_next`, and `format_http_date`; anything about `serve`, its tasks, and its sockets, such as that it asks `Pace`
+before each wait; the text that `Display` and `Debug` write, so that `Debug` hides a credential is tested; and how much
+memory it takes.
 
 ## Limits
 

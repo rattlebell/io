@@ -22,54 +22,89 @@ pub struct Pace {
     grace: Duration,
     slowest: u32,
     left: Duration,
+    ghost stays_within_grace: { specs.nanos left ≤ specs.nanos grace },
 }
 
 impl Pace {
     /// A peer that may fall `grace` behind the rate of `slowest` bytes per second. With 0, each byte earns the whole
     /// grace.
-    pub fn new(grace: Duration, slowest: u32) -> Pace {
+    #[total]
+    pub fn new(grace: Duration, slowest: u32) -> Pace
+        ensures { specs.pace.pace_of result ≡ specs.pace.new_pace (specs.nanos grace) slowest }
+    {
         Pace { grace, slowest, left: grace }
     }
 
-    /// How long the next wait may take.
-    pub fn left(&self) -> Duration {
+    /// How long the next wait may take, never longer than the grace.
+    #[total]
+    pub fn left(&self) -> Duration
+        ensures value { specs.nanos result ≡ (specs.pace.pace_of self.now).left }
+        ensures within { specs.nanos result ≤ (specs.pace.pace_of self.now).grace }
+    {
         self.left
     }
 
     /// Counts a wait that brought `bytes`. Only a wait for the peer counts, not the time the server itself took.
-    pub fn count(&mut self, waited: Duration, bytes: usize) {
+    #[total]
+    pub fn count(&mut self, waited: Duration, bytes: usize)
+        ensures {
+            specs.pace.pace_of self.new
+                ≡ specs.pace.after (specs.pace.pace_of self.old) (specs.pace.for_bytes (specs.nanos waited) bytes)
+        }
+    {
         let earned = match bytes {
             0 => Duration::ZERO,
             _ => Duration::from_secs(bytes as u64).checked_div(self.slowest).unwrap_or(self.grace),
         };
-        self.left = self.left.saturating_sub(waited).saturating_add(earned).min(self.grace);
+        self.left = self.earn_back(self.left.saturating_sub(waited), earned);
     }
 
     /// How long the wait for a portion of `bytes` in flight may take: beyond `left` by the time the portion takes at
     /// `slowest`, or at 1024 bytes per second with 0. The peer may have taken most of it by then, which the server
     /// learns only at its end.
-    pub fn left_in_flight(&self, bytes: usize) -> Duration {
+    #[total]
+    pub fn left_in_flight(&self, bytes: usize) -> Duration
+        ensures {
+            let pace = specs.pace.pace_of self.now in
+            specs.nanos result ≡ min (pace.left + specs.pace.flight_time pace.slowest bytes) specs.pace.longest_time
+        }
+    {
         self.left.saturating_add(self.decide_flight_time(bytes))
     }
 
     /// Counts a wait at whose end the peer had taken a portion of `bytes`. Unlike `count`, it sets the whole wait
     /// against what the portion earns, since the wait was allowed to use that up; else a peer at half of `slowest`
     /// could go on for ever.
-    pub fn count_flight(&mut self, waited: Duration, bytes: usize) {
+    #[total]
+    pub fn count_flight(&mut self, waited: Duration, bytes: usize)
+        ensures {
+            specs.pace.pace_of self.new
+                ≡ specs.pace.after (specs.pace.pace_of self.old) (specs.pace.in_flight (specs.nanos waited) bytes)
+        }
+    {
         if self.slowest == 0 && bytes > 0 {
             self.left = self.grace;
             return;
         }
         let earned = self.decide_flight_time(bytes);
-        // Not by way of `left_in_flight`, whose sum may saturate.
-        let left = match self.left.checked_sub(waited) {
-            Some(rest) => rest.saturating_add(earned),
-            None => earned.saturating_sub(waited - self.left),
-        };
-        self.left = left.min(self.grace);
+        let overdue = waited.saturating_sub(self.left);
+        self.left = self.earn_back(self.left.saturating_sub(waited), earned.saturating_sub(overdue));
     }
 
-    fn decide_flight_time(&self, bytes: usize) -> Duration {
+    /// What `earned` makes of a `rest` of the grace. It counts down what is missing from the grace. A saturating sum
+    /// gives the same, but only since no `Duration` is longer than `Duration::MAX`, which no contract of `std` states.
+    #[total]
+    fn earn_back(&self, rest: Duration, earned: Duration) -> Duration
+        ensures { specs.nanos result ≡ min (specs.nanos rest + specs.nanos earned) (specs.nanos self.now.grace) }
+    {
+        let missing = self.grace.saturating_sub(rest).saturating_sub(earned);
+        self.grace.saturating_sub(missing)
+    }
+
+    #[total]
+    fn decide_flight_time(&self, bytes: usize) -> Duration
+        ensures { specs.nanos result ≡ specs.pace.flight_time self.now.slowest bytes }
+    {
         Duration::from_secs(bytes as u64) / decide_portion_rate(self.slowest)
     }
 }
@@ -84,23 +119,38 @@ pub struct HeadWait {
 
 impl HeadWait {
     /// For the first head of a connection, and for one of which a part has come: `head` from now on.
-    pub fn for_head(head: Duration) -> HeadWait {
+    #[total]
+    pub fn for_head(head: Duration) -> HeadWait
+        ensures { specs.pace.head_wait_of result ≡ specs.pace.for_head (specs.nanos head) }
+    {
         HeadWait { left: head, unstarted: None }
     }
 
     /// Behind another request: `idle` until the first byte of the next head, and then `head`.
-    pub fn for_next_head(idle: Duration, head: Duration) -> HeadWait {
+    #[total]
+    pub fn for_next_head(idle: Duration, head: Duration) -> HeadWait
+        ensures { specs.pace.head_wait_of result ≡ specs.pace.for_next_head (specs.nanos idle) (specs.nanos head) }
+    {
         HeadWait { left: idle, unstarted: Some(head) }
     }
 
     /// How long the next wait may take.
-    pub fn left(&self) -> Duration {
+    #[total]
+    pub fn left(&self) -> Duration
+        ensures { specs.nanos result ≡ (specs.pace.head_wait_of self.now).left }
+    {
         self.left
     }
 
     /// Counts a wait, and whether a part of the head is there after it. The wait that brings the first byte starts
     /// `head` whole.
-    pub fn count(&mut self, waited: Duration, has_begun: bool) {
+    #[total]
+    pub fn count(&mut self, waited: Duration, has_begun: bool)
+        ensures {
+            specs.pace.head_wait_of self.new
+                ≡ specs.pace.after_head_wait (specs.pace.head_wait_of self.old) (specs.nanos waited) has_begun
+        }
+    {
         match self.unstarted {
             Some(head) if has_begun => *self = HeadWait::for_head(head),
             _ => self.left = self.left.saturating_sub(waited),
@@ -110,7 +160,13 @@ impl HeadWait {
 
 /// How long the next wait may take for a client that has ended its side and may still read a response: `idle` from that
 /// end or from the last byte it took, whichever came later.
-pub fn decide_half_closed_wait(idle: Duration, since_end: Duration, since_taken: Duration) -> Duration {
+#[total]
+pub fn decide_half_closed_wait(idle: Duration, since_end: Duration, since_taken: Duration) -> Duration
+    ensures {
+        specs.nanos result
+            ≡ specs.pace.half_closed_wait (specs.nanos idle) (specs.nanos since_end) (specs.nanos since_taken)
+    }
+{
     idle.saturating_sub(since_end.min(since_taken))
 }
 
@@ -124,7 +180,10 @@ const SLICE_MIN_MILLIS: u64 = 1;
 /// The longest wait of one call for the client to take bytes, behind which a new call goes on: half of `idle`, which
 /// leaves a client that reads on the time to show it before `idle` is over. At least 1 millisecond, and at most 500. An
 /// `idle` of 0 gives the most, since with it a client that ended its side is cut at once, whatever the server hears.
-pub fn decide_write_slice(idle: Duration) -> Duration {
+#[total]
+pub fn decide_write_slice(idle: Duration) -> Duration
+    ensures { specs.nanos result ≡ specs.pace.write_slice (specs.nanos idle) }
+{
     let most = Duration::from_millis(SLICE_MAX_MILLIS);
     if idle.is_zero() {
         return most;
@@ -142,15 +201,21 @@ const PORTION_MIN: usize = 256;
 /// that the client took them: what a client at the rate of `slowest` takes within half of the shorter of `write` and
 /// `idle`, so that it is heard of before either ends. At least 256 bytes, and at most 16 KiB. A `slowest` of 0 counts
 /// as 1024 bytes per second, and an `idle` of 0 is left out, since no portion is small enough to be heard of within it.
-pub fn decide_write_portion(write: Duration, idle: Duration, slowest: u32) -> usize {
+#[total]
+pub fn decide_write_portion(write: Duration, idle: Duration, slowest: u32) -> usize
+    ensures { result ≡ specs.pace.write_portion (specs.nanos write) (specs.nanos idle) slowest }
+{
     let shorter = if idle.is_zero() { write } else { write.min(idle) };
-    // The product stays below 2^126, even of the longest time and the fastest rate.
-    let taken = (shorter / 2).as_nanos() * u128::from(decide_portion_rate(slowest)) / 1_000_000_000;
+    // A product that saturates is far beyond the most, as the exact one is.
+    let taken = (shorter / 2).as_nanos().saturating_mul(u128::from(decide_portion_rate(slowest))) / 1_000_000_000;
     taken.clamp(PORTION_MIN as u128, PORTION_MAX as u128) as usize
 }
 
 /// The rate, in bytes per second, at which a portion is measured and waited for. It is never 0, since a portion needs a
 /// size and an end also where no rate is asked for.
-fn decide_portion_rate(slowest: u32) -> u32 {
+#[total]
+fn decide_portion_rate(slowest: u32) -> u32
+    ensures { result ≡ specs.pace.portion_rate slowest }
+{
     if slowest == 0 { SLOWEST_DEFAULT } else { slowest }
 }

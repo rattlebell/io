@@ -1,0 +1,15 @@
+#![dialect(Rust)]
+
+/// The number a text writes in digits of `radix` alone, or `None` for any other text, a sign or a blank among them, and
+/// for a number above `u64::MAX`.
+#[total]
+pub(super) fn parse_number(text: &[u8], radix: u32) -> Option<u64>
+    requires { specs.radix.IsRadix radix }
+    ensures { result ≡ specs.syntax.number radix text.now }
+{
+    if !text.iter().all(|byte| (*byte as char).is_digit(radix)) {
+        return None;
+    }
+    // The check above refuses the leading `+` that `from_str_radix` takes.
+    u64::from_str_radix(std::str::from_utf8(text).ok()?, radix).ok()
+}

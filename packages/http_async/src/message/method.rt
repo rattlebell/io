@@ -4,7 +4,7 @@ use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use super::error::MessageError;
-use super::headers::find_token_fault;
+use super::syntax::find_token_fault;
 
 /// The method of a request. It is case-sensitive: `get` is another method than `GET`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -37,7 +37,10 @@ pub struct OtherMethod(String);
 
 impl Method {
     /// The method of the name, or `MessageError::InvalidMethod` for a text that is no token.
-    pub fn parse(name: &str) -> Result<Method, MessageError> {
+    #[total]
+    pub fn parse(name: &str) -> Result<Method, MessageError>
+        ensures { result ≡ specs.message.method_of name.now }
+    {
         let method = match name {
             "GET" => Method::Get,
             "HEAD" => Method::Head,
@@ -57,7 +60,10 @@ impl Method {
     }
 
     /// The name of the method, such as `GET`.
-    pub fn as_str(&self) -> &str {
+    #[total]
+    pub fn as_str(&self) -> &str
+        ensures { result.now ≡ specs.message.method_text self.now }
+    {
         match self {
             Method::Get => "GET",
             Method::Head => "HEAD",

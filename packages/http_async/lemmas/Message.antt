@@ -1,0 +1,85 @@
+-- What is kept of a header is one, and no header breaks a line. The text of a method gives it back.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.rattlebell__http_async.specs.Lemmas.Lists use
+    all_joined, all_lowered, all_where_none_fails, found_passes, weaker_test
+from Rattle.rattlebell__http_async.specs.Lemmas.Text use all_trimmed, lowered_once, same_text, trimmed_once
+from Rattle.rattlebell__http_async.specs.Message use
+    AreFields, has_text, is_field, is_name, is_value, method_of, method_text, named_methods, pairs_of, read_field
+from Rattle.rattlebell__http_async.specs.Syntax use
+    is_break, is_token_byte, is_unbroken, is_value_byte, token_fault, trimmed, value_fault
+from Rattle.rattlebell__http_async.types use
+    message-error-MessageError, message-headers-Field, message-headers-Headers, message-method-Method
+from RattleGenerated.Prelude use Ok, Result
+from RattleLanguage.Options use all, find
+from std.Bool use not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+token_lowered : (text : List ℕ) → token_fault text ≡ none → is_name (in_lowercase text) ≡ true
+token_lowered [] none_fails = absurd (grind only none_fails)
+token_lowered (x ∷ rest) none_fails =
+    let token = all_where_none_fails is_token_byte 0 (x ∷ rest) none_fails in
+    let lowered = all_lowered is_token_byte (λ _ is_byte. grind (is_byte)) (x ∷ rest) token in
+    grind only (lowered, lowered_once (x ∷ rest), same_text (in_lowercase (x ∷ rest)))
+
+value_trimmed : (text : List ℕ) → value_fault text ≡ none → is_value (trimmed text) ≡ true
+value_trimmed text none_fails =
+    let are = all_trimmed is_value_byte text (all_where_none_fails is_value_byte 0 text none_fails) in
+    grind only (are, trimmed_once text, same_text (trimmed text))
+
+read_is_field : (name value : List ℕ) (field : message-headers-Field) → read_field name value ≡ Ok field
+    → is_field field ≡ true
+read_is_field name value field is = by_faults (token_fault name) (value_fault value) refl refl
+  where
+  by_faults : (of_name of_value : Option ℕ) → token_fault name ≡ of_name → value_fault value ≡ of_value
+      → is_field field ≡ true
+  by_faults (some offset) _ name_is _ = absurd (grind only (is, name_is))
+  by_faults none (some offset) name_is value_is = absurd (grind only (is, name_is, value_is))
+  by_faults none none name_is value_is =
+      grind only (is, name_is, value_is, token_lowered name name_is, value_trimmed value value_is)
+
+-- Fields stay what they are with one more behind them that was read.
+pub fields_grow : (name value : List ℕ) {old new : List message-headers-Field} {field : message-headers-Field}
+    {read : Result message-headers-Field message-error-MessageError}
+    → AreFields old → read ≡ read_field name value → read ≡ Ok field → new ≡ old ++ [ field ] → AreFields new
+fields_grow name value {old = old} {field = field} are reads is grown =
+    grind only (all_joined is_field old [ field ], are, read_is_field name value field (sym reads ∙ is), grown)
+
+token_unbroken : (name : List ℕ) → is_name name ≡ true → is_unbroken name ≡ true
+token_unbroken [] _ = refl
+token_unbroken (x ∷ rest) is =
+    weaker_test is_token_byte (λ byte. not (is_break byte)) (λ _ is_byte. grind (is_byte)) (x ∷ rest) (grind only is)
+
+-- No name and no value of any headers holds a carriage return, a line feed, or a NUL, so none starts another line. What
+-- it asks of the headers, the clause `holds` of `Headers::iter` and of each other reader gives.
+pub no_line_break : (headers : message-headers-Headers) → AreFields headers.fields
+    → all (λ pair. is_unbroken pair.0 && is_unbroken pair.1) (pairs_of headers) ≡ true
+no_line_break headers = by_fields headers.fields
+  where
+  by_fields : (fields : List message-headers-Field) → AreFields fields
+      → all (λ pair. is_unbroken pair.0 && is_unbroken pair.1) (pairs_of (record { fields = fields })) ≡ true
+  by_fields [] _ = refl
+  by_fields (field ∷ rest) are =
+      grind only (token_unbroken field.name (grind only are),
+        weaker_test is_value_byte (λ byte. not (is_break byte)) (λ _ is_byte. grind (is_byte)) field.value
+          (grind only are),
+        by_fields rest (grind only are))
+
+-- ---- The method
+
+-- The text of a method is the one it was read from.
+pub method_reads_back : (text : List ℕ) (method : message-method-Method) → method_of text ≡ Ok method
+    → method_text method ≡ text
+method_reads_back text method is = by_name (find (has_text text) named_methods) (token_fault text) refl refl
+  where
+  by_name : (named : Option message-method-Method) (fault : Option ℕ) → find (has_text text) named_methods ≡ named
+      → token_fault text ≡ fault → method_text method ≡ text
+  by_name (some known) _ named_is _ =
+      let found = found_passes (has_text text) named_methods known named_is in
+      grind only (is, named_is, (text_eq-eq (method_text known) text).0 found)
+  by_name none (some offset) named_is fault_is = absurd (grind only (is, named_is, fault_is))
+  by_name none none named_is fault_is = grind only (is, named_is, fault_is)

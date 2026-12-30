@@ -1,0 +1,35 @@
+-- How long a peer can keep the server waiting in all.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.rattlebell__http_async.specs.Pace use
+    KeepHeadWait, KeepPace, Pace, Wait, after, all_earned, all_waited, for_bytes, for_head, for_next_head, in_flight,
+    new_pace, time_since_begun, time_until_begun, whole_time
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+
+paid_from : (pace : Pace) (waits : List Wait) → KeepPace pace waits
+    → all_waited waits ≤ pace.left + all_earned pace.grace pace.slowest waits
+paid_from pace [] _ = grind
+paid_from pace (for_bytes time bytes ∷ waits) (fits, keep) =
+    grind (paid_from (after pace (for_bytes time bytes)) waits keep, fits)
+paid_from pace (in_flight time bytes ∷ waits) (fits, keep) =
+    grind (paid_from (after pace (in_flight time bytes)) waits keep, fits)
+
+-- A peer that keeps the server waiting pays for it with bytes: all waits of a body or a response together take at most the
+-- grace and what the bytes earned.
+pub waits_are_paid : (grace slowest : ℕ) (waits : List Wait) → KeepPace (new_pace grace slowest) waits
+    → all_waited waits ≤ grace + all_earned grace slowest waits
+waits_are_paid grace slowest = paid_from (new_pace grace slowest)
+
+-- A head that has begun ends within its time, however many waits it takes.
+pub head_ends : (head : ℕ) (waits : List (ℕ × Bool)) → KeepHeadWait (for_head head) waits → whole_time waits ≤ head
+head_ends head [] _ = grind
+head_ends head ((time, _) ∷ waits) (fits, keep) = grind (head_ends (head - time) waits keep, fits)
+
+-- Behind another request, the first byte comes within `idle`, and the rest of the head within `head` from then on.
+pub next_head_ends : (idle head : ℕ) (waits : List (ℕ × Bool)) → KeepHeadWait (for_next_head idle head) waits
+    → time_until_begun waits ≤ idle × time_since_begun waits ≤ head
+next_head_ends idle head [] _ = (grind, grind)
+next_head_ends idle head ((time, true) ∷ waits) (fits, keep) = (grind (fits), head_ends head waits keep)
+next_head_ends idle head ((time, false) ∷ waits) (fits, keep) =
+    let rest = next_head_ends (idle - time) head waits keep in (grind (rest.0, fits), rest.1)
