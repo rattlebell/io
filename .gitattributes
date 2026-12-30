@@ -1,6 +1,5 @@
-# Files that only list others, one whole statement a line, in no order that means anything. Where two branches each add
-# lines, git keeps both. "Contracts and proofs" in CONTRIBUTING.md says how the lines stand. bell refuses a file that a
-# merge lists twice.
+# Files that only list others: where two branches each add lines, git keeps both. "Contracts and proofs" in
+# CONTRIBUTING.md says how the lines stand for that. bell refuses a file that a merge lists twice.
 /packages/*/specs/Lib.antt merge=union
 /packages/*/specs/Lemmas.antt merge=union
 /packages/*/lemmas/Laws.antt merge=union
