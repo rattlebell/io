@@ -1,0 +1,23 @@
+-- The statement that begins a transaction, after the page "BEGIN" of the PostgreSQL manual.
+
+from Prim.Native.Nat use ℕ
+from Rattle.rattlebell__postgres_async.types use
+    ReadCommitted, RepeatableRead, Serializable, transaction_options-IsolationLevel,
+    transaction_options-TransactionOptions
+from RattleGenerated.Prelude use cond
+from std.List use List, [], ◌++◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+abbrev pub level : transaction_options-IsolationLevel → List ℕ
+level ReadCommitted = bytes "READ COMMITTED"
+level RepeatableRead = bytes "REPEATABLE READ"
+level Serializable = bytes "SERIALIZABLE"
+
+-- What is not asked for is not written, so the settings of the session hold for it.
+abbrev pub isolation : Option transaction_options-IsolationLevel → List ℕ
+isolation none = []
+isolation (some it) = bytes " ISOLATION LEVEL " ++ level it
+
+abbrev pub begin : transaction_options-TransactionOptions → List ℕ
+begin options = bytes "BEGIN" ++ isolation options.isolation ++ cond options.is_read_only (bytes " READ ONLY") []

@@ -1,0 +1,28 @@
+-- The bytes behind the first `sent` ones are what is left, also where the socket counts more than there were.
+from RattleGenerated.Prelude use ThisTarget
+mod Session ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+use Rattle.rattlebell__postgres_async.crate.needs as needs
+from native.List use drop, length
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+taken : (sent count : ℕ) (bytes : List ℕ) → drop (sent + count) bytes ≡ drop count (drop sent bytes)
+taken zero count bytes = grind
+taken (suc sent) zero [] = grind
+taken (suc sent) (suc count) [] = grind
+taken (suc sent) count (_ ∷ bytes) = grind (taken sent count bytes)
+
+all_taken : (count : ℕ) (bytes : List ℕ) → length bytes ≤ count → drop count bytes ≡ []
+all_taken zero [] _ = grind
+all_taken (suc count) [] _ = grind
+all_taken zero (_ ∷ _) few = absurd (grind few)
+all_taken (suc count) (_ ∷ bytes) few = grind (all_taken count bytes (grind few))
+
+pub session-impl-Session-mark_sent-returns-clause-rest {𝓁} :
+    needs.session-impl-Session-mark_sent-returns-clause-rest-goal {𝓁}
+session-impl-Session-mark_sent-returns-clause-rest known =
+    let session = known.args.self.old in
+    let count = known.args.count in
+    grind (known, taken session.sent count session.unsent, all_taken (session.sent + count) session.unsent)

@@ -1,0 +1,40 @@
+-- The pause of a subscription: the shift of the code is the power of the spec, and both reach the bound.
+from RattleGenerated.Prelude use ThisTarget
+mod Listening ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌≤◌, ◌^◌
+from Rattle.core.specs.Lemmas.Auto use with_powers
+use Rattle.rattlebell__postgres_async.crate.needs as needs
+from RattleGenerated.Prelude use leb, min
+from native.Bits use two-pow-le-two-pow
+from std.Bool use Bool, false, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- From the tenth failure on the bound holds, so it is no matter how far the shift goes there.
+bounded : (doublings : ℕ) → 9 ≤ doublings → min (100 * 2 ^ doublings) 30000 ≡ 30000
+bounded doublings many = grind (two-pow-le-two-pow 9 doublings many)
+
+capped : (doublings : ℕ) → min (100 * 2 ^ min doublings 63) 30000 ≡ min (100 * 2 ^ doublings) 30000
+capped doublings = by_order (leb doublings 63) refl
+  where
+  by_order : (is_within : Bool) → leb doublings 63 ≡ is_within
+      → min (100 * 2 ^ min doublings 63) 30000 ≡ min (100 * 2 ^ doublings) 30000
+  by_order true is =
+      let same : min doublings 63 ≡ doublings = grind is in
+      ap (λ it. min (100 * 2 ^ it) 30000) same
+  by_order false is =
+      let same : min doublings 63 ≡ 63 = grind is in
+      ap (λ it. min (100 * 2 ^ it) 30000) same ∙ bounded 63 grind ∙ sym (bounded doublings (grind is))
+
+pub listening-impl-Listening-fail-returns-clause-pause {𝓁} :
+    needs.listening-impl-Listening-fail-returns-clause-pause-goal {𝓁}
+listening-impl-Listening-fail-returns-clause-pause known =
+    grind (with_powers, known, capped known.args.self.old.failures, bounded known.args.self.old.failures)
+
+pub listening-impl-Listening-break_down-returns-clause-pause {𝓁} :
+    needs.listening-impl-Listening-break_down-returns-clause-pause-goal {𝓁}
+listening-impl-Listening-break_down-returns-clause-pause known = grind (known)
+
+pub listening-impl-Listening-break_down-returns-clause-counts {𝓁} :
+    needs.listening-impl-Listening-break_down-returns-clause-counts-goal {𝓁}
+listening-impl-Listening-break_down-returns-clause-counts known = grind (known)
