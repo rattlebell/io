@@ -4,6 +4,9 @@
 //! cookie. The pair of name and value is read by the package that reads it on the server, so a client keeps what the
 //! server gets back as the same cookie. That refuses one without a name, which the draft would take.
 
+use std::lang::rust::native::{Ord, PartialEq};
+use std::marker::Model;
+
 use rattlebell__cookie::Cookies;
 use rattlebell__datetime::DateTime;
 
@@ -37,28 +40,51 @@ pub(crate) struct Cookie {
     pub(crate) is_secure: bool,
     /// `None` where it lives as long as the jar.
     expiry: Option<DateTime>,
+    ghost keeps_rules: {
+        specs.reading.KeepsRules (specs.reading.cookie name value domain is_host_only path is_secure expiry)
+    },
+}
+
+impl Model for Cookie {
+    ghost Value = { specs.reading.Cookie };
+    ghost Cookie = {
+        λ name value domain is_host_only path is_secure expiry.
+          specs.reading.cookie name value domain is_host_only path is_secure expiry
+    };
 }
 
 impl Cookie {
-    pub(crate) fn is_expired(&self, now: DateTime) -> bool {
-        self.expiry.is_some_and(|expiry| expiry <= now)
+    #[total]
+    pub(crate) fn is_expired(&self, now: DateTime) -> bool
+        ensures { result ≡ specs.reading.is_expired now self.now }
+    {
+        self.expiry.is_some_and(|expiry| expiry.cmp(&now).is_le())
     }
 }
 
 /// The cookie `set_cookie` sets in a response from `place`, which may be expired already, as one that removes another
 /// is. `None` where a rule refuses it.
-pub(crate) fn read_cookie(place: &Place<'_>, set_cookie: &[u8], now: DateTime) -> Option<Cookie> {
+#[total]
+pub(crate) fn read_cookie(place: &Place<'_>, set_cookie: &[u8], now: DateTime) -> Option<Cookie>
+    ensures {
+        elim result [
+        | None ↦ specs.reading.is_refused place.now set_cookie.now ≡ true
+        | Some cookie ↦
+            (specs.reading.is_refused place.now set_cookie.now ≡ false)
+              × specs.reading.IsSetBy place.now set_cookie.now now cookie
+        ]
+    }
+{
     if set_cookie.iter().any(|byte| byte.is_ascii_control() && *byte != b'\t') {
         return None;
     }
-    let mut pieces = set_cookie.split(|byte| *byte == b';');
-    let pair = Cookies::new(pieces.next()?).pairs().next()?.ok()?;
-    if pair.name().len() + pair.value().len() > MAX_PAIR_BYTES {
-        return None;
-    }
-    let mut attributes = Attributes::default();
-    for piece in pieces {
+    let (pair, mut rest) = cut_at(set_cookie, b';');
+    let pair = Cookies::new(pair).pairs().next()?.ok()?;
+    let mut attributes = Attributes { domain: None, path: None, is_secure: false, max_age: None, expires: None };
+    while !rest.is_empty() {
+        let (piece, later) = cut_at(rest, b';');
         attributes.read(piece, now);
+        rest = later;
     }
     let is_secure = attributes.is_secure;
     if is_secure && !place.is_secure {
@@ -66,13 +92,16 @@ pub(crate) fn read_cookie(place: &Place<'_>, set_cookie: &[u8], now: DateTime) -
     }
     let (domain, is_host_only) = domain_of(place, attributes.domain)?;
     let path = match attributes.path {
-        Some(path) if path.starts_with(b"/") => path,
+        Some(path) if matches!(path.first(), Some(b'/')) => path,
         _ => place.default_path().as_bytes(),
     };
-    if domain.len() > MAX_ATTRIBUTE_BYTES || path.len() > MAX_ATTRIBUTE_BYTES {
+    if pair.name().len() + pair.value().len() > MAX_PAIR_BYTES
+        || domain.len() > MAX_ATTRIBUTE_BYTES
+        || path.len() > MAX_ATTRIBUTE_BYTES
+    {
         return None;
     }
-    let is_of_host = is_secure && is_host_only && attributes.path.is_some() && path == b"/";
+    let is_of_host = is_secure && is_host_only && attributes.path.is_some() && path.eq(b"/");
     if (has_prefix(pair.name(), SECURE_PREFIX) && !is_secure) || (has_prefix(pair.name(), HOST_PREFIX) && !is_of_host) {
         return None;
     }
@@ -88,20 +117,37 @@ pub(crate) fn read_cookie(place: &Place<'_>, set_cookie: &[u8], now: DateTime) -
 }
 
 /// The attributes a client reads, of each name the last one that holds.
-#[derive(Default)]
 struct Attributes<'a> {
-    /// The instant `Max-Age` ends at.
-    max_age: Option<DateTime>,
-    expires: Option<DateTime>,
     domain: Option<&'a [u8]>,
     path: Option<&'a [u8]>,
     is_secure: bool,
+    /// The instant `Max-Age` ends at.
+    max_age: Option<DateTime>,
+    expires: Option<DateTime>,
+}
+
+impl<'a> Model for Attributes<'a> {
+    ghost Value = { specs.reading.Attributes };
+    ghost Attributes = {
+        λ domain path is_secure max_age expires. record {
+          named = specs.reading.named (specs.map (λ it. it.now) domain) (specs.map (λ it. it.now) path) is_secure;
+          max_age = max_age;
+          expires = expires;
+        }
+    };
 }
 
 impl<'a> Attributes<'a> {
     /// Takes the attribute `piece`. One of another name is ignored, `HttpOnly` and `SameSite` among them, since a
     /// program has neither scripts nor a site.
-    fn read(&mut self, piece: &'a [u8], now: DateTime) {
+    #[total]
+    fn read(&mut self, piece: &'a [u8], now: DateTime)
+        ensures names { self.new.named ≡ specs.reading.with_attribute self.old.named piece.now }
+        ensures lives {
+            specs.reading.EndsInTime now self.old.max_age → specs.reading.EndsInTime now self.old.expires
+              → specs.reading.EndsInTime now self.new.max_age × specs.reading.EndsInTime now self.new.expires
+        }
+    {
         let (name, value) = split_at_equals(piece);
         if value.len() > MAX_ATTRIBUTE_BYTES {
             return;
@@ -125,36 +171,44 @@ impl<'a> Attributes<'a> {
 }
 
 /// The instant a `Max-Age` of `value` ends at, or `None` where it is no decimal with an optional minus.
-fn read_max_age(value: &[u8], now: DateTime) -> Option<DateTime> {
-    let (digits, is_negative) = match value.strip_prefix(b"-") {
-        Some(digits) => (digits, true),
-        None => (value, false),
+#[total]
+fn read_max_age(value: &[u8], now: DateTime) -> Option<DateTime>
+    ensures { specs.reading.EndsInTime now result }
+{
+    let (digits, is_negative) = match value {
+        [b'-', digits @ ..] => (digits, true),
+        _ => (value, false),
     };
     if digits.is_empty() || !digits.iter().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    // Cut at each digit, so that no number of digits overflows.
-    let seconds =
-        digits.iter().fold(0, |seconds, digit| (seconds * 10 + i64::from(*digit - b'0')).min(MAX_AGE_SECONDS));
-    if is_negative || seconds == 0 {
+    // Of digits alone, only a number beyond an `i64` is refused.
+    let seconds = std::str::from_utf8(digits).ok()?.parse::<i64>().unwrap_or(i64::MAX).min(MAX_AGE_SECONDS);
+    if is_negative || seconds <= 0 {
         return Some(DateTime::MIN);
     }
     Some(after(now, seconds))
 }
 
 /// The instant `seconds` after `now`, or the last one there is.
-fn after(now: DateTime, seconds: i64) -> DateTime {
+#[total]
+fn after(now: DateTime, seconds: i64) -> DateTime
+    requires { pos 0 ≤ℤ seconds × seconds ≤ℤ pos 34560000 }
+    ensures { specs.reading.EndsInTime now (Some result) }
+{
     DateTime::from_unix(now.unix_seconds() + seconds, now.nanosecond()).unwrap_or(DateTime::MAX)
 }
 
 /// The domain of a cookie from `place` and whether it goes to that host alone, by the value of its `Domain`. `None`
 /// where the host may not set a cookie for that domain.
-fn domain_of(place: &Place<'_>, attribute: Option<&[u8]>) -> Option<(String, bool)> {
-    let named = attribute.unwrap_or(b"");
-    let domain = std::str::from_utf8(named.strip_prefix(b".").unwrap_or(named)).ok()?.to_ascii_lowercase();
+#[total]
+fn domain_of(place: &Place<'_>, attribute: Option<&[u8]>) -> Option<(String, bool)>
+    ensures { result ≡ specs.reading.domain_for place.now.host (specs.map (λ it. it.now) attribute) }
+{
+    let domain = std::str::from_utf8(named_domain(attribute)).ok()?.to_ascii_lowercase();
     // A name such as `localhost` may set a cookie for itself, and none for all below it.
     let is_top = is_single_label(&domain) && !is_address(&domain);
-    if domain.is_empty() || (is_top && domain == place.host) {
+    if domain.is_empty() || (is_top && domain.eq(&place.host)) {
         return Some((place.host.clone(), true));
     }
     if is_top || !domain_matches(&place.host, &domain) {
@@ -163,16 +217,47 @@ fn domain_of(place: &Place<'_>, attribute: Option<&[u8]>) -> Option<(String, boo
     Some((domain, false))
 }
 
+/// The domain that the value of a `Domain` names, without a dot at its start, or nothing for a cookie without one.
+#[total]
+fn named_domain(attribute: Option<&[u8]>) -> &[u8]
+    ensures { result.now ≡ specs.reading.named_domain (specs.map (λ it. it.now) attribute) }
+{
+    match attribute {
+        Some([b'.', named @ ..]) | Some(named) => named,
+        None => b"",
+    }
+}
+
 /// Whether `text` starts with `prefix` in any case.
-fn has_prefix(text: &str, prefix: &str) -> bool {
-    text.as_bytes().get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+#[total]
+fn has_prefix(text: &str, prefix: &str) -> bool
+    ensures { result ≡ specs.reading.has_prefix text.now prefix.now }
+{
+    match text.as_bytes().get(..prefix.len()) {
+        Some(start) => start.eq_ignore_ascii_case(prefix.as_bytes()),
+        None => false,
+    }
 }
 
 /// What stands before the first `=` of `piece` and what stands after it, both without the blanks around them. Without
 /// a `=`, all of it and nothing.
-fn split_at_equals(piece: &[u8]) -> (&[u8], &[u8]) {
-    match piece.iter().position(|byte| *byte == b'=') {
-        Some(equals) => (piece[..equals].trim_ascii(), piece[equals + 1..].trim_ascii()),
-        None => (piece.trim_ascii(), b""),
+#[total]
+fn split_at_equals(piece: &[u8]) -> (&[u8], &[u8])
+    ensures { (result.0.now, result.1.now) ≡ specs.reading.attribute piece.now }
+{
+    let (name, value) = cut_at(piece, b'=');
+    (name.trim_ascii(), value.trim_ascii())
+}
+
+/// What stands before the first `mark` of `text` and what stands after it. Without one, all of it and nothing.
+#[total]
+fn cut_at(text: &[u8], mark: u8) -> (&[u8], &[u8])
+    ensures { (result.0.now, result.1.now) ≡ specs.reading.cut_at mark text.now }
+{
+    let end = text.iter().position(|byte| *byte == mark).unwrap_or(text.len());
+    let (front, rest) = text.split_at_checked(end).unwrap_or((text, b""));
+    match rest {
+        [_, behind @ ..] => (front, behind),
+        [] => (front, rest),
     }
 }
