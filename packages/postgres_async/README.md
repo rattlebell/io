@@ -7,7 +7,8 @@ from `rattlebell__postgres`, the sockets from the program through [`rattlebell__
 A call may be dropped at any point, such as by a timeout: its answer reaches no later call, and the transaction or the
 lock it was about is ended before the connection does anything else.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+With `TlsMode::Require` no login ever goes over a connection without TLS, which `bell check` proves. "What is proven"
+below says what else is, which functions are total, and what is not proven.
 
 ## Example
 
@@ -86,7 +87,7 @@ Every call that waits is async and `#[unconfined]`, and so is each function that
   - `connect() -> Result<Connection, OpenError>`.
   - `pool(settings: PoolSettings) -> Pool`, and `subscribe(channels: Vec<Channel>) -> Subscription`.
   - `cancel(request: &CancelRequest) -> Result<(), OpenError>`: asks the server to cancel what the connection of
-    `request` runs.
+    `request` runs, within TLS where that connection has it or `TlsMode::Require` asks for it.
 - `Connection`, one session:
   - `query(sql, parameters: &[Value]) -> Result<Vec<Row>, Error>`, and `execute` alike, which gives the number of rows.
   - `run(statements: &[Statement]) -> Result<Vec<Answer>, Error>`: several statements in one go, in one transaction.
@@ -151,6 +152,42 @@ Any other parameter is an error, and so is `channel_binding=require`, which some
 out. `sslrootcert=system` beside `disable`, `allow`, or `prefer` is an error as in libpq, since these go on without a
 check of the certificate. A URL that names no user is one too, since this package reads neither the user of the system,
 nor the variables of libpq, nor its password file.
+
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- **With `TlsMode::Require` no login and no request to cancel goes over a connection without TLS.** Each of the two is
+  written by one function that asks for a connection within TLS then, and every caller of it is proven to have one.
+- **The ways to a server are those of the table of `sslmode` in the manual of libpq.** `TlsMode::first_way` and
+  `TlsMode::second_way` never name a way twice, `disable` and `require` have no second one, and a wrong password, the
+  SQLSTATE `28P01`, leads to none. `config::choose_failure` gives the second failure, or the first one where the server
+  refused the second way as such or has no TLS.
+- **The login says what the `Config` says**: the user, the database, the password, and the parameters in their order,
+  with `ResponseLimits::message` as the longest message. The password may go in clear text only within TLS, and only
+  with `Config::is_clear_text_password_allowed`.
+- **The name of a channel cannot leave its quotes.** `Channel::new` takes each text of 1 to 63 bytes without a zero
+  byte, and gives `Empty`, `TooLong`, or `ZeroByte` for any other. `Channel::listen_statement` is `LISTEN` and the name
+  in quotes, each quote of its own doubled. By the law `name_read_back` the server reads that back as the name, up to
+  the last quote, so nothing of a name is taken as SQL.
+- **The pause of a subscription doubles up to 30 seconds.** After the first failure in a row it is at most 100
+  milliseconds, and at least half of the most. A connection that stood for 30 seconds starts the count anew. The other
+  methods of `listening::Listening` are exact too, such as that a silent server is asked once and then given up.
+- `TransactionOptions::begin_statement` names the isolation level and `READ ONLY` where the options ask for them, and
+  nothing else.
+- `Session::mark_sent` takes as many bytes from the front of `Session::unsent` as the socket took, or all of them where
+  it counts more, and changes nothing else.
+
+The functions named here are total: they never panic and always end. Every other one is partial, so a `#[total]` caller
+cannot call it.
+
+Not proven:
+
+- What `Database::connect` and `Database::cancel` give back. Their deadline is `timeout` of `beasync`, which does not
+  say that it passes on what it waited for. The claims above hold for all that is written on the way.
+- That a connection within TLS protects what it carries. That is the word of `rattlebell__tls_async`.
+- Anything of `Config::from_url`, of the answers and the data of COPY that a `Session` reads, of `Row`, and of `Pool`.
+  The tests hold these.
 
 ## How it behaves
 
