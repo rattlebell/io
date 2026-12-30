@@ -66,14 +66,7 @@ impl Cookie {
 /// is. `None` where a rule refuses it.
 #[total]
 pub(crate) fn read_cookie(place: &Place<'_>, set_cookie: &[u8], now: DateTime) -> Option<Cookie>
-    ensures {
-        elim result [
-        | None ↦ specs.reading.is_refused place.now set_cookie.now ≡ true
-        | Some cookie ↦
-            (specs.reading.is_refused place.now set_cookie.now ≡ false)
-              × specs.reading.IsSetBy place.now set_cookie.now now cookie
-        ]
-    }
+    ensures { specs.reading.Sets place.now set_cookie.now now result }
 {
     if set_cookie.iter().any(|byte| byte.is_ascii_control() && *byte != b'\t') {
         return None;
@@ -112,7 +105,7 @@ pub(crate) fn read_cookie(place: &Place<'_>, set_cookie: &[u8], now: DateTime) -
         is_host_only,
         path: path.to_vec(),
         is_secure,
-        expiry: attributes.max_age.or(attributes.expires),
+        expiry: attributes.max_age.or(attributes.expires).map(|expiry| expiry.min(after(now, MAX_AGE_SECONDS))),
     })
 }
 
@@ -127,13 +120,10 @@ struct Attributes<'a> {
 }
 
 impl<'a> Model for Attributes<'a> {
-    ghost Value = { specs.reading.Attributes };
+    ghost Value = { specs.reading.Named };
     ghost Attributes = {
-        λ domain path is_secure max_age expires. record {
-          named = specs.reading.named (specs.map (λ it. it.now) domain) (specs.map (λ it. it.now) path) is_secure;
-          max_age = max_age;
-          expires = expires;
-        }
+        λ domain path is_secure max_age expires.
+          specs.reading.named (specs.map (λ it. it.now) domain) (specs.map (λ it. it.now) path) is_secure
     };
 }
 
@@ -142,11 +132,7 @@ impl<'a> Attributes<'a> {
     /// program has neither scripts nor a site.
     #[total]
     fn read(&mut self, piece: &'a [u8], now: DateTime)
-        ensures names { self.new.named ≡ specs.reading.with_attribute self.old.named piece.now }
-        ensures lives {
-            specs.reading.EndsInTime now self.old.max_age → specs.reading.EndsInTime now self.old.expires
-              → specs.reading.EndsInTime now self.new.max_age × specs.reading.EndsInTime now self.new.expires
-        }
+        ensures { self.new ≡ specs.reading.with_attribute self.old piece.now }
     {
         let (name, value) = split_at_equals(piece);
         if value.len() > MAX_ATTRIBUTE_BYTES {
@@ -154,7 +140,7 @@ impl<'a> Attributes<'a> {
         }
         if name.eq_ignore_ascii_case(b"expires") {
             if let Some(expiry) = parse_cookie_date(value) {
-                self.expires = Some(expiry.min(after(now, MAX_AGE_SECONDS)));
+                self.expires = Some(expiry);
             }
         } else if name.eq_ignore_ascii_case(b"max-age") {
             if let Some(expiry) = read_max_age(value, now) {
@@ -172,9 +158,7 @@ impl<'a> Attributes<'a> {
 
 /// The instant a `Max-Age` of `value` ends at, or `None` where it is no decimal with an optional minus.
 #[total]
-fn read_max_age(value: &[u8], now: DateTime) -> Option<DateTime>
-    ensures { specs.reading.EndsInTime now result }
-{
+fn read_max_age(value: &[u8], now: DateTime) -> Option<DateTime> {
     let (digits, is_negative) = match value {
         [b'-', digits @ ..] => (digits, true),
         _ => (value, false),
@@ -193,7 +177,7 @@ fn read_max_age(value: &[u8], now: DateTime) -> Option<DateTime>
 /// The instant `seconds` after `now`, or the last one there is.
 #[total]
 fn after(now: DateTime, seconds: i64) -> DateTime
-    requires { pos 0 ≤ℤ seconds × seconds ≤ℤ pos 34560000 }
+    requires { pos 0 ≤ℤ seconds × seconds ≤ℤ pos specs.reading.longest_life }
     ensures { specs.reading.EndsInTime now (Some result) }
 {
     DateTime::from_unix(now.unix_seconds() + seconds, now.nanosecond()).unwrap_or(DateTime::MAX)
