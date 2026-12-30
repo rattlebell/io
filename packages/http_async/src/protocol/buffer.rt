@@ -4,6 +4,7 @@ use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use super::fault::Fault;
+use crate::message::find_byte;
 
 /// The bytes of a peer that no request has taken yet. `Debug` shows their count alone, as they may hold a credential.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -77,7 +78,7 @@ impl Buffer {
               ≡ specs.lines.line_of most too_long (specs.reading.unread self.old)
         }
     {
-        let line_feed = self.bytes[self.searched..].iter().position(|byte| *byte == b'\n');
+        let line_feed = find_byte(&self.bytes[self.searched..], b'\n');
         let end = match line_feed {
             Some(offset) => self.searched + offset,
             None => self.bytes.len(),

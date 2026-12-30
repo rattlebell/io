@@ -51,12 +51,21 @@ pub(crate) fn to_text(bytes: &[u8]) -> Option<&str>
     std::str::from_utf8(bytes).ok()
 }
 
+/// The index of the first such byte, or `None` where there is none.
+#[total]
+pub(crate) fn find_byte(text: &[u8], byte: u8) -> Option<usize>
+    ensures gives { result ≡ specs.syntax.place_of byte text.now }
+    ensures within { elim result [ Some place ↦ place < length text.now | None ↦ ⊤ ] }
+{
+    text.iter().position(|it| *it == byte)
+}
+
 /// What stands before the first such byte and what stands behind it, or `None` where there is none.
 #[total]
 pub(crate) fn split_at_byte(text: &[u8], byte: u8) -> Option<(&[u8], &[u8])>
     ensures { specs.in_some specs.syntax.pair_shown result ≡ specs.syntax.cut_at byte text.now }
 {
-    let place = text.iter().position(|it| *it == byte)?;
+    let place = find_byte(text, byte)?;
     Some((&text[..place], &text[place + 1..]))
 }
 
