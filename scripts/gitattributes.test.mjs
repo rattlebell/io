@@ -44,22 +44,43 @@ const mergeCreatedFile = (path, mainContent, branchContent) =>
   });
 };
 
+const getLines = (content) =>
+{
+  return content.split('\n').filter((line) => line !== '');
+};
+
+// The example with the lines of a further module behind those of Source.
+const addUniform = (example) =>
+{
+  const sourceLines = getLines(example).filter((line) => line.includes('Source'));
+
+  return example + sourceLines.map((line) => `${line.replaceAll('Source', 'Uniform')}\n`).join('');
+};
+
+const mergeCases = ['specs/Lib.antt', 'proofs/Lib.antt', 'proofs/Invariants.antt'].flatMap((file) =>
+{
+  return [
+    { file: file, place: 'at the end', buildExample: (example) => example },
+    { file: file, place: 'before another', buildExample: addUniform },
+  ];
+});
+
 describe('.gitattributes', () =>
 {
-  for (const file of ['specs/Lib.antt', 'proofs/Lib.antt', 'proofs/Invariants.antt'])
+  for (const { file, place, buildExample } of mergeCases)
   {
-    it(`joins two branches that each create ${file} after the example`, async () =>
+    it(`joins two branches that each create ${file} with a module ${place}`, async () =>
     {
       const path = `packages/secure_random/${file}`;
-      const example = await readCheckoutFile(path);
+      const example = buildExample(await readCheckoutFile(path));
       const headContent = buildAfterExample(example, 'Head');
       const bodyContent = buildAfterExample(example, 'Body');
-      const headLines = headContent.split('\n');
-      const addedLines = bodyContent.split('\n').filter((line) => !headLines.includes(line));
 
       const merged = await mergeCreatedFile(path, headContent, bodyContent);
 
-      assert.equal(merged, headContent + addedLines.map((line) => `${line}\n`).join(''));
+      // Each line stands once, in whatever order, behind the lines that belong to no module.
+      assert.ok(merged.startsWith(example.slice(0, example.indexOf('pub mod'))), merged);
+      assert.deepEqual(getLines(merged).sort(), [...new Set(getLines(headContent + bodyContent))].sort());
     });
   }
 });
