@@ -28,9 +28,9 @@ from Rattle.rattlebell__http_client_async.crate.proofs.Marks use list_eq-eq
 from Rattle.rattlebell__http_client_async.crate.proofs.Selecting use IsFirst, none_passes, numbered, placed, selects
 from Rattle.rattlebell__http_client_async.specs.Domain use Place
 from Rattle.rattlebell__http_client_async.specs.Jar use
-    FirstLeaves, IsOrderedBy, IsTestedBy, Jar, KeepsBounds, KeepsTo, Kept, MakesRoom, Takes, by_use, by_worth, going,
-    goes_to, is_of, is_same_cookie, jar, longest_path_first, most_cookies, most_of_domain, named_values, next_use,
-    overlays, place_of, touched, used_at, would_overlay
+    FirstLeaves, IsOrderedBy, IsTestedBy, Jar, KeepsBounds, KeepsTo, Kept, MakesRoom, Takes, by_use, by_worth, goes_to,
+    going_as_created, is_of, is_same_cookie, jar, longest_path_first, most_cookies, most_of_domain, named_values,
+    next_use, overlays, place_of, touched, used_at, would_overlay
 from Rattle.rattlebell__http_client_async.specs.Reading use Cookie, is_expired
 from Rattle.std.contracts use string-String-read-Hidden
 from RattleOwnership.References use MutValue, RefValue
@@ -534,7 +534,7 @@ path_total = backward (total_on (λ (it : RefValue Cookie). length it.now.path) 
 pub cookies-jar-going-returns {𝓁} : needs.cookies-jar-going-returns-goal {𝓁}
 cookies-jar-going-returns known =
     let to = known.args.place.now in
-    let chosen : values known.collect-going.result ≡ going to known.args.kept.now =
+    let chosen : values known.collect-going.result ≡ going_as_created to known.args.kept.now =
       ap values (collects known.collect-going.ensures.value
         (mapped (λ held. record { now = held.cookie }) known.map.ensures.value
           (filtered (λ held. goes_to to held.cookie) known.filter.ensures.value (items known.iter.ensures.value) grind)
@@ -573,7 +573,7 @@ cookies-jar-header_of-returns known =
     grind (pairs, same, is, joined_sent)
 
 mod _ (to : Place) (count : ℕ) where
-  touched_goes : (kept : List Kept) → going to (touched to count kept) ≡ going to kept
+  touched_goes : (kept : List Kept) → going_as_created to (touched to count kept) ≡ going_as_created to kept
   touched_goes [] = refl
   touched_goes (held ∷ rest) = by_bool (goes_to to held.cookie) (λ yes. grind only (yes, touched_goes rest))
     λ no. grind only (no, touched_goes rest)

@@ -65,6 +65,7 @@ impl CookieJar {
     pub fn new() -> CookieJar
         ensures { result ≡ specs.jar.jar [] 0 }
     {
+        // Not `CookieJar::default()`: a derived `default` is not total, so no total function may call it.
         CookieJar { kept: Vec::new(), uses: 0 }
     }
 
@@ -214,7 +215,7 @@ fn touch(kept: &mut [Kept], place: &Place<'_>, last_use: u64)
 #[total]
 fn going<'a>(kept: &'a [Kept], place: &Place<'_>) -> Vec<&'a Cookie>
     ensures {
-        specs.jar.IsOrdered (specs.jar.going place.now kept.now) (specs.jar.values result)
+        specs.jar.IsOrdered (specs.jar.going_as_created place.now kept.now) (specs.jar.values result)
     }
 {
     let mut going: Vec<&Cookie> =

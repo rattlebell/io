@@ -7,7 +7,7 @@ pub(crate) struct Shelf<K, V> {
     most: usize,
     /// The one asked for last stands at the end.
     entries: Vec<(K, V)>,
-    ghost has_room: { 0 < most },
+    ghost holds_one: { 0 < most },
     ghost is_bounded: { length entries ≤ most },
 }
 
