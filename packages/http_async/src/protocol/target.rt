@@ -24,8 +24,8 @@ pub(super) fn parse_target(method: &Method, text: &str) -> Result<(Target, Optio
     parse_absolute_form(is_options, &url)
 }
 
-/// A client sends more bytes of a path unescaped than RFC 3986 allows, such as `[` and `|`, and no reader takes them
-/// for anything else.
+/// Whether the text is a path, with a query or none: a `/` first, and visible ASCII but `#` throughout. A client leaves
+/// more bytes unescaped than RFC 3986 allows, such as `[` and `|`, and no reader takes them for anything else.
 #[total]
 fn is_origin_form(text: &str) -> bool
     ensures { result ≡ specs.target.is_origin_form text.now }
