@@ -156,7 +156,8 @@ impl CookieJar {
     }
 }
 
-/// Drops what one new cookie of `domain` put over a bound, which is one cookie for each bound at most.
+/// Drops what one new cookie of `domain` put over a bound, which is one cookie for each bound at most. The expired are
+/// gone already, since `store` drops them first.
 #[total]
 fn hold_bounds(kept: &mut Vec<Kept>, domain: &str)
     ensures { specs.jar.MakesRoom domain.now kept.old kept.new }
