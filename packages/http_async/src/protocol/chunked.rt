@@ -116,8 +116,8 @@ fn parse_size_line(line: &[u8]) -> Result<(u64, usize), Fault>
     Ok((size, extension.len()))
 }
 
-/// Whether the bytes begin an extension. Its quoted value holds the bytes a header value does: no control byte but a
-/// tab.
+/// Whether these bytes pass as extensions: a semicolon first, with blanks before it or none, and no control byte but a
+/// tab anywhere, as in the value of a header. Nothing reads them, so their grammar is held no further.
 #[total]
 fn is_extension(text: &[u8]) -> bool
     ensures { result ≡ specs.chunked.is_extension text.now }
