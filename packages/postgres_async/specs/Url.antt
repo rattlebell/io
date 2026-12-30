@@ -3,17 +3,21 @@
 -- `url`.
 --
 -- An `offset` is the place in the whole URL at which a text stands, in bytes.
+--
+-- The words that only the contracts of private functions write stand last, and may change with those functions.
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Numbers.Decimal use value_after
 from Rattle.core.specs.Text.Char use is_ascii_digit
 from Rattle.core.specs.Text.Str use in_lowercase, is_utf8
 from Rattle.core.specs.Traits.Cmp use text_eq
 from Rattle.core.types use time-Duration
+pub from Rattle.rattlebell__postgres.specs use lent
 from Rattle.rattlebell__postgres_async.specs.Config use fresh, mode, seconds
-from Rattle.rattlebell__postgres_async.specs.Texts use with_first
+from Rattle.rattlebell__postgres_async.specs.Texts use has_sign
 from Rattle.rattlebell__postgres_async.types use
     Allow, Disable, File, Host, NoUser, Parameter, Prefer, Require, Scheme, Syntax, System, Value, config-Config,
-    config-TlsMode, error-UrlError, url-Parameter, url-Piece, url-Reading
+    config-TlsMode, error-UrlError, url-Piece, url-Reading
 from Rattle.rattlebell__url.specs.Parse use parsed
 from Rattle.rattlebell__url.specs.Percent use decoded
 from Rattle.rattlebell__url.specs.Url use authority_text, ended, has_authority, host, host_str, started
@@ -21,8 +25,9 @@ from Rattle.rattlebell__url.types use
     InvalidByte, InvalidIpLiteral, InvalidPercentEscape, Ipv4, Ipv6, PortOutOfRange, error-ParseError, host-Host,
     url-Authority, url-Url
 from RattleGenerated.Prelude use Err, Ok, Result, cond, eqb, leb, length, ⊤
-from RattleLanguage.Options use any, bind, find
+from RattleLanguage.Options use all, bind, find
 from RattleOwnership.References use RefValue
+from native.List use drop, take
 from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
@@ -30,60 +35,23 @@ from std.Option use Option, map, none, some
 from std.Path use ◌≡◌
 from text.TextBytes use bytes
 
--- What an answer says where it lends its value.
-abbrev pub lent : {A : Type 0} → Option (RefValue A) → Option A
-lent = map λ it. it.now
-
-abbrev pub lent_pair : {A B : Type 0} → Option (RefValue A × RefValue B) → Option (A × B)
-lent_pair = map λ (it, rest). (it.now, rest.now)
-
--- Two texts and the byte between them are all of the text.
-abbrev pub AddsUp : (text : List ℕ) → Option (List ℕ × List ℕ) → Type 0
-AddsUp _ none = ⊤
-AddsUp text (some (front, back)) = length text ≡ length front + 1 + length back
-
-abbrev pub IsInside : (text : List ℕ) → (place : Option ℕ) → Type 0
-IsInside _ none = ⊤
-IsInside text (some place) = place < length text
-
--- Each place of the text, the one behind it, and the one after that are numbers of the machine.
-abbrev pub IsPlaced : (bits offset : ℕ) (text : List ℕ) → Type 0
-IsPlaced bits offset text = offset + length text + 1 < 2 ^ bits
-
-abbrev pub IsPlacedPart : (bits offset : ℕ) → Option (List ℕ) → Type 0
-IsPlacedPart _ _ none = ⊤
-IsPlacedPart bits offset (some text) = IsPlaced bits offset text
+-- Where the needle first stands in the text.
+abbrev pub first_place : (needle text : List ℕ) → Option ℕ
+first_place _ [] = none
+first_place needle (byte ∷ rest) =
+    cond (text_eq (take (length needle) (byte ∷ rest)) needle) (some 0)
+      (map (λ place. place + 1) (first_place needle rest))
 
 -- The bytes before the first `byte`, and those behind it.
-abbrev pub cut_at : (byte : ℕ) → List ℕ → Option (List ℕ × List ℕ)
-cut_at _ [] = none
-cut_at byte (first ∷ rest) = cond (eqb first byte) (some ([], rest)) (with_first first (cut_at byte rest))
+abbrev pub cut_at : (byte : ℕ) (text : List ℕ) → Option (List ℕ × List ℕ)
+cut_at byte text = map (λ place. (take place text, drop (place + 1) text)) (first_place [ byte ] text)
 
-abbrev pub starts_with : (front text : List ℕ) → Bool
-starts_with [] _ = true
-starts_with _ [] = false
-starts_with (wanted ∷ front) (byte ∷ text) = eqb byte wanted && starts_with front text
-
--- Where the first `%00` stands in the text.
 abbrev pub zero_escape : (text : List ℕ) → Option ℕ
-zero_escape [] = none
-zero_escape (byte ∷ rest) =
-    cond (starts_with (bytes "%00") (byte ∷ rest)) (some 0) (map (λ place. place + 1) (zero_escape rest))
-
--- The number of the digits behind `value`, unless it is larger than `most`, or one of them is no digit.
-abbrev pub number_from : (most value : ℕ) (digits : List ℕ) → Option ℕ
-number_from _ value [] = some value
-number_from most value (byte ∷ rest) =
-    let more = value * 10 + (byte - 0x30) in
-    cond (is_ascii_digit byte && leb more most) (number_from most more rest) none
+zero_escape = first_place (bytes "%00")
 
 abbrev pub ok_or : {A : Type 0} → error-UrlError → Option A → Result A error-UrlError
 ok_or error none = Err error
 ok_or _ (some it) = Ok it
-
-abbrev pub number : (most offset : ℕ) (digits : List ℕ) → Result ℕ error-UrlError
-number _ offset [] = Err (Value offset)
-number most offset digits = ok_or (Value offset) (number_from most 0 digits)
 
 abbrev pub and_then : {A B E : Type 0} → Result A E → (A → Result B E) → Result B E
 and_then (Ok value) next = next value
@@ -102,13 +70,10 @@ piece offset text = elim (decoded false 0 text) [
 abbrev pub text_of : url-Piece → Result (List ℕ) error-UrlError
 text_of piece = cond (is_utf8 piece.bytes) (Ok piece.bytes) (Err (Syntax piece.offset))
 
-abbrev pub holds : (sign : ℕ) (text : List ℕ) → Bool
-holds sign = any λ byte. eqb byte sign
-
 -- One host alone, so no comma, and no Unix socket, which begins with `/` or `@`.
 abbrev pub is_one_host : (text : List ℕ) → Bool
 is_one_host [] = false
-is_one_host (first ∷ rest) = not (eqb first 0x2f || eqb first 0x40) && not (holds 0x2c (first ∷ rest))
+is_one_host (first ∷ rest) = not (eqb first 0x2f || eqb first 0x40) && not (has_sign 0x2c (first ∷ rest))
 
 abbrev pub host_of : url-Piece → Result (List ℕ) error-UrlError
 host_of piece = and_then (text_of piece) λ text. cond (is_one_host text) (Ok text) (Err (Host piece.offset))
@@ -134,7 +99,7 @@ address_of_host text = elim (parsed (0x2f ∷ 0x2f ∷ text)) [
 
 -- Only an address of IPv6 has a colon, and a URL holds it in brackets.
 abbrev pub address : (text : List ℕ) → Option (ℕ ⊎ ℕ)
-address text = address_of_host (cond (holds 0x3a text) (bracketed text) text)
+address text = address_of_host (cond (has_sign 0x3a text) (bracketed text) text)
 
 abbrev pub address_of : url-Piece → Result (ℕ ⊎ ℕ) error-UrlError
 address_of piece = and_then (text_of piece) λ text. ok_or (Value piece.offset) (address text)
@@ -144,16 +109,32 @@ abbrev pub filled : (text : List ℕ) → Option (List ℕ)
 filled [] = none
 filled (first ∷ rest) = some (first ∷ rest)
 
+-- The text where it is digits alone.
+abbrev pub digits_of : url-Piece → Result (List ℕ) error-UrlError
+digits_of piece = cond (all is_ascii_digit piece.bytes) (Ok piece.bytes) (Err (Value piece.offset))
+
+-- The number that digits are, at least one of them, where it is at most `most`.
+abbrev pub number : (most : ℕ) (digits : List ℕ) → Option ℕ
+number _ [] = none
+number most (first ∷ rest) =
+    let value = value_after 0 (first ∷ rest) in cond (leb value most) (some value) none
+
+abbrev pub number_of : (most : ℕ) → url-Piece → Result ℕ error-UrlError
+number_of most piece = and_then (digits_of piece) λ digits. ok_or (Value piece.offset) (number most digits)
+
+-- No server listens at the port 0.
+abbrev pub usable_port : (offset port : ℕ) → Result ℕ error-UrlError
+usable_port offset port = cond (eqb port 0) (Err (Value offset)) (Ok port)
+
 abbrev pub port_of : url-Piece → Result ℕ error-UrlError
-port_of piece = and_then (number 65535 piece.offset piece.bytes) λ port.
-    cond (eqb port 0) (Err (Value piece.offset)) (Ok port)
+port_of piece = and_then (number_of 65535 piece) (usable_port piece.offset)
 
 -- The time that stands for ever.
 abbrev pub longest_wait : time-Duration
 longest_wait = record { secs = 2 ^ 64 - 1; nanos = 999999999 }
 
 abbrev pub wait_of : url-Piece → Result time-Duration error-UrlError
-wait_of piece = and_then (number (2 ^ 32 - 1) piece.offset piece.bytes) λ count.
+wait_of piece = and_then (number_of (2 ^ 32 - 1) piece) λ count.
     Ok (cond (eqb count 0) longest_wait (seconds count))
 
 -- The modes of libpq by their names. This package checks the certificate and its name in each that requires TLS.
@@ -163,27 +144,19 @@ modes = [
     (bytes "verify-ca", Require), (bytes "verify-full", Require)
   ]
 
--- A table that lends its names.
-abbrev pub shown : {A : Type 0} → List (RefValue (List ℕ) × A) → List (List ℕ × A)
-shown = std.List.map λ (known, it). (known.now, it)
-
 abbrev pub named : {A : Type 0} → (name : List ℕ) → List (List ℕ × A) → Option A
 named name table = map (λ (_, it). it) (find (λ (known, _). text_eq known name) table)
 
 abbrev pub mode_of : url-Piece → Result config-TlsMode error-UrlError
 mode_of piece = ok_or (Value piece.offset) (named piece.bytes modes)
 
--- The parameters a URL may have, by the names of libpq.
-abbrev pub parameters : List (List ℕ × url-Parameter)
-parameters = [
-    (bytes "host", url-Parameter.Host), (bytes "hostaddr", url-Parameter.HostAddress),
-    (bytes "port", url-Parameter.Port), (bytes "dbname", url-Parameter.Database),
-    (bytes "user", url-Parameter.User), (bytes "password", url-Parameter.Password),
-    (bytes "connect_timeout", url-Parameter.ConnectTimeout), (bytes "application_name", url-Parameter.Setting),
-    (bytes "options", url-Parameter.Setting), (bytes "sslmode", url-Parameter.SslMode),
-    (bytes "ssl", url-Parameter.Ssl), (bytes "sslrootcert", url-Parameter.SslRootCert),
-    (bytes "channel_binding", url-Parameter.ChannelBinding)
-  ]
+abbrev pub ssl_of : url-Piece → Result config-TlsMode error-UrlError
+ssl_of piece = cond (text_eq (bytes "true") piece.bytes) (Ok Require) (Err (Value piece.offset))
+
+-- No channel is bound, which `channel_binding` may allow and not require.
+abbrev pub binding_of : url-Piece → Result (Unit {0}) error-UrlError
+binding_of piece = cond (text_eq (bytes "disable") piece.bytes || text_eq (bytes "prefer") piece.bytes)
+    (Ok tt) (Err (Value piece.offset))
 
 -- What has been read so far, or the first thing that is wrong.
 abbrev pub Reads : Type 0
@@ -202,40 +175,53 @@ with_roots value reading = and_then (text_of value) λ path.
           (Ok (record reading { config = record config { roots = System }; system_roots = some value.offset }))
           (Ok (record reading { config = record config { roots = File path }; system_roots = none })))
 
--- A parameter replaces what stands before it, and a setting joins those before it. No channel is bound, which
--- `channel_binding` may allow and not require.
-abbrev pub with_value : url-Parameter → (name value : url-Piece) → url-Reading → Reads
-with_value url-Parameter.Host _ value reading =
-    changed (host_of value) reading λ host config. record config { host = host }
-with_value url-Parameter.HostAddress _ value reading =
-    changed (address_of value) reading λ address config. record config { address = some address }
-with_value url-Parameter.Port _ value reading =
-    changed (port_of value) reading λ port config. record config { port = port }
-with_value url-Parameter.Database _ value reading =
-    changed (text_of value) reading λ name config. record config { database = filled name }
-with_value url-Parameter.User _ value reading =
-    changed (text_of value) reading λ user config. record config { user = user }
-with_value url-Parameter.Password _ value reading =
-    changed (Ok value.bytes) reading λ password config. record config { password = filled password }
-with_value url-Parameter.ConnectTimeout _ value reading =
-    changed (wait_of value) reading λ wait config.
-      record config { deadlines = record config.deadlines { connect = wait } }
-with_value url-Parameter.Setting name value reading =
+-- What a parameter makes of its name, its value, and what has been read.
+abbrev pub Setter : Type 0
+Setter = (name value : url-Piece) → url-Reading → Reads
+
+abbrev pub with_setting : Setter
+with_setting name value reading =
     and_then (text_of name) λ name. changed (text_of value) reading λ value config.
       record config { parameters = config.parameters ++ [ (name, value) ] }
-with_value url-Parameter.SslMode _ value reading =
-    and_then (mode_of value) λ mode. Ok (record reading { mode = some mode })
-with_value url-Parameter.Ssl _ value reading =
-    cond (text_eq value.bytes (bytes "true")) (Ok (record reading { mode = some Require })) (Err (Value value.offset))
-with_value url-Parameter.SslRootCert _ value reading = with_roots value reading
-with_value url-Parameter.ChannelBinding _ value reading =
-    cond (text_eq value.bytes (bytes "disable") || text_eq value.bytes (bytes "prefer")) (Ok reading)
-        (Err (Value value.offset))
 
-abbrev pub with_parameter : (name value : url-Piece) → url-Reading → Reads
-with_parameter name value reading = elim (named name.bytes parameters) [
+-- The parameters a URL may have, by the names of libpq. Each replaces what stands before it, but for a setting, which
+-- joins those before it.
+abbrev pub parameters : List (List ℕ × Setter)
+parameters = [
+    (bytes "host", λ _ value reading. changed (host_of value) reading λ host config. record config { host = host }),
+    (bytes "hostaddr", λ _ value reading.
+      changed (address_of value) reading λ address config. record config { address = some address }),
+    (bytes "port", λ _ value reading. changed (port_of value) reading λ port config. record config { port = port }),
+    (bytes "dbname", λ _ value reading.
+      changed (text_of value) reading λ name config. record config { database = filled name }),
+    (bytes "user", λ _ value reading. changed (text_of value) reading λ user config. record config { user = user }),
+    (bytes "password", λ _ value reading.
+      changed (Ok value.bytes) reading λ password config. record config { password = filled password }),
+    (bytes "connect_timeout", λ _ value reading.
+      changed (wait_of value) reading λ wait config.
+        record config { deadlines = record config.deadlines { connect = wait } }),
+    (bytes "application_name", with_setting), (bytes "options", with_setting)
+  ]
+
+-- Those that say how to use TLS.
+abbrev pub tls_parameters : List (List ℕ × Setter)
+tls_parameters = [
+    (bytes "sslmode", λ _ value reading. and_then (mode_of value) λ mode. Ok (record reading { mode = some mode })),
+    (bytes "ssl", λ _ value reading. and_then (ssl_of value) λ mode. Ok (record reading { mode = some mode })),
+    (bytes "sslrootcert", λ _ value reading. with_roots value reading),
+    (bytes "channel_binding", λ _ value reading. and_then (binding_of value) λ _. Ok reading)
+  ]
+
+abbrev pub with_tls_parameter : Setter
+with_tls_parameter name value reading = elim (named name.bytes tls_parameters) [
       none ↦ Err (Parameter name.offset)
-    | some parameter ↦ with_value parameter name value reading
+    | some setter ↦ setter name value reading
+    ]
+
+abbrev pub with_parameter : Setter
+with_parameter name value reading = elim (named name.bytes parameters) [
+      none ↦ with_tls_parameter name value reading
+    | some setter ↦ setter name value reading
     ]
 
 abbrev pub text_at : (offset : ℕ) (text : List ℕ) → Result (List ℕ) error-UrlError
@@ -276,7 +262,7 @@ with_host offset (first ∷ rest) reading =
 abbrev pub with_port : (offset : ℕ) → Option ℕ → url-Reading → Reads
 with_port _ none reading = Ok reading
 with_port offset (some port) reading =
-    cond (eqb port 0) (Err (Value offset)) (Ok (record reading { config = record reading.config { port = port } }))
+    changed (usable_port offset port) reading λ port config. record config { port = port }
 
 abbrev pub with_server : (offset : ℕ) (host : List ℕ) (port : Option ℕ) → url-Reading → Reads
 with_server offset host port reading =
@@ -342,9 +328,6 @@ place (PortOutOfRange offset) = offset
 abbrev pub unread : url-Reading
 unread = record { config = fresh (bytes "localhost") []; mode = none; system_roots = none }
 
-abbrev pub authority_shown : url-Url → Option (List ℕ)
-authority_shown url = map authority_text url.authority
-
 abbrev pub with_authority : (offset : ℕ) → Option url-Authority → url-Reading → Reads
 with_authority _ none reading = Ok reading
 with_authority offset (some authority) reading =
@@ -378,3 +361,27 @@ config_of text = elim (parsed text) [
         | some scheme ↦ cond (is_scheme scheme && has_authority url) (settings_of text scheme url) (Err Scheme)
         ]
     ]
+
+-- Only the contracts of private functions write the words below, so these may change with them.
+abbrev pub lent_pair : {A B : Type 0} → Option (RefValue A × RefValue B) → Option (A × B)
+lent_pair = map λ (it, rest). (it.now, rest.now)
+
+abbrev pub authority_shown : url-Url → Option (List ℕ)
+authority_shown url = map authority_text url.authority
+
+-- Two texts and the byte between them are all of the text.
+abbrev pub AddsUp : (text : List ℕ) → Option (List ℕ × List ℕ) → Type 0
+AddsUp _ none = ⊤
+AddsUp text (some (front, back)) = length text ≡ length front + 1 + length back
+
+abbrev pub IsInside : (text : List ℕ) → (place : Option ℕ) → Type 0
+IsInside _ none = ⊤
+IsInside text (some place) = place < length text
+
+-- Each place of the text, the one behind it, and the one after that are numbers of the machine.
+abbrev pub IsPlaced : (bits offset : ℕ) (text : List ℕ) → Type 0
+IsPlaced bits offset text = offset + length text + 1 < 2 ^ bits
+
+abbrev pub IsPlacedPart : (bits offset : ℕ) → Option (List ℕ) → Type 0
+IsPlacedPart _ _ none = ⊤
+IsPlacedPart bits offset (some text) = IsPlaced bits offset text

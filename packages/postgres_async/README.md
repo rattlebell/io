@@ -138,22 +138,22 @@ of its own there, such as `@` or `/` in a password, is written as a percent esca
 | Parameter                                    | What it sets                                                      |
 | -------------------------------------------- | ----------------------------------------------------------------- |
 | `host`, `port`, `user`, `password`, `dbname` | the same as the part of the URL, in whose place it stands         |
-| `port`                                       | 1 to 65535 in digits, here and behind the host                    |
 | `hostaddr`                                   | the address to connect to; `host` still names the server for TLS  |
 | `sslmode`                                    | `disable`, `allow`, `prefer`, or `require`                        |
 | `sslmode=verify-ca`, `sslmode=verify-full`   | the same as `require`, which checks the certificate and the name  |
 | `ssl=true`                                   | the same as `sslmode=require`                                     |
 | `sslrootcert`                                | a PEM file with the roots, or `system`, which is the default      |
 | `sslrootcert=system`                         | also `sslmode=require` where the URL names no mode                |
-| `connect_timeout`                            | `Deadlines::connect` in seconds, in digits, with 0 for ever       |
+| `connect_timeout`                            | `Deadlines::connect` in seconds, with 0 for ever                  |
 | `application_name`, `options`                | settings of the session                                           |
 | `channel_binding`                            | `disable` or `prefer`, which change nothing                       |
 
 Each parameter replaces what stands before it, so of two with one name the last one counts, but for `application_name`
-and `options`, which are all sent in their order. Any other parameter is an error, and so is `channel_binding=require`,
-which some providers put into their URLs: take it out. `sslrootcert=system` beside `disable`, `allow`, or `prefer` is an error as in libpq, since these go on without a
-check of the certificate. A URL that names no user is one too, since this package reads neither the user of the system,
-nor the variables of libpq, nor its password file.
+and `options`, which are all sent in their order. A port is 1 to 65535, here and behind the host, and a number is digits
+alone, without a sign. Any other parameter is an error, and so is `channel_binding=require`, which some providers put
+into their URLs: take it out. `sslrootcert=system` beside `disable`, `allow`, or `prefer` is an error as in libpq, since
+these go on without a check of the certificate. A URL that names no user is one too, since this package reads neither
+the user of the system, nor the variables of libpq, nor its password file.
 
 ## What is proven
 
@@ -167,9 +167,10 @@ nor the variables of libpq, nor its password file.
   refused the second way as such or has no TLS.
 - **`Config::from_url` gives the settings of the section "The URL", or the first thing that is wrong and its place**, for
   every text. An unknown parameter, a value of the wrong kind, the port 0, and a URL without a user are refused, and
-  `sslrootcert=system` gives `TlsMode::Require` or an error, never a weaker mode. A URL that names no mode has
+  `sslrootcert=system` gives `TlsMode::Require` or an error, never a weaker mode. A URL with neither that nor a mode has
   `TlsMode::Prefer`. The grammar of a URL is the one that `rattlebell__url` states and proves.
-- `Config::new` holds the host and the user it is given, and the default of every other field.
+- `Config::new` holds the host and the user it is given, and the default of every other field. The `default` of
+  `Deadlines`, `ResponseLimits`, `RootsSource`, and `TlsMode` is the one their documentation names.
 - **The login says what the `Config` says**: the user, the database, the password, and the parameters in their order,
   with `ResponseLimits::message` as the longest message. The password may go in clear text only within TLS, and only
   with `Config::is_clear_text_password_allowed`.

@@ -3,7 +3,6 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Texts
 pub from Texts use texts as default_tactic
-pub mod Channel
 pub mod Listening
 pub mod Session
 pub mod Url

@@ -4,6 +4,7 @@ use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use crate::error::ChannelError;
+use crate::texts::has_sign;
 
 /// The most bytes of a name the server holds.
 const NAME_MAX: usize = 63;
@@ -28,8 +29,7 @@ impl Channel {
         if name.len() > NAME_MAX {
             return Err(ChannelError::TooLong);
         }
-        // Over the bytes, which the contract speaks of. `contains` states where a character begins.
-        if name.as_bytes().iter().any(|byte| *byte == 0) {
+        if has_sign(name, 0) {
             return Err(ChannelError::ZeroByte);
         }
         Ok(Channel { name: name.to_string() })

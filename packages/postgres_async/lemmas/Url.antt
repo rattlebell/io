@@ -1,177 +1,168 @@
--- The spec of a URL cuts a text where `split_once` cuts it, and sees the escape of a zero byte where `find` finds it.
--- The parts of a URL with their separators are all of it. These serve the proofs of the package alone.
+-- The spec of a URL finds a needle where `find` finds it, cuts a text where `split_once` cuts it, and reads the number
+-- that `parse` reads from digits. The parts of a URL with their separators are all of it, and so are the pieces of a
+-- text. These serve the proofs of the package alone.
 
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Lemmas.Text.Str use test_ascii
 from Rattle.core.specs.Lemmas.Text.Utf8 use encode_ascii
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_drop, at_front, drop_at
-from Rattle.core.specs.Text.Str.Pattern use EndIs, IsFirstMatch, Matcher, NoneStarts, StartsWith
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop
+from Rattle.core.specs.Numbers.Decimal use AreDigits, IsNumeral, ParsesNatural, value_after
+from Rattle.core.specs.Text.Char use is_ascii_digit
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Text.Str.Pattern use EndIs, Implies, IsFirstMatch, NoneStarts, StartsWith
 from Rattle.core.specs.Text.Utf8 use IsFirst, encode
-from Rattle.rattlebell__postgres_async.specs.Url use cut_at, pieces, starts_with, zero_escape
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__postgres_async.specs.Url use cut_at, first_place, number, pieces
 from Rattle.rattlebell__url.specs.Lemmas.Laws use shows_its_text
 from Rattle.rattlebell__url.specs.Parse use parsed
 from Rattle.rattlebell__url.specs.Url use authority_text, started
 from Rattle.rattlebell__url.types use url-Authority, url-Url
-from Rattle.std.specs.System.Io.Streams use lacks
-from RattleGenerated.Prelude use Ok
-from native.List use drop, get_elem?, length, length-append, take
-from std.Bool use false, true
+from RattleGenerated.Prelude use Err, Ok, Result, leb
+from RattleLanguage.Options use all
+from native.List use
+    drop, drop-drop, drop_left, get_elem?, length, length-append, take, take-append-drop, take_left
+from std.Bool use Bool, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use inl, ◌≢◌
+from std.Logic use inl, inr, ◌≢◌
 from std.Option use none, some, some_inj
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
-from text.TextBytes use bytes
 
--- What `split_once` looks for, given a separator.
-abbrev Starts : (separator : ℕ) → Matcher
-Starts separator = EndIs IsFirst (λ it. it ≡ separator)
+abbrev starts : (needle text : List ℕ) → Bool
+starts needle text = text_eq (take (length needle) text) needle
 
--- A sign of ASCII is one byte, so where a text starts with it, the byte is the first one.
-found_first : (separator : ℕ) (text : List ℕ) (len : ℕ)
-    → separator < 128
-    → Starts separator text (some len)
-    → (rest : List ℕ) × (text ≡ separator ∷ rest) × (len ≡ 1)
-found_first separator text len small (c, rest, (_, read), is, long) =
-    let whole : encode c ≡ [ separator ] = ap encode is ∙ encode_ascii small in
-    (rest, read ∙ ap (λ it. it ++ rest) whole, long ∙ ap length whole)
+starts_at : (first : ℕ) (needle text : List ℕ)
+    → starts (first ∷ needle) text ≡ true
+    → get_elem? text 0 ≡ some first
+starts_at first needle [] is = absurd (grind (is))
+starts_at first needle (byte ∷ text) is =
+    let same : take (suc (length needle)) (byte ∷ text) ≡ first ∷ needle = (text_eq-eq _ _).0 is in
+    grind (same)
 
-one_byte : (separator : ℕ) (match after rest : List ℕ)
-    → length match ≡ 1
-    → match ++ after ≡ separator ∷ rest
-    → match ++ after ≡ separator ∷ after
-one_byte separator [] after rest one same = absurd omega
-one_byte separator (only ∷ []) after rest one same = cc
-one_byte separator (_ ∷ _ ∷ _) after rest one same = absurd omega
-
-is_match : (separator : ℕ) (match after : List ℕ)
-    → separator < 128
-    → Starts separator (match ++ after) (some (length match))
-    → match ++ after ≡ separator ∷ after
-is_match separator match after small starts =
-    let (rest, is, one) = found_first separator (match ++ after) (length match) small starts in
-    one_byte separator match after rest one is
-
--- Where no match starts, the byte is another one.
-none_at : (separator : ℕ) (text : List ℕ) (high at : ℕ)
-    → separator < 128
-    → NoneStarts (Starts separator) text 0 high
+-- Where no match starts, the needle does not stand, since a sign of ASCII never stands within another sign of UTF-8.
+not_at : (first : ℕ) (needle text : List ℕ) (high at : ℕ)
+    → first < 128
+    → NoneStarts (StartsWith (first ∷ needle)) text 0 high
     → at < high
-    → get_elem? text at ≢ some separator
-none_at separator text high at small none_starts inside is =
-    let fits : at ≤ length text = omega only (at_bound text at is) in
-    let no_continuation : (byte : ℕ) → 0 < at → get_elem? text at ≡ some byte → byte / 64 ≢ 2 =
-      λ byte _ is_byte. omega only (small, some_inj.0 (sym is ∙ is_byte)) in
-    let starts : drop at text ≡ encode separator ++ drop (suc at) text =
-      drop_at text at is ∙ ap (λ it. it ++ drop (suc at) text) (sym (encode_ascii small)) in
-    none_starts at omega inside (fits, no_continuation) separator (drop (suc at) text) (inl omega, starts) refl
+    → at ≤ length text
+    → starts (first ∷ needle) (drop at text) ≡ false
+not_at first needle text high at small none_starts inside fits = by_bool (starts (first ∷ needle) (drop at text))
+    (λ is.
+      let here : get_elem? text at ≡ some first =
+        sym (at_drop text at) ∙ starts_at first needle (drop at text) is in
+      let no_continuation : (byte : ℕ) → 0 < at → get_elem? text at ≡ some byte → byte / 64 ≢ 2 =
+        λ byte _ is_byte. omega only (small, some_inj.0 (sym here ∙ is_byte)) in
+      absurd (none_starts at omega inside (fits, no_continuation) ((text_eq-eq _ _).0 is)))
+    (λ is_not. is_not)
 
-lacks_each : (separator : ℕ) (text : List ℕ)
-    → ((at : ℕ) → get_elem? text at ≢ some separator)
-    → lacks separator text ≡ true
-lacks_each _ [] _ = refl
-lacks_each separator (_ ∷ text) never = grind only (never 0, lacks_each separator text λ at. never (suc at))
+nowhere : (needle text : List ℕ)
+    → ((at : ℕ) → at < length text → starts needle (drop at text) ≡ false)
+    → first_place needle text ≡ none
+nowhere needle [] _ = refl
+nowhere needle (byte ∷ text) never =
+    grind (never 0 grind, nowhere needle text λ at inside. never (suc at) grind)
 
-free_before : (separator : ℕ) (text before behind : List ℕ)
-    → separator < 128
-    → text ≡ before ++ behind
-    → NoneStarts (Starts separator) text 0 (length before)
-    → lacks separator before ≡ true
-free_before separator text before behind small whole none_starts = lacks_each separator before λ at is.
-    let inside = at_bound before at is in
-    none_at separator text _ at small none_starts inside
-      (ap (λ it. get_elem? it at) whole ∙ at_front before behind at inside ∙ is)
+behind_others : (needle before behind : List ℕ)
+    → 0 < length behind
+    → ((at : ℕ) → at < length before → starts needle (drop at (before ++ behind)) ≡ false)
+    → starts needle behind ≡ true
+    → first_place needle (before ++ behind) ≡ some (length before)
+behind_others needle [] [] some_left _ _ = absurd (grind (some_left))
+behind_others needle [] (byte ∷ behind) _ _ is = grind (is)
+behind_others needle (byte ∷ before) behind some_left never is =
+    grind (never 0 grind, behind_others needle before behind some_left (λ at inside. never (suc at) grind) is)
 
-free_whole : (separator : ℕ) (text : List ℕ)
-    → separator < 128
-    → NoneStarts (Starts separator) text 0 (length text + 1)
-    → lacks separator text ≡ true
-free_whole separator text small none_starts = lacks_each separator text λ at is.
-    none_at separator text _ at small none_starts (omega only (at_bound text at is)) is
+-- What `find` says of its two answers.
+pub place_found : (first : ℕ) (needle text before match after : List ℕ)
+    → first < 128
+    → IsFirstMatch (StartsWith (first ∷ needle)) text 0 before match after
+    → first_place (first ∷ needle) text ≡ some (length before)
+place_found first needle text before match after small (whole, (long, same), none_starts) =
+    ap (first_place (first ∷ needle)) whole
+    ∙ behind_others (first ∷ needle) before (match ++ after) (grind (long, length-append))
+        (λ at inside. ap (λ it. starts (first ∷ needle) (drop at it)) (sym whole)
+          ∙ not_at first needle text _ at small none_starts inside (grind (whole, length-append)))
+        ((text_eq-eq _ _).1 (ap (λ it. take it (match ++ after)) (sym long) ∙ same))
 
-cut_free : (separator : ℕ) (text : List ℕ) → lacks separator text ≡ true → cut_at separator text ≡ none
-cut_free separator [] _ = refl
-cut_free separator (_ ∷ text) free = grind only (free, cut_free separator text)
+pub place_none : (first : ℕ) (needle text : List ℕ)
+    → first < 128
+    → NoneStarts (StartsWith (first ∷ needle)) text 0 (length text + 1)
+    → first_place (first ∷ needle) text ≡ none
+place_none first needle text small none_starts = nowhere (first ∷ needle) text λ at inside.
+    not_at first needle text _ at small none_starts grind grind
 
-cut_first : (separator : ℕ) (before after : List ℕ)
-    → lacks separator before ≡ true
-    → cut_at separator (before ++ separator ∷ after) ≡ some (before, after)
-cut_first separator [] after _ = grind
-cut_first separator (_ ∷ before) after free = grind only (free, cut_first separator before after)
+-- `split_once` looks for a sign, and one of ASCII is a text of one byte.
+sign_is_text : (sign : ℕ) → sign < 128 → Implies (EndIs IsFirst (λ it. it ≡ sign)) (StartsWith [ sign ])
+sign_is_text sign small text (some len) (c, rest, (_, read), is, long) =
+    let whole : encode c ≡ [ sign ] = ap encode is ∙ encode_ascii small in
+    let one : len ≡ 1 = long ∙ ap length whole in
+    (one, grind only (one, read ∙ ap (λ it. it ++ rest) whole))
+sign_is_text sign small text none no_sign = λ same.
+    let read : text ≡ encode sign ++ drop 1 text =
+      sym (take-append-drop 1 text) ∙ ap (λ it. it ++ drop 1 text) (same ∙ sym (encode_ascii small)) in
+    no_sign sign (drop 1 text) (inl omega, read) refl
 
--- What `split_once` says of its two answers.
+no_text : (sign : ℕ) (text : List ℕ) (high : ℕ)
+    → sign < 128
+    → NoneStarts (EndIs IsFirst (λ it. it ≡ sign)) text 0 high
+    → NoneStarts (StartsWith [ sign ]) text 0 high
+no_text sign text high small none_starts = λ at low inside fits.
+    sign_is_text sign small (drop at text) none (none_starts at low inside fits)
+
 pub cut_found : (separator : ℕ) (text before match after : List ℕ)
     → separator < 128
-    → IsFirstMatch (Starts separator) text 0 before match after
+    → IsFirstMatch (EndIs IsFirst (λ it. it ≡ separator)) text 0 before match after
     → cut_at separator text ≡ some (before, after)
 cut_found separator text before match after small (whole, starts, none_starts) =
-    ap (cut_at separator) (whole ∙ ap (before ++◌) (is_match separator match after small starts))
-    ∙ cut_first separator before after (free_before separator text before (match ++ after) small whole none_starts)
+    let starts : StartsWith [ separator ] (match ++ after) (some (length match)) =
+      sign_is_text separator small (match ++ after) (some (length match)) starts in
+    let place = place_found separator [] text before match after small
+      (whole, starts, no_text separator text (length before) small none_starts) in
+    let behind : drop (length before + 1) text ≡ after =
+      ap (drop (length before + 1)) whole ∙ sym (drop-drop 1 (length before) _)
+      ∙ ap (drop 1) (drop_left before (match ++ after))
+      ∙ ap (λ it. drop it (match ++ after)) (sym starts.0) ∙ drop_left match after in
+    grind only (place, behind, ap (take (length before)) whole ∙ take_left before (match ++ after))
 
 pub cut_none : (separator : ℕ) (text : List ℕ)
     → separator < 128
-    → NoneStarts (Starts separator) text 0 (length text + 1)
+    → NoneStarts (EndIs IsFirst (λ it. it ≡ separator)) text 0 (length text + 1)
     → cut_at separator text ≡ none
-cut_none separator text small none_starts = cut_free separator text (free_whole separator text small none_starts)
+cut_none separator text small none_starts =
+    let place = place_none separator [] text small (no_text separator text (length text + 1) small none_starts) in
+    grind only place
 
-begins : (text : List ℕ)
-    → starts_with (bytes "%00") text ≡ true
-    → (rest : List ℕ) × (text ≡ 0x25 ∷ 0x30 ∷ 0x30 ∷ rest)
-begins [] starts = absurd grind
-begins (_ ∷ []) starts = absurd grind
-begins (_ ∷ _ ∷ []) starts = absurd grind
-begins (_ ∷ _ ∷ _ ∷ rest) starts = (rest, grind (starts))
+pub digits_are_text : (digits : List ℕ) → all is_ascii_digit digits ≡ true → is_utf8 digits ≡ true
+digits_are_text [] _ = refl
+digits_are_text (byte ∷ rest) digits =
+    test_ascii byte rest (grind only digits) ∙ digits_are_text rest (grind only digits)
 
-taken : (text : List ℕ) → take 3 text ≡ bytes "%00" → starts_with (bytes "%00") text ≡ true
-taken [] same = absurd grind
-taken (_ ∷ []) same = absurd grind
-taken (_ ∷ _ ∷ []) same = absurd grind
-taken (_ ∷ _ ∷ _ ∷ _) same = grind (same)
+are_digits : (digits : List ℕ) → all is_ascii_digit digits ≡ true → AreDigits digits
+are_digits [] _ = tt
+are_digits (_ ∷ rest) digits = (grind only digits, are_digits rest (grind only digits))
 
--- Where no match of `%00` starts, the text has none, since a `%` never stands within a sign of UTF-8.
-no_escape_at : (text : List ℕ) (high at : ℕ)
-    → NoneStarts (StartsWith (bytes "%00")) text 0 high
-    → at < high
-    → at ≤ length text
-    → starts_with (bytes "%00") (drop at text) ≡ false
-no_escape_at text high at none_starts inside fits = by_bool (starts_with (bytes "%00") (drop at text))
-    (λ is.
-      let (rest, read) = begins (drop at text) is in
-      let first : get_elem? text at ≡ some 0x25 = sym (at_drop text at) ∙ ap (λ it. get_elem? it 0) read in
-      let no_continuation : (byte : ℕ) → 0 < at → get_elem? text at ≡ some byte → byte / 64 ≢ 2 =
-        λ byte _ is_byte. omega only (some_inj.0 (sym first ∙ is_byte)) in
-      absurd (none_starts at omega inside (fits, no_continuation) (grind (read))))
-    (λ is_not. is_not)
-
-escape_free : (text : List ℕ)
-    → ((at : ℕ) → at < length text → starts_with (bytes "%00") (drop at text) ≡ false)
-    → zero_escape text ≡ none
-escape_free [] _ = refl
-escape_free (byte ∷ text) never = grind (never 0 grind, escape_free text λ at inside. never (suc at) grind)
-
-escape_first : (before behind : List ℕ)
-    → ((at : ℕ) → at < length before → starts_with (bytes "%00") (drop at (before ++ behind)) ≡ false)
-    → starts_with (bytes "%00") behind ≡ true
-    → zero_escape (before ++ behind) ≡ some (length before)
-escape_first [] [] _ starts = absurd grind
-escape_first [] (byte ∷ behind) _ starts = grind (starts)
-escape_first (byte ∷ before) behind never starts =
-    grind (never 0 grind, escape_first before behind (λ at inside. never (suc at) grind) starts)
-
--- What `find` says of its two answers.
-pub escape_found : (text before match after : List ℕ)
-    → IsFirstMatch (StartsWith (bytes "%00")) text 0 before match after
-    → zero_escape text ≡ some (length before)
-escape_found text before match after (whole, (long, starts), none_starts) =
-    ap zero_escape whole
-    ∙ escape_first before (match ++ after)
-        (λ at inside. ap (λ it. starts_with (bytes "%00") (drop at it)) (sym whole)
-          ∙ no_escape_at text _ at none_starts inside (grind (whole, length-append)))
-        (taken (match ++ after) (ap (λ it. take it (match ++ after)) (sym long) ∙ starts))
-
-pub escape_none : (text : List ℕ)
-    → NoneStarts (StartsWith (bytes "%00")) text 0 (length text + 1)
-    → zero_escape text ≡ none
-escape_none text none_starts = escape_free text λ at inside. no_escape_at text _ at none_starts grind grind
+-- What `parse` says of digits. The plus sign that it takes too is none.
+pub number_parsed : {Error : Type 0} (most : ℕ) (digits : List ℕ) (read : Result ℕ Error)
+    → all is_ascii_digit digits ≡ true
+    → ParsesNatural most digits read
+    → elim read [ Ok value ↦ some value | Err _ ↦ none ] ≡ number most digits
+number_parsed most [] (Ok value) _ parses = absurd (grind only ((parses value).0 refl))
+number_parsed most [] (Err _) _ _ = refl
+number_parsed most (first ∷ rest) (Ok value) digits parses =
+    let (reads, fits) = (parses value).0 refl in
+    elim reads [
+      | inl numeral ↦ grind (numeral.2, fits)
+      | inr (_, same, _) ↦ absurd (grind only (digits, same))
+    ]
+number_parsed most (first ∷ rest) (Err _) digits parses =
+    let value = value_after 0 (first ∷ rest) in
+    by_bool (leb value most)
+      (λ fits.
+        let numeral : IsNumeral (first ∷ rest) value =
+          ((λ is. absurd (grind only is)), are_digits (first ∷ rest) digits, refl) in
+        absurd (grind only ((parses value).1 (inl numeral, grind only fits))))
+      (λ large. grind (large))
 
 -- So a place that is counted from the end of a URL lies within it.
 pub measured : (text scheme : List ℕ) (authority : url-Authority) (url : url-Url)

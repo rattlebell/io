@@ -1,10 +1,9 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Url ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ◌+◌, ◌≤◌
-from Rattle.rattlebell__postgres_async.crate.given use
-    url-impl-Reading-read_query-given, url-named-given, url-read_number-given
-from Rattle.rattlebell__postgres_async.specs.Url use named, number_from, pieces, shown, with_pairs
+from Prim.Native.Nat use ◌+◌
+from Rattle.rattlebell__postgres_async.crate.given use url-impl-Reading-read_query-given
+from Rattle.rattlebell__postgres_async.specs.Url use pieces, with_pairs
 from RattleGenerated.Prelude use length
 from std.Path use ◌≡◌
 
@@ -16,18 +15,4 @@ url-impl-Reading-read_query = record {
         ≡ with_pairs now.start (pieces 0x26 now.query.now) now.args.self)
       × (now.offset + length now.left.now ≡ now.start + length now.query.now);
   loop-left-measure = λ now. length now.left.now;
-}
-
-abbrev pub url-named {𝓁} : (generics : _) → url-named-given {𝓁, _} generics
-url-named _ = record {
-  -- No entry before those left has the name.
-  loop-known = λ now. named now.name.now (shown now.known-iterator) ≡ named now.name.now (shown now.table.now);
-}
-
-abbrev pub url-read_number {𝓁} : url-read_number-given {𝓁, _}
-url-read_number = record {
-  -- The digits left lead to the number that all of them are.
-  loop-byte = λ now.
-    (number_from now.most now.number now.byte-iterator ≡ number_from now.most 0 now.piece.now.bytes)
-      × now.number ≤ now.most;
 }

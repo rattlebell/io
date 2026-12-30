@@ -1,0 +1,12 @@
+#![dialect(Rust)]
+
+//! What several modules ask of a text.
+
+/// Whether `sign`, one of ASCII, stands in `text`.
+#[total]
+pub(crate) fn has_sign(text: &str, sign: u8) -> bool
+    ensures { result ≡ specs.texts.has_sign sign text.now }
+{
+    // Over the bytes, which the contract speaks of. `contains` states where a character begins.
+    text.as_bytes().iter().any(|byte| *byte == sign)
+}
