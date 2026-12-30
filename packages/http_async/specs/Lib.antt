@@ -3,10 +3,15 @@ pub mod Framing
 pub mod Lemmas
 pub mod Lines
 pub mod Message
+pub mod Pace
 pub mod Syntax
+pub from Rattle.core.specs.Numbers.Int.Duration use nanos
 pub from Rattle.rattlebell__http_async.specs.Message use
     AreFields, Changes, appended, as_text, in_ok, method_of, method_text, no_headers, pairs_of, status_of, values_of,
     without
+pub from Rattle.rattlebell__http_async.specs.Pace use
+    after, after_head_wait, flight_time, for_bytes, for_head, for_next_head, half_closed_wait, head_wait_of, in_flight,
+    longest_time, new_pace, pace_of, write_portion, write_slice
 pub from Rattle.rattlebell__http_async.specs.Syntax use has_item, is_empty, shown
 pub from Rattle.std.specs.Collections.Hashed use referent
 pub from std.List use head? as first, map as map_list
@@ -18,6 +23,7 @@ pub from Rattle.rattlebell__http_async.specs.Framing use
     body_length, codings_checked, expectation, head_of, is_chunked, items_among, items_of, offers
 pub from Rattle.rattlebell__http_async.specs.Lines use header_line, header_lines, sent_pairs, with_line
 pub from Rattle.rattlebell__http_async.specs.Message use read_field
+pub from Rattle.rattlebell__http_async.specs.Pace use portion_rate
 pub from Rattle.rattlebell__http_async.specs.Syntax use
     is_token_byte, list_items, number, same_name, token_fault, trimmed, value_fault
 pub use Rattle.core.specs.Numbers.Radix as radix
