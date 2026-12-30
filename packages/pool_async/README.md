@@ -146,19 +146,51 @@ types in them do. `Pool` and `Pooled` stand for connections, so they have none.
 
 ## What is proven
 
-`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. The functions they name
-are total, which means that they never panic and always end, and so is `Limits::default`. Every other function is
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. The functions of
+`Ledger` and `Limits::default` are total, which means that they never panic and always end. Every other function is
 partial, so a `#[total]` caller cannot call it.
 
-- `Ledger::new` gives an open ledger with no place taken and nobody waiting.
-- `Ledger::is_closed` answers whether the ledger is closed, and `Ledger::is_over` whether it is closed and no place is
-  taken.
-- `Ledger::next_end` is the earliest end of an idle connection: the end of its life or of its idle time, whichever comes
-  first. Where nothing lies idle, or every end lies past the longest `Duration`, it is `Duration::MAX`.
+The contract of each function of `Ledger` says exactly what it answers and what it leaves, such as:
+
+- **A closed ledger serves nobody.** It grants nothing, refuses each waiter, and has each idle connection closed.
+  `Ledger::is_over` answers whether the ledger is closed and no place is taken.
+- **`Ledger::next_end` is the earliest end of an idle connection**: the end of its life or of its idle time, whichever
+  comes first. Where nothing lies idle, or every end lies past the longest `Duration`, it is `Duration::MAX`.
+- **`Ledger::leave` takes out the waiter with the ticket and nobody else**, or gives `None` where nobody in the line has
+  it. This holds where the line is in order, as it is by the third law below.
+
+The laws in `lemmas/Laws.antt` say what follows from the contracts for a caller. Three hold of every ledger that
+`Ledger::new` and the public functions after it lead to, in whatever order and with whatever arguments:
+
+- **The limit holds.** No more places are taken than `Limits::connections`, and each idle connection holds one of them
+  (`reached_is_within_limit`).
+- **Nobody waits in vain.** While someone waits, no connection lies idle and no place is free. No more connections lie
+  idle than `Limits::idle` (`reached_is_served`).
+- **The line is in order.** The tickets of those who wait rise from the front to the end (`reached_is_in_order`).
+
+Five say what one `Ledger::settle` does, in which every call that changes a ledger but `Ledger::leave` ends:
+
+- **First come, first served.** Those who get something, those who are refused, and those who still wait are together
+  the line as it was, in its order (`first_come`).
+- **No connection is lost or doubled.** What lay idle is granted, has to be closed, or still lies idle, each once
+  (`none_lost`).
+- **What ended goes to nobody.** A connection past its life or its idle time has to be closed and is never granted
+  (`ended_are_closed`), and every connection that still lies idle ends later than now, for a now before
+  `Duration::MAX` (`none_over`).
+- **Each place is owed once.** One more place is lent for each grant and for each connection to close, and for nothing
+  else (`places_owed`).
+
+A caller may build on the laws, which stay. The words of the contracts are put together from steps and private fields,
+which may change with the ledger.
 
 Not proven:
 
-- Which connection a caller gets, and that the limit holds: the functions that change a ledger state no contract yet.
+- That no more connections are open than places are taken. It holds where the ledger gets back only what it lent, as
+  "Limits" says.
+- That a time is the true one. The ledger asks no clock and takes each time as the caller says it.
+- That the first three laws know every way to a ledger. `Reached` in `specs/Ledger.antt` lists one for each public
+  function that makes or changes one, and nothing checks that the list is whole. The clone of a `Ledger` is not on it,
+  since its waiters are what their type makes of a clone.
 - Anything of `Pool` and `Pooled`, whose contracts could not speak of what they share behind a lock.
 
 ## Limits
