@@ -1,14 +1,20 @@
 -- The pause between two attempts to connect, as the README promises it: from 100 milliseconds it doubles with each
 -- failure in a row, up to 30 seconds.
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.duration use nanos
+from Rattle.core.types use time-Duration
 from Rattle.rattlebell__postgres_async.types use Ask, GiveUp, listening-Silence
 from RattleGenerated.Prelude use cond, leb, min
 from std.Bool use Bool
 
+-- The longest pause at all, in milliseconds. A connection that stood as long ends the row of failures.
+abbrev pub most : ℕ
+most = 30000
+
 -- The longest pause behind `failures` failures in a row, in milliseconds.
 abbrev pub longest : (failures : ℕ) → ℕ
-longest failures = min (100 * 2 ^ (failures - 1)) 30000
+longest failures = min (100 * 2 ^ (failures - 1)) most
 
 -- The shortest and the longest pause. The one to take is picked by chance.
 abbrev pub pause : (failures : ℕ) → ℕ × ℕ
@@ -16,11 +22,15 @@ pause failures = (longest failures / 2, longest failures)
 
 -- The failures in a row before the one that ends a connection which stood for `stood` nanoseconds.
 abbrev pub in_a_row : (failures stood : ℕ) → ℕ
-in_a_row failures stood = cond (leb (30 * 10 ^ 9) stood) 0 failures
+in_a_row failures stood = cond (leb (most * 10 ^ 6) stood) 0 failures
 
 -- A count of failures as a `u32` holds it. The longest pause is reached long before its end.
 abbrev pub counted : (failures : ℕ) → ℕ
 counted failures = min failures (2 ^ 32 - 1)
+
+-- When a wait from `since` on ends, in nanoseconds: at the longest `Duration` where the sum is none.
+abbrev pub wait_end : (since wait : time-Duration) → ℕ
+wait_end since wait = min (nanos since + nanos wait) (2 ^ 64 * 10 ^ 9 - 1)
 
 -- What follows once the server stayed silent for as long as it may: the question first, the end of the wait behind it.
 abbrev pub behind_silence : (is_asked : Bool) → listening-Silence
