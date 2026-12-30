@@ -1,12 +1,13 @@
--- Which addresses belong to the public internet, after the registries of IANA. An address is its number.
+-- Which addresses belong to the public internet, after the registries of IANA. An address is its number, and a block of
+-- addresses is the test whether one is in it.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌^◌
 from Rattle.core.specs.Text.Str use in_lowercase
 from Rattle.core.specs.Traits.Cmp use text_eq
 from Rattle.rattlebell__http_client_async.specs.Names use ends_with, without_root
 from Rattle.rattlebell__url.types use Future, Ipv4, Ipv6, Name, host-Host
-from Rattle.std.specs.System.Net use of_octets, of_segments
-from Rattle.std.specs.System.NetRanges use is_in
+from Rattle.std.specs.System.Net use of_segments
+from Rattle.std.specs.System.NetRanges use is_in, is_in_v4
 from RattleLanguage.Options use any
 from std.Bool use Bool, cond, false, not, ◌||◌
 from std.List use List, [], ◌∷◌
@@ -14,62 +15,50 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
 
--- A block of addresses: its first one, and how many bits at the end of an address are free in it.
-pub record Block : Type 0 where
-  pub first : ℕ
-  pub free : ℕ
-
--- `a.b.c.d/len`.
-abbrev pub v4 : (octets : List ℕ) (len : ℕ) → Block
-v4 octets len = record { first = of_octets octets; free = 32 - len }
-
 -- `a:b:c:d:e:f:g:h/len`.
-abbrev pub v6 : (segments : List ℕ) (len : ℕ) → Block
-v6 segments len = record { first = of_segments segments; free = 128 - len }
-
-abbrev pub holds : (ip : ℕ) → Block → Bool
-holds ip block = is_in block.first block.free ip
+abbrev pub v6 : (segments : List ℕ) (len : ℕ) → ℕ → Bool
+v6 segments len = is_in (of_segments segments) (128 - len)
 
 -- The blocks of the IANA IPv4 Special-Purpose Address Registry but those it marks as globally reachable, and the one of
 -- the IPv4 Multicast Address Space Registry. A block stands whole, so the few addresses inside `192.0.0.0/24` that the
 -- registry marks as reachable, such as `192.0.0.9`, are no public ones here.
-abbrev pub special_v4 : List Block
+abbrev pub special_v4 : List (ℕ → Bool)
 special_v4 = [
     -- "This network", RFC 791.
-    v4 [ 0, 0, 0, 0 ] 8,
+    is_in_v4 [ 0, 0, 0, 0 ] 8,
     -- Private-Use, RFC 1918.
-    v4 [ 10, 0, 0, 0 ] 8,
+    is_in_v4 [ 10, 0, 0, 0 ] 8,
     -- Shared Address Space, RFC 6598.
-    v4 [ 100, 64, 0, 0 ] 10,
+    is_in_v4 [ 100, 64, 0, 0 ] 10,
     -- Loopback, RFC 1122.
-    v4 [ 127, 0, 0, 0 ] 8,
+    is_in_v4 [ 127, 0, 0, 0 ] 8,
     -- Link Local, RFC 3927.
-    v4 [ 169, 254, 0, 0 ] 16,
+    is_in_v4 [ 169, 254, 0, 0 ] 16,
     -- Private-Use, RFC 1918.
-    v4 [ 172, 16, 0, 0 ] 12,
+    is_in_v4 [ 172, 16, 0, 0 ] 12,
     -- IETF Protocol Assignments, RFC 6890.
-    v4 [ 192, 0, 0, 0 ] 24,
+    is_in_v4 [ 192, 0, 0, 0 ] 24,
     -- Documentation (TEST-NET-1), RFC 5737.
-    v4 [ 192, 0, 2, 0 ] 24,
+    is_in_v4 [ 192, 0, 2, 0 ] 24,
     -- Deprecated (6to4 Relay Anycast), RFC 7526.
-    v4 [ 192, 88, 99, 0 ] 24,
+    is_in_v4 [ 192, 88, 99, 0 ] 24,
     -- Private-Use, RFC 1918.
-    v4 [ 192, 168, 0, 0 ] 16,
+    is_in_v4 [ 192, 168, 0, 0 ] 16,
     -- Benchmarking, RFC 2544.
-    v4 [ 198, 18, 0, 0 ] 15,
+    is_in_v4 [ 198, 18, 0, 0 ] 15,
     -- Documentation (TEST-NET-2), RFC 5737.
-    v4 [ 198, 51, 100, 0 ] 24,
+    is_in_v4 [ 198, 51, 100, 0 ] 24,
     -- Documentation (TEST-NET-3), RFC 5737.
-    v4 [ 203, 0, 113, 0 ] 24,
+    is_in_v4 [ 203, 0, 113, 0 ] 24,
     -- Multicast, RFC 5771.
-    v4 [ 224, 0, 0, 0 ] 4,
+    is_in_v4 [ 224, 0, 0, 0 ] 4,
     -- Reserved, RFC 1112, and Limited Broadcast, RFC 919.
-    v4 [ 240, 0, 0, 0 ] 4 ]
+    is_in_v4 [ 240, 0, 0, 0 ] 4 ]
 
 -- All outside `2000::/3`, which alone the IANA IPv6 Address Space Registry gives out as Global Unicast (RFC 4291), and
 -- the blocks inside it that the IANA IPv6 Special-Purpose Address Registry does not mark as globally reachable. A block
 -- stands whole here too, so what is marked inside `2001::/23`, such as `2001:20::/28`, is not public.
-abbrev pub special_v6 : List Block
+abbrev pub special_v6 : List (ℕ → Bool)
 special_v6 = [
     -- `::` to `1fff:…`: Loopback, Unspecified, Discard-Only, and the translators of one network, among others.
     v6 [ 0, 0, 0, 0, 0, 0, 0, 0 ] 3,
@@ -87,22 +76,22 @@ special_v6 = [
     v6 [ 0x3fff, 0, 0, 0, 0, 0, 0, 0 ] 20 ]
 
 abbrev pub is_public_v4 : (ip : ℕ) → Bool
-is_public_v4 ip = not (any (holds ip) special_v4)
+is_public_v4 ip = not (any (λ block. block ip) special_v4)
 
 abbrev pub is_public_v6 : (ip : ℕ) → Bool
-is_public_v6 ip = not (any (holds ip) special_v6)
+is_public_v6 ip = not (any (λ block. block ip) special_v6)
 
 -- `::ffff:0:0/96`, an IPv4 address mapped into IPv6, RFC 4291.
-abbrev pub mapped : Block
+abbrev pub mapped : ℕ → Bool
 mapped = v6 [ 0, 0, 0, 0, 0, 0xffff, 0, 0 ] 96
 
 -- `64:ff9b::/96`, an IPv4 address behind a translator, RFC 6052.
-abbrev pub translated : Block
+abbrev pub translated : ℕ → Bool
 translated = v6 [ 0x64, 0xff9b, 0, 0, 0, 0, 0, 0 ] 96
 
 -- The IPv4 address in the last 32 bits of one in these two blocks.
 abbrev pub carried : (ip : ℕ) → Option ℕ
-carried ip = cond (holds ip mapped || holds ip translated) (some (ip % 2 ^ 32)) none
+carried ip = cond (mapped ip || translated ip) (some (ip % 2 ^ 32)) none
 
 -- Of an IPv4 address, or of an IPv6 address, which counts as the IPv4 address it carries.
 abbrev pub is_public : ℕ ⊎ ℕ → Bool
