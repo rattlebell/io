@@ -4,13 +4,14 @@ from Prim.Native.Nat use max, suc, zero, ℕ, ◌+◌, ◌-◌
 from Rattle.core.specs.Sequences.Slice.Nested use flattened
 from Rattle.rattlebell__http_async.specs.Chunked use
     ChunkedRead, most_digits, most_extensions, new_chunked, read_chunked
-from Rattle.rattlebell__http_async.specs.Head use is_untouched, new_head, read_head
+from Rattle.rattlebell__http_async.specs.Head use HeadRead, is_untouched, new_head, read_head
 from Rattle.rattlebell__http_async.specs.Message use no_headers
 from Rattle.rattlebell__http_async.specs.Reading use Read, after_read, data_of, gives, refuses, unread, waits
 from Rattle.rattlebell__http_async.specs.Syntax use is_empty
 from Rattle.rattlebell__http_async.types use
-    Broken, Chunked, NeedMore, Sized, protocol-chunked-ChunkedPart, protocol-decoder-Decoder, protocol-decoder-Event,
-    protocol-decoder-State, protocol-fault-Fault, protocol-framing-BodyLength, protocol-limits-Limits
+    Broken, Chunked, NeedMore, Sized, message-headers-Headers, protocol-chunked-ChunkedPart, protocol-decoder-Decoder,
+    protocol-decoder-Event, protocol-decoder-State, protocol-fault-Fault, protocol-framing-BodyLength,
+    protocol-head-PartialHead, protocol-limits-Limits
 from RattleGenerated.Prelude use Err, Ok, Result
 from native.List use length, take
 from std.Bool use Bool, false, ◌&&◌
@@ -42,8 +43,12 @@ EventRead = Read protocol-decoder-State protocol-decoder-Event
 -- What it reads behind a head.
 abbrev pub body_state : protocol-limits-Limits → protocol-framing-BodyLength → protocol-decoder-State
 body_state limits (protocol-framing-BodyLength.Sized length) = protocol-decoder-State.Sized length
-body_state limits protocol-framing-BodyLength.Chunked =
-    protocol-decoder-State.Chunked (new_chunked limits.body limits.headers limits.header_count)
+body_state limits protocol-framing-BodyLength.Chunked = protocol-decoder-State.Chunked (new_chunked limits)
+
+-- What the events are of a read of a head.
+abbrev pub of_head : protocol-limits-Limits → HeadRead → EventRead
+of_head limits = after_read protocol-decoder-State.Head
+    (λ head _ rest. gives (protocol-decoder-Event.Head head) (body_state limits head.body) rest)
 
 -- What the events are of a read of a chunked body.
 abbrev pub of_chunks : ChunkedRead → EventRead
@@ -54,15 +59,16 @@ of_chunks read = after_read protocol-decoder-State.Chunked
       | protocol-chunked-ChunkedPart.End trailers ↦ gives (protocol-decoder-Event.End trailers) between_requests rest
     ]) read
 
+-- What the events are of a read of the data of a body of known length.
+abbrev pub of_sized_data : Read ℕ (List ℕ) → EventRead
+of_sized_data = after_read protocol-decoder-State.Sized
+    (λ piece left rest. gives (protocol-decoder-Event.Data piece) (protocol-decoder-State.Sized left) rest)
+
 abbrev pub read_event : protocol-limits-Limits → protocol-decoder-State → (text : List ℕ) → EventRead
-read_event limits (protocol-decoder-State.Head partial) text = after_read protocol-decoder-State.Head
-    (λ head _ rest. gives (protocol-decoder-Event.Head head) (body_state limits head.body) rest)
-    (read_head limits partial text)
+read_event limits (protocol-decoder-State.Head partial) text = of_head limits (read_head limits partial text)
 read_event limits (protocol-decoder-State.Sized zero) text =
     gives (protocol-decoder-Event.End no_headers) between_requests text
-read_event limits (protocol-decoder-State.Sized (suc left)) text = after_read protocol-decoder-State.Sized
-    (λ piece left rest. gives (protocol-decoder-Event.Data piece) (protocol-decoder-State.Sized left) rest)
-    (data_of (suc left) text)
+read_event limits (protocol-decoder-State.Sized (suc left)) text = of_sized_data (data_of (suc left) text)
 read_event limits (protocol-decoder-State.Chunked body) text = of_chunks (read_chunked body text)
 read_event limits (Broken fault) text = refuses fault text
 
@@ -128,6 +134,14 @@ IsSettled it = (next_of it).1 ≡ it
 -- the line of a chunk size with its extensions.
 abbrev pub most_unread : protocol-limits-Limits → ℕ
 most_unread limits = max (max limits.request_line limits.headers) (most_digits + most_extensions) + 1
+
+-- The headers it has read and not given yet: those of a head, or the trailers of a body, whose empty line is to come.
+abbrev pub headers_held : protocol-decoder-State → message-headers-Headers
+headers_held (protocol-decoder-State.Head (protocol-head-PartialHead.RequestLine _)) = no_headers
+headers_held (protocol-decoder-State.Head (protocol-head-PartialHead.Fields _ section)) = section.headers
+headers_held (protocol-decoder-State.Sized _) = no_headers
+headers_held (protocol-decoder-State.Chunked body) = body.trailers.headers
+headers_held (Broken _) = no_headers
 
 -- ---- Between two requests
 

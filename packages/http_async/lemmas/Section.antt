@@ -4,22 +4,21 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Traits.Listing use place_from
 from Rattle.core.specs.Text.Str use in_lowercase
-from Rattle.rattlebell__http_async.specs.Lemmas.Lines use IsSoundLine, line_given, line_grows, line_sound
+from Rattle.rattlebell__http_async.specs.Lemmas.Lines use line_given, line_grows, line_sound
 from Rattle.rattlebell__http_async.specs.Lemmas.Lists use place_within
 from Rattle.rattlebell__http_async.specs.Lemmas.Reading use
-    Sound, grown, leaves_all, leaves_less, leaves_shorter, sound_behind
+    Leaves, Sound, grown, grown_after, grown_result, leaves_all, leaves_shorter, sound_after, sound_behind, sound_result
 from Rattle.rattlebell__http_async.specs.Lemmas.Text use trimmed_shorter
 from Rattle.rattlebell__http_async.specs.Lines use with_line
-from Rattle.rattlebell__http_async.specs.Reading use Read, gives, refuses, waits
+from Rattle.rattlebell__http_async.specs.Reading use Read, after_result, gives, refuses, waits
 from Rattle.rattlebell__http_async.specs.Section use
-    HeadersFit, SectionRead, after_field, after_line, fields_size, next_line, read_lines, read_section
+    HeadersFit, SectionRead, after_line, behind_line, fields_size, next_line, read_lines, read_section, section_with
 from Rattle.rattlebell__http_async.specs.Syntax use is_byte, token_fault, trimmed, value_fault
 from Rattle.rattlebell__http_async.types use
-    HeadersTooLarge, message-headers-Field, message-headers-Headers, protocol-fault-Fault, protocol-section-Section
+    HeadersTooLarge, message-headers-Field, message-headers-Headers, protocol-fault-Fault, protocol-limits-Limits,
+    protocol-section-Section
 from RattleGenerated.Prelude use Err, Ok, Result, ⊤
-from native.Bool use eqb
 from native.List use drop, length, lengths, take
-from std.Bool use Bool, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -35,15 +34,13 @@ same_behind one two section text same = by_line (next_line section text) refl
       → after_line one section line ≡ after_line two section line
   by_line (waits _ rest) _ = refl
   by_line (gives [] _ rest) _ = refl
-  by_line (gives (x ∷ line) _ rest) is =
-      by_field (eqb section.fields_left 0) (with_line section.headers (x ∷ line))
+  by_line (gives (x ∷ line) _ rest) is = by_step (section_with section (x ∷ line))
     where
-    by_field : (is_full : Bool) (made : Result message-headers-Headers protocol-fault-Fault)
-        → after_field one section (x ∷ line) is_full made rest ≡ after_field two section (x ∷ line) is_full made rest
-    by_field true made = refl
-    by_field false (Err fault) = refl
-    by_field false (Ok headers) = same _ rest (line_given text (x ∷ line) rest is).1
-  by_line (refuses fault rest) _ = refl
+    by_step : (step : Result protocol-section-Section protocol-fault-Fault)
+        → after_result one step rest ≡ after_result two step rest
+    by_step (Ok next) = same next rest (line_given text (x ∷ line) rest is).1
+    by_step (Err _) = refl
+  by_line (refuses _ rest) _ = refl
 
 -- A fuel of the length of the text reads what any more reads.
 same_lines : (one two : ℕ) (section : protocol-section-Section) (text : List ℕ)
@@ -73,29 +70,22 @@ grown_lines zero section [] more _ = refl
 grown_lines zero section (x ∷ text) more within = absurd (grind only within)
 grown_lines (suc fuel) section text more within =
     section_step section (text ++ more)
-      ∙ ap (after_line read_section section) (line_grows _ _ text more)
-      ∙ by_line (next_line section text) refl (grown_lines fuel)
+      ∙ grown_after (λ _. next_line section) read_section tt text more (line_grows _ _ text more)
+        (λ _ rest. sym (section_step section rest)) (behind (grown_lines fuel))
       ∙ sym (ap (grown read_section more) (section_step section text))
   where
   Later : Type 0
   Later = (next : protocol-section-Section) (rest more : List ℕ) → length rest ≤ fuel
       → read_section next (rest ++ more) ≡ grown read_section more (read_section next rest)
 
-  by_line : (line : Read ⊤ (List ℕ)) → next_line section text ≡ line → Later
-      → after_line read_section section (grown (λ _. next_line section) more line)
-        ≡ grown read_section more (after_line read_section section line)
-  by_line (waits _ rest) _ _ = sym (section_step section (rest ++ more))
-  by_line (gives [] _ rest) _ _ = refl
-  by_line (gives (x ∷ line) _ rest) is later =
-      by_field (eqb section.fields_left 0) (with_line section.headers (x ∷ line))
-    where
-    by_field : (is_full : Bool) (made : Result message-headers-Headers protocol-fault-Fault)
-        → after_field read_section section (x ∷ line) is_full made (rest ++ more)
-          ≡ grown read_section more (after_field read_section section (x ∷ line) is_full made rest)
-    by_field true made = refl
-    by_field false (Err fault) = refl
-    by_field false (Ok headers) = later _ rest more (omega only ((line_given text (x ∷ line) rest is).1, within))
-  by_line (refuses fault rest) _ _ = refl
+  behind : Later → (line : List ℕ) (next : ⊤) (rest : List ℕ) → next_line section text ≡ gives line next rest
+      → behind_line read_section section line (rest ++ more)
+        ≡ grown read_section more (behind_line read_section section line rest)
+  behind _ [] _ rest _ = refl
+  behind later (x ∷ line) _ rest is =
+      let shorter = (line_given text (x ∷ line) rest is).1 in
+      grown_result read_section more rest (λ next. later next rest more (omega only (shorter, within)))
+        (section_with section (x ∷ line))
 
 pub section_grows : (section : protocol-section-Section) (text more : List ℕ)
     → read_section section (text ++ more) ≡ grown read_section more (read_section section text)
@@ -136,58 +126,45 @@ line_kept headers more line is = by_place (place_from 0 line (is_byte 0x3a)) ref
         let short = trimmed_shorter (drop (place + 1) line) in
         (grind (same, size_with headers.fields field, within, short, lengths), grind (same, lengths))
 
--- What it holds and what it may still take come to no more than it may take in all.
-abbrev pub SectionFits : (bytes fields : ℕ) → protocol-section-Section → Type 0
-SectionFits bytes fields section =
-    (fields_size section.headers.fields + section.bytes_left ≤ bytes)
-    × (length section.headers.fields + section.fields_left ≤ fields)
-
 -- The longest line it takes, with the carriage return.
 abbrev pub line_due : protocol-section-Section → ℕ
 line_due section = section.bytes_left - 2 + 1
 
-mod _ (bytes fields : ℕ) where
+mod _ (limits : protocol-limits-Limits) where
+  -- What it holds and what it may still take come to no more than it may take in all.
+  abbrev pub SectionFits : protocol-section-Section → Type 0
+  SectionFits section =
+      (fields_size section.headers.fields + section.bytes_left ≤ limits.headers)
+      × (length section.headers.fields + section.fields_left ≤ limits.header_count)
+
   abbrev pub IsSoundSection : (Fits : Type 0) (text : List ℕ) → SectionRead → Type 0
-  IsSoundSection Fits text =
-      Sound Fits (λ _. 1) text (SectionFits bytes fields) line_due (λ headers _. HeadersFit bytes fields headers)
+  IsSoundSection Fits text = Sound Fits (λ _. 1) text SectionFits line_due (λ headers _. HeadersFit limits headers)
 
   sound_lines : (fuel : ℕ) (section : protocol-section-Section) (text : List ℕ) → length text ≤ fuel
-      → IsSoundSection (SectionFits bytes fields section) text (read_section section text)
+      → IsSoundSection (SectionFits section) text (read_section section text)
   sound_lines zero section [] _ = (leaves_all [], λ fits. (fits, omega))
   sound_lines zero section (x ∷ text) within = absurd (grind only within)
   sound_lines (suc fuel) section text within =
-      subst (IsSoundSection (SectionFits bytes fields section) text) (sym (section_step section text))
-        (by_line (next_line section text) (line_sound (section.bytes_left - 2) HeadersTooLarge text) (sound_lines fuel))
+      subst (IsSoundSection (SectionFits section) text) (sym (section_step section text))
+        (sound_after (λ _. tt) (λ _ fits _. (fits, omega)) (behind (sound_lines fuel)) (next_line section text)
+          (line_sound (section.bytes_left - 2) HeadersTooLarge text))
     where
     Later : Type 0
     Later = (next : protocol-section-Section) (rest : List ℕ) → length rest ≤ fuel
-        → IsSoundSection (SectionFits bytes fields next) rest (read_section next rest)
+        → IsSoundSection (SectionFits next) rest (read_section next rest)
 
-    by_line : (line : Read ⊤ (List ℕ)) → IsSoundLine (section.bytes_left - 2) text line → Later
-        → IsSoundSection (SectionFits bytes fields section) text (after_line read_section section line)
-    by_line (waits _ rest) (left, holds) _ = (left, λ fits. (fits, (holds tt).1))
-    by_line (gives [] _ rest) (left, _) _ = (left, λ fits. (grind only (fits), grind only (fits)))
-    by_line (gives (x ∷ line) _ rest) (left, holds) later =
-        by_field (eqb section.fields_left 0) (with_line section.headers (x ∷ line)) refl refl
-      where
-      by_field : (is_full : Bool) (made : Result message-headers-Headers protocol-fault-Fault)
-          → eqb section.fields_left 0 ≡ is_full → with_line section.headers (x ∷ line) ≡ made
-          → IsSoundSection (SectionFits bytes fields section) text
-            (after_field read_section section (x ∷ line) is_full made rest)
-      by_field true made _ _ = leaves_less left
-      by_field false (Err fault) _ _ = leaves_less left
-      by_field false (Ok headers) has_room is =
-          let next : protocol-section-Section = record {
-            headers = headers;
-            bytes_left = section.bytes_left - (length (x ∷ line) + 2);
-            fields_left = section.fields_left - 1
-          } in
-          let kept = line_kept section.headers headers (x ∷ line) is in
-          let shorter = leaves_shorter left in
-          sound_behind left (λ _. omega) (λ fits. (grind (fits, kept, holds tt), grind (fits, kept, has_room)))
-            (read_section next rest) (later next rest (omega only (shorter, within)))
-    by_line (refuses _ rest) left _ = left
+    behind : Later → (line : List ℕ) (next : ⊤) (rest : List ℕ) → Leaves 1 text rest
+        → Sound (SectionFits section × (length line ≤ section.bytes_left - 2)) (λ _. 0) rest SectionFits line_due
+          (λ headers _. HeadersFit limits headers) (behind_line read_section section line rest)
+    behind _ [] _ rest _ = (leaves_all rest, λ (fits, _). (grind only (fits), grind only (fits)))
+    behind later (x ∷ line) _ rest left = sound_result (section_with section (x ∷ line)) λ next is.
+        let made : with_line section.headers (x ∷ line) ≡ Ok next.headers = grind only (is) in
+        let kept = line_kept section.headers next.headers (x ∷ line) made in
+        let shorter = leaves_shorter left in
+        sound_behind (leaves_all rest) (λ _. omega)
+          (λ (fits, short). (grind (fits, short, kept, is), grind (fits, kept, is))) (read_section next rest)
+          (later next rest (omega only (shorter, within)))
 
   pub section_sound : (section : protocol-section-Section) (text : List ℕ)
-      → IsSoundSection (SectionFits bytes fields section) text (read_section section text)
+      → IsSoundSection (SectionFits section) text (read_section section text)
   section_sound section text = sound_lines (length text) section text omega

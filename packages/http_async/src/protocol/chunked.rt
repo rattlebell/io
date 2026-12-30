@@ -49,7 +49,7 @@ pub(super) enum ChunkedPart {
 impl ChunkedBody {
     #[total]
     pub(super) fn new(limits: &Limits) -> ChunkedBody
-        ensures { result ≡ specs.chunked.new_chunked limits.now.body limits.now.headers limits.now.header_count }
+        ensures { result ≡ specs.chunked.new_chunked limits.now }
     {
         ChunkedBody {
             phase: Phase::SizeLine,

@@ -2,19 +2,22 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
 from Rattle.rattlebell__http_async.specs.Lines use line_of, with_line
-from Rattle.rattlebell__http_async.specs.Message use no_headers
-from Rattle.rattlebell__http_async.specs.Reading use Read, gives, refuses, waits
+from Rattle.rattlebell__http_async.specs.Message use in_ok, no_headers
+from Rattle.rattlebell__http_async.specs.Reading use Read, after_read, after_result, gives, waits
 from Rattle.rattlebell__http_async.types use
-    HeadersTooLarge, message-headers-Field, message-headers-Headers, protocol-fault-Fault, protocol-section-Section
-from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+    HeadersTooLarge, message-headers-Field, message-headers-Headers, protocol-fault-Fault, protocol-limits-Limits,
+    protocol-section-Section
+from RattleGenerated.Prelude use Err, Result, ⊤
 from native.Bool use eqb
 from native.List use length
-from std.Bool use Bool, false, true
+from std.Bool use cond
 from std.List use List, [], ◌∷◌
 
--- The most bytes of all lines with their line breaks, without the empty one at the end, and the most headers.
-abbrev pub new_section : (bytes fields : ℕ) → protocol-section-Section
-new_section bytes fields = record { headers = no_headers; bytes_left = bytes; fields_left = fields }
+-- All lines with their line breaks take at most `headers` bytes, the empty one at the end not counted, and at most
+-- `header_count` headers come.
+abbrev pub new_section : protocol-limits-Limits → protocol-section-Section
+new_section limits =
+    record { headers = no_headers; bytes_left = limits.headers; fields_left = limits.header_count }
 
 abbrev pub SectionRead : Type 0
 SectionRead = Read protocol-section-Section message-headers-Headers
@@ -23,29 +26,29 @@ abbrev pub fields_size : List message-headers-Field → ℕ
 fields_size [] = 0
 fields_size (field ∷ rest) = length field.name + length field.value + fields_size rest
 
--- Headers of at most so many bytes, all names and values together, and of at most so many fields.
-abbrev pub HeadersFit : (bytes fields : ℕ) → message-headers-Headers → Type 0
-HeadersFit bytes fields headers = (fields_size headers.fields ≤ bytes) × (length headers.fields ≤ fields)
+-- All names and values together take at most `headers` bytes, and there are at most `header_count` headers.
+abbrev pub HeadersFit : protocol-limits-Limits → message-headers-Headers → Type 0
+HeadersFit limits headers =
+    (fields_size headers.fields ≤ limits.headers) × (length headers.fields ≤ limits.header_count)
 
--- What the section comes to with a header more, `headers` with that of the line, where `read` reads on behind it.
-abbrev pub after_field : (read : protocol-section-Section → List ℕ → SectionRead) → protocol-section-Section
-    → (line : List ℕ) (is_full : Bool) (headers : Result message-headers-Headers protocol-fault-Fault) (rest : List ℕ)
-    → SectionRead
-after_field read section line true _ rest = refuses HeadersTooLarge rest
-after_field read section line false (Err fault) rest = refuses fault rest
-after_field read section line false (Ok headers) rest = read (record {
+-- The section with the header of a line more, where one more may come.
+abbrev pub section_with : protocol-section-Section → (line : List ℕ)
+    → Result protocol-section-Section protocol-fault-Fault
+section_with section line = cond (eqb section.fields_left 0) (Err HeadersTooLarge) (in_ok (λ headers. record {
     headers = headers;
     bytes_left = section.bytes_left - (length line + 2);
     fields_left = section.fields_left - 1
-  }) rest
+  }) (with_line section.headers line))
+
+-- What follows a line, where `read` reads the lines behind it. The empty one ends the section.
+abbrev pub behind_line : (read : protocol-section-Section → List ℕ → SectionRead) → protocol-section-Section
+    → (line rest : List ℕ) → SectionRead
+behind_line read section [] rest = gives section.headers (record section { headers = no_headers }) rest
+behind_line read section (x ∷ line) rest = after_result read (section_with section (x ∷ line)) rest
 
 abbrev pub after_line : (read : protocol-section-Section → List ℕ → SectionRead) → protocol-section-Section
     → Read ⊤ (List ℕ) → SectionRead
-after_line read section (waits _ rest) = waits section rest
-after_line read section (gives [] _ rest) = gives section.headers (record section { headers = no_headers }) rest
-after_line read section (gives (x ∷ line) _ rest) =
-    after_field read section (x ∷ line) (eqb section.fields_left 0) (with_line section.headers (x ∷ line)) rest
-after_line read section (refuses fault rest) = refuses fault rest
+after_line read section = after_read (λ _. section) (λ line _ rest. behind_line read section line rest)
 
 abbrev pub next_line : protocol-section-Section → (text : List ℕ) → Read ⊤ (List ℕ)
 next_line section text = line_of (section.bytes_left - 2) HeadersTooLarge text

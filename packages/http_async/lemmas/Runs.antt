@@ -2,11 +2,12 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.rattlebell__http_async.specs.Decoder use
-    Answer, Call, EventRead, Held, IsSettled, asks, between_requests, bytes_fed, bytes_taken, fed, feeds, heard,
-    most_unread, new_held, next_of, next_taken, read_event, run, told, told_by
+    Answer, Call, EventRead, Held, IsSettled, asks, between_requests, bytes_fed, bytes_taken, fed, feeds,
+    headers_held, heard, most_unread, new_held, next_of, next_taken, read_event, run, told, told_by
 from Rattle.rattlebell__http_async.specs.Lemmas.Chunked use by_one, read_one, with_more
 from Rattle.rattlebell__http_async.specs.Lemmas.Decoder use
-    IsSoundEvent, IsWithinData, StateFits, data_goes_on, due_within, event_size, event_sound, no_more, one_grows
+    EventWithin, IsSoundEvent, IsWithinData, StateFits, data_goes_on, due_within, event_size, event_sound, held_within,
+    no_more, one_grows, room_after
 from Rattle.rattlebell__http_async.specs.Lemmas.Framing use HasOneLength
 from Rattle.rattlebell__http_async.specs.Lemmas.Head use HeadFits
 from Rattle.rattlebell__http_async.specs.Lemmas.Reading use Leaves, Sound, grown, leaves_shorter
@@ -168,13 +169,13 @@ next_tells room it more fits =
       → go_on limits (out_of limits) (grown (read_one limits) more (by_one read))
         ≡ told_first (told_by (heard limits read).0) (all_told (fed (heard limits read).1 more))
   by_read (waits next rest) _ = sym (out_step limits next (rest ++ more))
-  by_read (gives NeedMore next rest) (_, good) = elim (good fits) [ ]
+  by_read (gives NeedMore next rest) (_, good) = elim (good fits).0 [ ]
   by_read (gives (protocol-decoder-Event.Head _) next rest) _ = refl
-  by_read (gives (protocol-decoder-Event.Data []) next rest) (_, good) = absurd (omega only ((good fits).0))
+  by_read (gives (protocol-decoder-Event.Data []) next rest) (_, good) = absurd (omega only ((good fits).0.0))
   by_read (gives (protocol-decoder-Event.Data (x ∷ piece)) next rest) (_, good) =
       ap (λ (out : Out). (protocol-decoder-Event.Data [ x ] ∷ out.0, out.1))
         (ap (out_of limits (with_more (length piece) next)) (append_assoc piece rest more)
-          ∙ data_told limits next (good fits).2 piece (rest ++ more))
+          ∙ data_told limits next (good fits).0.1 piece (rest ++ more))
   by_read (gives (protocol-decoder-Event.End _) next rest) _ = refl
   by_read (refuses fault rest) _ = sym (out_step limits (Broken fault) (rest ++ more))
 
@@ -196,18 +197,12 @@ settled_tells_nothing it settled =
 
 -- ---- What a decoder keeps
 
--- Each answer is within the limits, where at most `room` bytes of the body may come yet: each head has headers within
--- the limits and gives its body one length, the pieces of a body come to no more than its limit, and the trailers are
--- within those of the headers.
+-- Each event is within the limits, where at most `room` bytes of the body may come yet. So the pieces of a body come to
+-- no more than its limit.
 abbrev pub AllFit : protocol-limits-Limits → (room : ℕ) → List Answer → Type 0
 AllFit limits room [] = ⊤
-AllFit limits room (Ok NeedMore ∷ answers) = AllFit limits room answers
-AllFit limits room (Ok (protocol-decoder-Event.Head head) ∷ answers) =
-    HeadFits limits head × AllFit limits limits.body answers
-AllFit limits room (Ok (protocol-decoder-Event.Data piece) ∷ answers) =
-    (length piece ≤ room) × AllFit limits (room - length piece) answers
-AllFit limits room (Ok (protocol-decoder-Event.End trailers) ∷ answers) =
-    HeadersFit limits.headers limits.header_count trailers × AllFit limits 0 answers
+AllFit limits room (Ok event ∷ answers) =
+    EventWithin limits room event × AllFit limits (room_after limits room event) answers
 AllFit limits room (Err _ ∷ answers) = AllFit limits room answers
 
 abbrev IsWithin : protocol-limits-Limits → Held → Type 0
@@ -228,20 +223,13 @@ run_within limits (asks ∷ calls) room state text fits =
   by_read : (read : EventRead) → IsSoundEvent limits room state text read → Later
       → AllFit limits room ((heard limits read).0 ∷ (run calls (heard limits read).1).0)
         × IsWithin limits (run calls (heard limits read).1).1
-  by_read (waits next rest) (_, holds) later = later room next rest (holds fits).0
-  by_read (gives NeedMore _ _) (_, good) later = elim (good fits) [ ]
-  by_read (gives (protocol-decoder-Event.Head _) next rest) (_, good) later =
-      let (head, next_fits) = good fits in
-      let (answers, last) = later limits.body next rest next_fits in
-      ((head, answers), last)
-  by_read (gives (protocol-decoder-Event.Data piece) next rest) (_, good) later =
-      let (_, within, _, next_fits) = good fits in
-      let (answers, last) = later (room - length piece) next rest next_fits in
+  by_read (waits next rest) (_, holds) later =
+      let (answers, last) = later room next rest (holds fits).0 in
+      ((tt, answers), last)
+  by_read (gives event next rest) (_, good) later =
+      let (_, within, next_fits) = good fits in
+      let (answers, last) = later (room_after limits room event) next rest next_fits in
       ((within, answers), last)
-  by_read (gives (protocol-decoder-Event.End _) next rest) (_, good) later =
-      let (trailers, next_fits) = good fits in
-      let (answers, last) = later 0 next rest next_fits in
-      ((trailers, answers), last)
   by_read (refuses fault rest) _ later = later room (Broken fault) rest tt
 
 -- Where a decoder asks for more bytes, it keeps no more than the figure of all unread.
@@ -257,39 +245,36 @@ keeps_little limits room state text fits =
       → (heard limits read).0 ≡ Ok NeedMore → length (heard limits read).1.unread ≤ most_unread limits
   by_read (waits next rest) (_, holds) _ =
       let (next_fits, few) = holds fits in omega only (few, due_within limits room next next_fits)
-  by_read (gives NeedMore _ _) (_, good) _ = elim (good fits) [ ]
+  by_read (gives NeedMore _ _) (_, good) _ = elim (good fits).0 [ ]
   by_read (gives (protocol-decoder-Event.Head _) _ _) _ never = grind only (never)
   by_read (gives (protocol-decoder-Event.Data _) _ _) _ never = grind only (never)
   by_read (gives (protocol-decoder-Event.End _) _ _) _ never = grind only (never)
   by_read (refuses _ _) _ never = grind only (never)
 
--- **Whatever a peer sends, a decoder keeps within its limits.**
+-- **Whatever a peer sends, a decoder keeps within its limits:** each event, the bytes that are unread where it asks for
+-- more, and the headers and trailers it has read so far, also where they never end.
 pub stays_within : (limits : protocol-limits-Limits) (calls : List Call)
     → AllFit limits 0 (run calls (new_held limits)).0 × KeepsLittle limits (run calls (new_held limits)).1
+      × HeadersFit limits (headers_held (run calls (new_held limits)).1.state)
 stays_within limits calls =
     let (answers, (same, (room, fits))) = run_within limits calls 0 between_requests [] tt in
     let last = (run calls (new_held limits)).1 in
-    (answers, subst (λ within. KeepsLittle limits (at within last.state last.unread)) (sym same)
-      (keeps_little limits room last.state last.unread fits))
-
-rest_fits : (limits : protocol-limits-Limits) (room : ℕ) (answer : Answer) (answers : List Answer)
-    → AllFit limits room (answer ∷ answers) → (room : ℕ) × AllFit limits room answers
-rest_fits limits room (Ok NeedMore) answers fits = (room, fits)
-rest_fits limits room (Ok (protocol-decoder-Event.Head _)) answers (_, fits) = (limits.body, fits)
-rest_fits limits room (Ok (protocol-decoder-Event.Data piece)) answers (_, fits) = (room - length piece, fits)
-rest_fits limits room (Ok (protocol-decoder-Event.End _)) answers (_, fits) = (0, fits)
-rest_fits limits room (Err _) answers fits = (room, fits)
+    (answers,
+      subst (λ within. KeepsLittle limits (at within last.state last.unread)) (sym same)
+        (keeps_little limits room last.state last.unread fits),
+      held_within limits room last.state fits)
 
 head_fits : (limits : protocol-limits-Limits) (room : ℕ) (answers : List Answer) → AllFit limits room answers
     → (index : ℕ) (head : protocol-framing-Head)
     → get_elem? answers index ≡ some (Ok (protocol-decoder-Event.Head head)) → HeadFits limits head
 head_fits limits room [] _ index head is = grind only (is)
-head_fits limits room (answer ∷ answers) fits zero head is =
-    let same : answer ≡ Ok (protocol-decoder-Event.Head head) = grind only (is) in
-    (subst (λ answer. AllFit limits room (answer ∷ answers)) same fits).0
-head_fits limits room (answer ∷ answers) fits (suc index) head is =
-    let (later, rest) = rest_fits limits room answer answers fits in
-    head_fits limits later answers rest index head (grind only (is))
+head_fits limits room (Ok event ∷ _) (within, _) zero head is =
+    let same : event ≡ protocol-decoder-Event.Head head = grind only (is) in subst (EventWithin limits room) same within
+head_fits limits room (Ok event ∷ answers) (_, fits) (suc index) head is =
+    head_fits limits (room_after limits room event) answers fits index head (grind only (is))
+head_fits limits room (Err _ ∷ _) _ zero head is = absurd (grind only (is))
+head_fits limits room (Err _ ∷ answers) fits (suc index) head is =
+    head_fits limits room answers fits index head (grind only (is))
 
 -- **One message, one length.** Each head that a decoder gives has a body of the one length that RFC 9112, section 6.3,
 -- states, whatever came before it on the connection.

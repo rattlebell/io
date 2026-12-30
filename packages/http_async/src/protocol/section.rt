@@ -23,7 +23,7 @@ pub(super) struct Section {
 impl Section {
     #[total]
     pub(super) fn new(limits: &Limits) -> Section
-        ensures { result ≡ specs.section.new_section limits.now.headers limits.now.header_count }
+        ensures { result ≡ specs.section.new_section limits.now }
     {
         Section { headers: Headers::new(), bytes_left: limits.headers, fields_left: limits.header_count }
     }
