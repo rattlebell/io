@@ -34,7 +34,7 @@ pub struct Moves<W, C> {
     /// What has to be closed. Each owes the ledger one `free_place` once it is closed. Without it the place stays
     /// taken, which does no harm only where nobody waits for a place any more, nor for the ledger to be over.
     pub closing: Vec<C>,
-    /// Who gets nothing, since the pool is closed.
+    /// Who gets nothing, since the pool is closed or has given its last ticket.
     pub refused: Vec<W>,
 }
 
@@ -81,10 +81,16 @@ impl<W, C> Ledger<W, C> {
         }
     }
 
-    /// Puts `waiter` at the end of the line, and gives the ticket it can leave with.
+    /// Puts `waiter` at the end of the line, and gives the ticket it can leave with. After 2^64 - 1 tickets every
+    /// waiter is refused, with a ticket that nobody in the line has.
     pub fn join(&mut self, waiter: W, now: Duration) -> (Ticket, Moves<W, C>) {
         let ticket = Ticket(self.next_ticket);
-        self.next_ticket += 1;
+        let Some(next_ticket) = self.next_ticket.checked_add(1) else {
+            let mut moves = self.settle(now);
+            moves.refused.push(waiter);
+            return (ticket, moves);
+        };
+        self.next_ticket = next_ticket;
         self.line.push_back((ticket, waiter));
         (ticket, self.settle(now))
     }
