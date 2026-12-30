@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Lines ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Traits.Iterator use Drains, Lifted, Maps, YieldsFirstBy
+from Rattle.rattlebell__http_async.contracts use message-headers-impl-Headers-iter-closure-1-FnMut-members
+from Rattle.rattlebell__http_async.crate.given use protocol-encoder-write_headers-given
+from Rattle.rattlebell__http_async.specs.Lemmas.Lines use Item, pairs_given, pairs_sent
+from Rattle.rattlebell__http_async.specs.Lines use header_lines, sent_pairs
+from std.List use List, ◌++◌
+from std.Path use ◌≡◌
+
+-- Whatever the iterator still gives, the lines written and those of what it gives are the lines of all headers.
+abbrev pub protocol-encoder-write_headers {𝓁} : protocol-encoder-write_headers-given {𝓁, _}
+protocol-encoder-write_headers = record {
+  loop-name = λ now.
+      (items : List Item)
+        → Drains (Maps (Lifted (YieldsFirstBy (λ item. item.now)))
+            (message-headers-impl-Headers-iter-closure-1-FnMut-members {𝓁}).post) now.name-iterator items
+        → now.bytes.old ++ header_lines (pairs_sent (pairs_given items))
+          ≡ now.bytes-initial.old ++ header_lines (sent_pairs now.headers.now);
+}

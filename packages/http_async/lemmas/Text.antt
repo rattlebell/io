@@ -1,20 +1,26 @@
--- What follows from the words on a text: of lower case, and of trimming.
+-- What follows from the words on a text: of lower case, of trimming, of the items of a list, and of a number.
 
-from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Characters use utf8_of_ascii
 from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
-from Rattle.core.specs.Text.Char use to_ascii_lowercase
+from Rattle.core.specs.Numbers.Radix use AreDigits, IsNumeral, IsRadix, ParsesNatural, ReadsAs
+from Rattle.core.specs.Text.Char use digit_value, to_ascii_lowercase
 from Rattle.core.specs.Text.Str use SameButCase, in_lowercase
+from Rattle.core.specs.Text.Utf8 use IsUtf8
 from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__http_async.specs.Lemmas.Lists use all_ascii
 from Rattle.rattlebell__http_async.specs.Syntax use
-    is_blank, same_name, trimmed, without_blank_end, without_blank_start
+    is_blank, largest_number, number, pieces, same_name, trimmed, without_blank_end, without_blank_start
+from RattleGenerated.Prelude use Err, Ok, Result
 from RattleLanguage.Options use all
-from native.List use get_elem?, length
-from std.Bool use Bool, false, true
+from native.Bool use eqb, ltb
+from native.List use drop, drop-drop, drop-take, drop_left, get_elem?, length, take, take_left
+from std.Bool use Bool, false, not, true
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use ◌↔◌
-from std.Option use some
-from std.Path use refl, sym, ◌≡◌
+from std.Logic use inl, inr, ◌↔◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 pub same_text : (text : List ℕ) → text_eq text text ≡ true
 same_text text = (text_eq-eq text text).1 refl
@@ -126,3 +132,83 @@ all_before_end test (x ∷ rest) are = by_rest (without_blank_end rest) refl (al
 
 pub all_trimmed : (test : ℕ → Bool) (text : List ℕ) → all test text ≡ true → all test (trimmed text) ≡ true
 all_trimmed test text are = all_before_end test (without_blank_start text) (all_after_start test text are)
+
+-- ---- The parts between the commas
+
+abbrev pub has_no_comma : List ℕ → Bool
+has_no_comma = all (λ byte. not (eqb byte 0x2c))
+
+pub one_piece : (piece : List ℕ) → has_no_comma piece ≡ true → pieces piece ≡ [ piece ]
+one_piece [] _ = refl
+one_piece (x ∷ piece) is = grind only (is, one_piece piece)
+
+pub piece_before : (piece rest : List ℕ) → has_no_comma piece ≡ true
+    → pieces (piece ++ 0x2c ∷ rest) ≡ piece ∷ pieces rest
+piece_before [] rest _ = grind only
+piece_before (x ∷ piece) rest is = grind only (is, piece_before piece rest)
+
+-- Where a piece from `start` on ends in a comma, and what stands behind it.
+pub cut_at_comma : (start : ℕ) (text piece rest : List ℕ) → drop start text ≡ piece ++ 0x2c ∷ rest
+    → (drop start (take (start + length piece) text) ≡ piece) × (drop (start + length piece + 1) text ≡ rest)
+cut_at_comma start text piece rest is =
+    let size : start + length piece - start ≡ length piece = omega in
+    let next : start + (length piece + 1) ≡ start + length piece + 1 = omega in
+    let behind : drop (length piece) (piece ++ 0x2c ∷ rest) ≡ 0x2c ∷ rest = drop_left piece (0x2c ∷ rest) in
+    (
+      drop-take start (start + length piece) text ∙ ap (λ count. take count (drop start text)) size
+        ∙ ap (take (length piece)) is ∙ take_left piece (0x2c ∷ rest),
+      ap (λ count. drop count text) (sym next) ∙ sym (drop-drop (length piece + 1) start text)
+        ∙ ap (drop (length piece + 1)) is ∙ sym (drop-drop 1 (length piece) (piece ++ 0x2c ∷ rest))
+        ∙ ap (drop 1) behind
+    )
+
+-- ---- A number in digits
+
+abbrev pub is_digit : (radix : ℕ) → ℕ → Bool
+is_digit radix byte = ltb (digit_value byte) radix
+
+digits_are_all : (radix : ℕ) (text : List ℕ) → AreDigits radix text ↔ all (is_digit radix) text ≡ true
+digits_are_all radix [] = (λ _. refl, λ _. tt)
+digits_are_all radix (byte ∷ rest) = (
+    λ digits. grind only (digits.0, (digits_are_all radix rest).0 digits.1),
+    λ e. (grind only e, (digits_are_all radix rest).1 (grind only e))
+  )
+
+number_is : (radix : ℕ) (text : List ℕ) (n : ℕ)
+    → number radix text ≡ some n ↔ (IsNumeral radix text n × n ≤ largest_number)
+number_is radix [] n = (λ e. absurd (grind only e), λ it. absurd (it.0.0 refl))
+number_is radix (first ∷ rest) n = (
+    λ e. (((λ none. absurd (grind only none)), (digits_are_all radix (first ∷ rest)).1 (grind only e), grind only e),
+      grind only e),
+    λ it. grind only (it.0.2, it.1, (digits_are_all radix (first ∷ rest)).0 it.0.1)
+  )
+
+pub no_number : (radix : ℕ) (text : List ℕ) → all (is_digit radix) text ≡ false → number radix text ≡ none
+no_number radix [] is = refl
+no_number radix (first ∷ rest) is = grind only is
+
+pub digits_are_text : (radix : ℕ) → IsRadix radix → (text : List ℕ) → all (is_digit radix) text ≡ true → IsUtf8 text
+digits_are_text radix is text digits =
+    utf8_of_ascii text (all_ascii (is_digit radix) (λ _ digit. grind (digit, is.1)) text digits)
+
+-- The library's parse takes a sign, which digits alone do not have.
+pub number_parsed : {Error : Type 0} (radix : ℕ) → IsRadix radix → (text : List ℕ) (parsed : Result ℕ Error)
+    → all (is_digit radix) text ≡ true
+    → ParsesNatural radix largest_number text parsed
+    → elim parsed [ Ok value ↦ some value | Err _ ↦ none ] ≡ number radix text
+number_parsed radix is text parsed digits parses = by_parsed parsed (number radix text) λ n. (
+    λ e. (number_is radix text n).1 (no_sign text digits n ((parses n).0 e)),
+    λ e. let it = (number_is radix text n).0 e in (parses n).1 (inl it.0, it.1)
+  )
+  where
+  no_sign : (text : List ℕ) → all (is_digit radix) text ≡ true
+      → (n : ℕ) → ReadsAs radix text n × n ≤ largest_number → IsNumeral radix text n × n ≤ largest_number
+  no_sign text digits n (inl numeral, small) = (numeral, small)
+  no_sign text digits n (inr (rest, same, _), _) = absurd (grind (same, digits, is.1))
+
+  by_parsed : {Error : Type 0} (parsed : Result ℕ Error) (found : Option ℕ)
+      → ((n : ℕ) → parsed ≡ Ok n ↔ found ≡ some n)
+      → elim parsed [ Ok value ↦ some value | Err _ ↦ none ] ≡ found
+  by_parsed (Ok n) found same = sym ((same n).0 refl)
+  by_parsed (Err _) none same = refl
+  by_parsed (Err _) (some n) same = absurd (grind only ((same n).1 refl))

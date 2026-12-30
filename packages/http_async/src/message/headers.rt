@@ -101,7 +101,7 @@ impl Headers {
     /// The value of each header of the name, in their order.
     #[total]
     pub fn all(&self, name: &str) -> Vec<&[u8]>
-        ensures gives { specs.map_list (λ value. value.now) result ≡ specs.values_of self.now name.now }
+        ensures gives { specs.shown result ≡ specs.values_of self.now name.now }
         ensures holds { specs.AreFields self.now.fields }
     {
         let mut values = Vec::new();

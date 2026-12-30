@@ -1,15 +1,18 @@
 -- What a test of each item says of a list, and what `Vec::retain` and an iterator say of the list they go over.
 
-from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
 from Rattle.alloc.specs.Vec use Retains
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
 from Rattle.core.specs.Lemmas.Traits.Listing use place_from
 from Rattle.core.specs.Text.Char use to_ascii_lowercase
-from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Text.Str use IsAscii, in_lowercase
 from Rattle.core.specs.Traits.Iterator use Drains, Lifted, Mapping, Maps, YieldsFirstBy
 from Rattle.core.specs.Traits.Iterator.Drained use kept
-from RattleLanguage.Options use all, find
+from Rattle.rattlebell__http_async.specs.Syntax use is_empty
+from RattleLanguage.Options use all, any, find
 from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.List use length
 from std.Bool use Bool, not, true, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use none, some
@@ -28,11 +31,11 @@ all_lowered test stays (byte ∷ rest) are =
     grind only (are, stays byte (grind only are), all_lowered test stays rest (grind only are))
 
 -- What passes a test passes each weaker one.
-pub weaker_test : (test weaker : ℕ → Bool) → ((byte : ℕ) → test byte ≡ true → weaker byte ≡ true)
-    → (text : List ℕ) → all test text ≡ true → all weaker text ≡ true
+pub weaker_test : {A : Type 0} (test weaker : A → Bool) → ((item : A) → test item ≡ true → weaker item ≡ true)
+    → (items : List A) → all test items ≡ true → all weaker items ≡ true
 weaker_test test weaker follows [] _ = refl
-weaker_test test weaker follows (byte ∷ rest) are =
-    grind only (are, follows byte (grind only are), weaker_test test weaker follows rest (grind only are))
+weaker_test test weaker follows (item ∷ rest) are =
+    grind only (are, follows item (grind only are), weaker_test test weaker follows rest (grind only are))
 
 pub found_passes : {A : Type 0} (test : A → Bool) (items : List A) (item : A) → find test items ≡ some item
     → test item ≡ true
@@ -47,6 +50,41 @@ pub all_where_none_fails : (test : ℕ → Bool) (index : ℕ) (text : List ℕ)
 all_where_none_fails test index [] _ = refl
 all_where_none_fails test index (byte ∷ rest) none_fails =
     grind (none_fails, all_where_none_fails test (index + 1) rest)
+
+pub none_fails_where_all : (test : ℕ → Bool) (index : ℕ) (text : List ℕ)
+    → all test text ≡ true → place_from index text (λ byte. not (test byte)) ≡ none
+none_fails_where_all test index [] _ = refl
+none_fails_where_all test index (byte ∷ rest) are =
+    grind only (are, none_fails_where_all test (index + 1) rest (grind only are))
+
+pub all_ascii : (test : ℕ → Bool) → ((byte : ℕ) → test byte ≡ true → byte < 0x80)
+    → (text : List ℕ) → all test text ≡ true → IsAscii text
+all_ascii test small [] _ _ _ inside _ = absurd (grind only inside)
+all_ascii test small (byte ∷ rest) are zero it _ found = grind only (small byte (grind only are), found)
+all_ascii test small (byte ∷ rest) are (suc i) it inside found =
+    all_ascii test small rest (grind only are) i it (grind only inside) (grind only found)
+
+-- ---- What a test of each item says of the items a function makes of them
+
+pub any_mapped : {A B : Type 0} (change : A → B) (test : B → Bool) (items : List A)
+    → any (λ item. test (change item)) items ≡ any test (map change items)
+any_mapped change test [] = refl
+any_mapped change test (item ∷ rest) = grind only (any_mapped change test rest)
+
+pub any_fails : {A : Type 0} (test : A → Bool) (items : List A)
+    → any (λ item. not (test item)) items ≡ not (all test items)
+any_fails test [] = refl
+any_fails test (item ∷ rest) = grind only (any_fails test rest)
+
+pub kept_mapped : {A B : Type 0} (change : A → B) (test : B → Bool) (items : List A)
+    → map change (kept (λ item. test (change item)) items) ≡ kept test (map change items)
+kept_mapped change test [] = refl
+kept_mapped change test (item ∷ rest) = grind only (kept_mapped change test rest)
+
+pub mapped_empty : {A B : Type 0} (change : A → B) (items : List A)
+    → is_empty (map change items) ≡ eqb (length items) 0
+mapped_empty change [] = refl
+mapped_empty change (item ∷ rest) = grind only
 
 -- ---- What `Vec::retain` keeps
 

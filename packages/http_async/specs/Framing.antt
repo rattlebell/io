@@ -1,0 +1,106 @@
+-- What the headers of a request say about its body and its connection, RFC 9112, sections 6 and 9, and RFC 9110,
+-- sections 7.8 and 10.1.1.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Sequences.Slice.Nested use flattened
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Traits.Iterator.Drained use kept
+from Rattle.rattlebell__http_async.specs.Message use values_of
+from Rattle.rattlebell__http_async.specs.Syntax use has_item, is_empty, list_items, number, same_name
+from Rattle.rattlebell__http_async.types use
+    BodyTooLarge, Chunked, ContentLength, Expectation, Http10, Http11, LengthBesideCoding, Sized, TransferCoding,
+    UnknownTransferCoding, message-headers-Headers, message-request-Request, message-request-Version,
+    protocol-fault-Fault, protocol-framing-BodyLength, protocol-framing-Head
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from RattleLanguage.Options use all
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use none, some
+from text.TextBytes use bytes
+
+abbrev pub items_among : (lists : List (List ℕ)) → List (List ℕ)
+items_among lists = flattened (map list_items lists)
+
+-- The headers of one name read as one list, without its empty items, RFC 9110, sections 5.3 and 5.6.1.
+abbrev pub items_of : message-headers-Headers → (name : List ℕ) → List (List ℕ)
+items_of headers name = kept (λ item. not (is_empty item)) (items_among (values_of headers name))
+
+abbrev pub is_http11 : message-request-Version → Bool
+is_http11 Http11 = true
+is_http11 Http10 = false
+
+-- ---- The length of the body, RFC 9112, section 6.3
+
+abbrev pub is_chunked : (coding : List ℕ) → Bool
+is_chunked coding = same_name coding (bytes "chunked")
+
+-- `chunked` ends the list and stands in it once, else nobody knows where the body ends. A list with an empty item is
+-- doubtful, since two readers may take it two ways. Another coding before the last is one the server does not know.
+abbrev pub codings_checked : (codings : List (List ℕ)) → Result ⊤ protocol-fault-Fault
+codings_checked [] = Err TransferCoding
+codings_checked (coding ∷ []) = cond (is_chunked coding) (Ok tt) (Err TransferCoding)
+codings_checked (coding ∷ next ∷ rest) =
+    cond (is_empty coding || is_chunked coding) (Err TransferCoding) (elim (codings_checked (next ∷ rest)) [
+      | Ok _ ↦ Err UnknownTransferCoding
+      | Err fault ↦ Err fault
+    ])
+
+-- Of the values of `Content-Length`. Several are refused, also equal ones.
+abbrev pub declared_length : (most : ℕ) (values : List (List ℕ)) → Result ℕ protocol-fault-Fault
+declared_length most [] = Ok 0
+declared_length most (value ∷ []) = elim (number 10 value) [
+  | none ↦ Err ContentLength
+  | some length ↦ cond (leb length most) (Ok length) (Err BodyTooLarge)
+]
+declared_length most (_ ∷ _ ∷ _) = Err ContentLength
+
+-- The length of the body that follows a head, of at most `most` bytes.
+abbrev pub body_length : (most : ℕ) (http11 : Bool) → message-headers-Headers
+    → Result protocol-framing-BodyLength protocol-fault-Fault
+body_length most http11 headers =
+    let lengths = values_of headers (bytes "content-length") in
+    let codings = values_of headers (bytes "transfer-encoding") in
+    cond (is_empty codings)
+      (elim (declared_length most lengths) [ Ok length ↦ Ok (Sized length) | Err fault ↦ Err fault ])
+      (cond (not http11) (Err TransferCoding) (cond (not (is_empty lengths)) (Err LengthBesideCoding)
+        (elim (codings_checked (items_among codings)) [ Ok _ ↦ Ok Chunked | Err fault ↦ Err fault ])))
+
+abbrev pub has_body : protocol-framing-BodyLength → Bool
+has_body (Sized length) = not (eqb length 0)
+has_body Chunked = true
+
+-- ---- The connection
+
+-- Whether the client waits for a `100 Continue`. The server knows no other expectation.
+abbrev pub expectation : message-headers-Headers → Result Bool protocol-fault-Fault
+expectation headers =
+    let asked = items_of headers (bytes "expect") in
+    cond (all (λ item. same_name item (bytes "100-continue")) asked) (Ok (not (is_empty asked))) (Err Expectation)
+
+abbrev pub connection_says : message-headers-Headers → (option : List ℕ) → Bool
+connection_says headers option = has_item (items_of headers (bytes "connection")) option
+
+abbrev pub offers : message-headers-Headers → List (List ℕ)
+offers headers = kept is_utf8 (items_of headers (bytes "upgrade"))
+
+-- The head of a request whose body has at most `most` bytes.
+abbrev pub head_of : (most : ℕ) → message-request-Request ⊤ → Result protocol-framing-Head protocol-fault-Fault
+head_of most request =
+    let headers = request.headers in
+    let http11 = is_http11 request.version in
+    elim (body_length most http11 headers) [
+      | Err fault ↦ Err fault
+      | Ok body ↦ elim (expectation headers) [
+        | Err fault ↦ Err fault
+        | Ok waits ↦ Ok (record {
+            request = request;
+            body = body;
+            keeps_alive = not (connection_says headers (bytes "close"))
+              && (http11 || connection_says headers (bytes "keep-alive"));
+            expects_continue = waits && http11 && has_body body;
+            upgrades = cond (http11 && not (has_body body) && connection_says headers (bytes "upgrade"))
+              (offers headers) []
+          })
+      ]
+    ]
