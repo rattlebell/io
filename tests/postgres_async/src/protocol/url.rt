@@ -206,8 +206,13 @@ fn faults_at_their_place() {
         ("port=65536", "65536"),
         ("port=-1", "-1"),
         ("port=1,2", "1,2"),
+        // No server listens at the port 0, and a number is digits alone.
+        ("port=0", "0"),
+        ("port=+5432", "+5432"),
+        ("port=", ""),
         ("connect_timeout=4294967296", "4294967296"),
         ("connect_timeout=soon", "soon"),
+        ("connect_timeout=+5", "+5"),
         ("hostaddr=other.example", "other"),
         ("hostaddr=10.0.0.1,10.0.0.2", "10.0.0.1,"),
         // Each of these modes goes on without the check that the roots are named for.
@@ -219,6 +224,9 @@ fn faults_at_their_place() {
         ("sslmode=prefer&sslrootcert=system&port=1", "system"),
     ] {
         check(&format!("db.example?{}", query), piece, |offset| UrlError::Value { offset });
+    }
+    for (rest, piece) in [("db.example:0/shop", "0"), ("[::1]:00", "00")] {
+        check(rest, piece, |offset| UrlError::Value { offset });
     }
     for (rest, piece) in [
         ("one,two/shop", "one"),
@@ -245,6 +253,7 @@ fn faults_at_their_place() {
         ("db.example/shop#part", "#"),
         ("db.example:65536/", "65536"),
         ("db.example:6000x/", "x/"),
+        ("db.example:+6000/", "+"),
         ("one:1,two:2/shop", ","),
         ("[::1/shop", "["),
         ("[::1]x/shop", "x/"),

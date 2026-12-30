@@ -63,6 +63,14 @@ impl Piece {
         let offset = self.offset;
         self.into_text()?.parse().map_err(|_| UrlError::Value { offset })
     }
+
+    /// The number the text is, which is digits alone.
+    fn read_number<T: std::str::FromStr>(self) -> Result<T, UrlError> {
+        if !self.bytes.iter().all(u8::is_ascii_digit) {
+            return Err(UrlError::Value { offset: self.offset });
+        }
+        self.parse()
+    }
 }
 
 impl Config {
@@ -116,13 +124,15 @@ impl Config {
             }
             offset += user_info.len() + 1;
         }
-        let host = parsed.host_str().unwrap_or("");
+        let written = parsed.host_str().unwrap_or("");
         // An address of IPv6 stands in brackets, which only the URL needs.
-        let host = host.strip_prefix('[').and_then(|inside| inside.strip_suffix(']')).unwrap_or(host);
+        let host = written.strip_prefix('[').and_then(|inside| inside.strip_suffix(']')).unwrap_or(written);
         if !host.is_empty() {
             self.host = read_host(Piece::read(host, offset)?)?;
         }
-        self.port = parsed.port().unwrap_or(self.port);
+        if let Some(port) = parsed.port() {
+            self.port = check_port(port, offset + written.len() + 1)?;
+        }
         Ok(())
     }
 
@@ -147,12 +157,12 @@ impl Config {
         match name.bytes.as_slice() {
             b"host" => self.host = read_host(value)?,
             b"hostaddr" => self.address = Some(value.parse::<IpAddr>()?),
-            b"port" => self.port = value.parse()?,
+            b"port" => self.port = check_port(value.read_number()?, offset)?,
             b"dbname" => self.database = Some(value.into_text()?).filter(|name| !name.is_empty()),
             b"user" => self.user = value.into_text()?,
             b"password" => self.set_password(value),
             b"connect_timeout" => {
-                self.deadlines.connect = match value.parse::<u32>()? {
+                self.deadlines.connect = match value.read_number::<u32>()? {
                     0 => Duration::MAX,
                     seconds => Duration::from_secs(u64::from(seconds)),
                 };
@@ -193,6 +203,11 @@ impl Config {
 
 fn is_scheme(scheme: &str) -> bool {
     scheme.eq_ignore_ascii_case("postgresql") || scheme.eq_ignore_ascii_case("postgres")
+}
+
+/// The port, but for 0, at which no server listens. It stands at `offset`.
+fn check_port(port: u16, offset: usize) -> Result<u16, UrlError> {
+    if port == 0 { Err(UrlError::Value { offset }) } else { Ok(port) }
 }
 
 /// The one host of `piece`. libpq reads a comma as the end of the first of several, and a slash or an at sign at the
