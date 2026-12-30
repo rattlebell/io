@@ -1,10 +1,21 @@
--- What a pool keeps, and when it closes a connection that lies idle, as rules over values. A time is a count of
--- nanoseconds since the start the caller chose.
+-- Who gets a connection of a pool, and when one is closed, as rules over values. A time is a count of nanoseconds since
+-- the start the caller chose.
+--
+-- The contracts say with these words exactly what a call answers and leaves. How a word is put together from steps and
+-- from fields may change with the ledger.
 
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.core.specs.Lemmas.Traits.Iterator use zip
 from Rattle.core.specs.Numbers.Int.Duration use nanos
-from Rattle.rattlebell__pool_async.types use ledger-Idle, ledger-Ledger, limits-Limits
-from RattleGenerated.Prelude use List, [], false, min, ◌∷◌
+from Rattle.core.specs.Traits.Iterator.Drained use kept
+from Rattle.core.types use time-Duration as Duration
+from Rattle.rattlebell__pool_async.types use
+    ledger-Aged, ledger-Idle, ledger-Ledger, ledger-Moves, ledger-Ticket, limits-Limits
+from RattleGenerated.Prelude use
+    Bool, List, Option, [], cond, drop, eqb, false, leb, length, ltb, min, not, take, ◌&&◌, ◌++◌, ◌∷◌, ◌≤◌
+from native.List use replicate
+from std.List use map, reverse
+from std.Option use none, some
 
 -- The longest time a `Duration` holds, which stands for never.
 abbrev pub never : ℕ
@@ -22,6 +33,43 @@ mod _ {C : Type 0} where
   earliest _ [] = never
   earliest limits (idle ∷ others) = min (end_of limits idle) (earliest limits others)
 
+  abbrev pub has_ended : limits-Limits → (now : ℕ) → ledger-Idle C → Bool
+  has_ended limits now idle = leb (end_of limits idle) now
+
+  abbrev pub ended : limits-Limits → (now : ℕ) → List (ledger-Idle C) → List (ledger-Idle C)
+  ended limits now idle = kept (has_ended limits now) idle
+
+  abbrev pub alive : limits-Limits → (now : ℕ) → List (ledger-Idle C) → List (ledger-Idle C)
+  alive limits now idle = kept (λ it. not (has_ended limits now it)) idle
+
+  abbrev pub connections : List (ledger-Idle C) → List C
+  connections idle = map (λ it. it.aged.connection) idle
+
+  -- What the line is served with, the best first: the idle connections from the one that came back last, then the leave
+  -- to open one for each free place.
+  abbrev pub offers : (free : ℕ) → List (ledger-Idle C) → List (Option (ledger-Aged C))
+  offers free idle = map (λ it. some it.aged) (reverse idle) ++ replicate free none
+
+-- The place a ticket stands for: a lower number came first.
+abbrev pub number : ledger-Ticket → ℕ
+number ticket = ticket.field-0
+
+mod _ {W : Type 0} where
+  -- The tickets of the line rise from `least` on, and the next one is above them all.
+  abbrev pub AreInOrder : (least : ℕ) → List (ledger-Ticket × W) → (next : ℕ) → Type 0
+  AreInOrder least [] next = least ≤ next
+  AreInOrder least ((ticket, _) ∷ line) next = (least ≤ number ticket) × AreInOrder (number ticket + 1) line next
+
+  abbrev pub waiters : List (ledger-Ticket × W) → List W
+  waiters line = map (λ it. it.1) line
+
+  abbrev pub without : (ticket : ℕ) → List (ledger-Ticket × W) → List (ledger-Ticket × W)
+  without ticket line = kept (λ it. not (eqb (number it.0) ticket)) line
+
+  abbrev pub waiter_with : (ticket : ℕ) → List (ledger-Ticket × W) → Option W
+  waiter_with ticket [] = none
+  waiter_with ticket ((other, waiter) ∷ line) = cond (eqb (number other) ticket) (some waiter) (waiter_with ticket line)
+
 mod _ {W C : Type 0} where
   -- The ledger of a pool that was just opened: nothing is taken, and nobody waits.
   abbrev pub opened : limits-Limits → ledger-Ledger W C
@@ -34,3 +82,85 @@ mod _ {W C : Type 0} where
     next_ticket = 0;
     is_closed = false;
   }
+
+  -- In a closed ledger all that lies idle is closed, and all who wait are refused.
+  abbrev pub emptied : ledger-Ledger W C → ledger-Moves W C × ledger-Ledger W C
+  emptied ledger =
+      (record { grants = []; closing = connections ledger.idle; refused = waiters ledger.line },
+        record ledger { idle = []; line = [] })
+
+  abbrev pub retired : (now : ℕ) → ledger-Ledger W C → List C × ledger-Ledger W C
+  retired now ledger =
+      (connections (ended ledger.limits now ledger.idle),
+        record ledger { idle = alive ledger.limits now ledger.idle })
+
+  -- The line is served from its front, for as long as there is an offer.
+  abbrev pub served : ledger-Ledger W C → List (W × Option (ledger-Aged C)) × ledger-Ledger W C
+  served ledger =
+      let free = ledger.limits.connections - ledger.taken in
+      (zip (waiters ledger.line) (offers free ledger.idle),
+        record ledger {
+          taken = ledger.taken + (min (length ledger.line) (length ledger.idle + free) - length ledger.idle);
+          idle = take (length ledger.idle - length ledger.line) ledger.idle;
+          line = drop (length ledger.idle + free) ledger.line;
+        })
+
+  -- No more connections stay idle than may, and those that have lain longest go first.
+  abbrev pub trimmed : ledger-Ledger W C → List C × ledger-Ledger W C
+  trimmed ledger =
+      let surplus = length ledger.idle - ledger.limits.idle in
+      (connections (take surplus ledger.idle), record ledger { idle = drop surplus ledger.idle })
+
+  -- The one rule, in its three steps. Each call below but `left` makes its own change first and ends in it.
+  abbrev pub settled : (now : ℕ) → ledger-Ledger W C → ledger-Moves W C × ledger-Ledger W C
+  settled now ledger =
+      let retiring = retired now ledger in
+      let serving = served retiring.1 in
+      let trimming = trimmed serving.1 in
+      cond ledger.is_closed (emptied ledger)
+        (record { grants = serving.0; closing = retiring.0 ++ trimming.0; refused = [] }, trimming.1)
+
+  -- Whoever comes when the numbers of the tickets are used up is refused.
+  abbrev pub joined : W → (now : ℕ) → ledger-Ledger W C
+      → (ledger-Ticket × ledger-Moves W C) × ledger-Ledger W C
+  joined waiter now ledger =
+      let ticket : ledger-Ticket = record { field-0 = ledger.next_ticket } in
+      cond (ltb (ledger.next_ticket + 1) (2 ^ 64))
+        (let (moves, after) = settled now (record ledger {
+            line = ledger.line ++ [ (ticket, waiter) ];
+            next_ticket = ledger.next_ticket + 1;
+          }) in ((ticket, moves), after))
+        (let (moves, after) = settled now ledger in
+          ((ticket, record moves { refused = moves.refused ++ [ waiter ] }), after))
+
+  abbrev pub left : ledger-Ticket → ledger-Ledger W C → Option W × ledger-Ledger W C
+  left ticket ledger =
+      (waiter_with (number ticket) ledger.line, record ledger { line = without (number ticket) ledger.line })
+
+  -- A place is taken by something other than an idle connection.
+  abbrev pub is_any_lent : ledger-Ledger W C → Bool
+  is_any_lent ledger = ltb (length ledger.idle) ledger.taken
+
+  -- A connection that comes back while none is lent holds no place. It is closed, and counted until its place would
+  -- be freed. The count stops at the largest `u64`.
+  abbrev pub with_unplaced : ledger-Ledger W C → ledger-Ledger W C
+  with_unplaced ledger =
+      cond (is_any_lent ledger) ledger (record ledger { unplaced = min (ledger.unplaced + 1) (2 ^ 64 - 1) })
+
+  abbrev pub given_back : ledger-Aged C → (is_good : Bool) → (now : Duration) → ledger-Ledger W C
+      → ledger-Moves W C × ledger-Ledger W C
+  given_back aged is_good now ledger =
+      cond (is_any_lent ledger && is_good)
+        (settled (nanos now) (record ledger { idle = ledger.idle ++ [ record { aged = aged; since = now } ] }))
+        (let (moves, after) = settled (nanos now) (with_unplaced ledger) in
+          (record moves { closing = moves.closing ++ [ aged.connection ] }, after))
+
+  abbrev pub freed : (now : ℕ) → ledger-Ledger W C → ledger-Moves W C × ledger-Ledger W C
+  freed now ledger =
+      settled now
+        (cond (ltb 0 ledger.unplaced) (record ledger { unplaced = ledger.unplaced - 1 })
+          (cond (is_any_lent ledger) (record ledger { taken = ledger.taken - 1 }) ledger))
+
+  -- The line stands in the order its waiters came, and whoever comes next stands behind them.
+  abbrev pub IsInOrder : ledger-Ledger W C → Type 0
+  IsInOrder ledger = AreInOrder 0 ledger.line ledger.next_ticket

@@ -1,0 +1,238 @@
+-- What follows from the rules of the ledger: what the search of `leave` finds, and what one turn of `serve` does. These
+-- lemmas serve the proofs of this package alone.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Lemmas.Traits.Iterator use zip
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, drop_at, has_some, with_last
+from Rattle.core.specs.Sequences.Search use IsOrdered
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.rattlebell__pool_async.specs.Ledger use
+    AreInOrder, connections, number, offers, served, waiter_with, waiters, without
+from Rattle.rattlebell__pool_async.types use ledger-Aged, ledger-Idle, ledger-Ledger, ledger-Ticket
+from Rattle.std.specs.Collections.Deque use FindsOne
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use ltb
+from native.List use
+    drop, drop-nil, get_elem?, length, lengths, replicate, take, take-append_of_le, take-nil, take_of_length-le
+from std.List use List, [], append_assoc, map, reverse-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  pub last_or_none : (list : List A)
+      → ((list ≡ []) × (get_elem? list (length list - 1) ≡ none))
+        ⊎ ((it : A) × (get_elem? list (length list - 1) ≡ some it))
+  last_or_none [] = inl (refl, refl)
+  last_or_none (it ∷ list) = inr (has_some (it ∷ list) (length (it ∷ list) - 1) omega)
+
+mod _ {W : Type 0} where
+  at_least : (line : List (ledger-Ticket × W)) (index : ℕ) {least next : ℕ} {it : ledger-Ticket × W}
+      → AreInOrder least line next → get_elem? line index ≡ some it → least ≤ number it.0
+  at_least [] _ _ found = absurd (grind only found)
+  at_least ((_, _) ∷ _) zero (first, _) found = grind only (first, found)
+  at_least ((_, _) ∷ line) (suc index) (first, rest) found = omega only (first, at_least line index rest found)
+
+  rising : (line : List (ledger-Ticket × W)) (i j : ℕ) {least next : ℕ} {one other : ledger-Ticket × W}
+      → AreInOrder least line next → i < j → get_elem? line i ≡ some one → get_elem? line j ≡ some other
+      → number one.0 < number other.0
+  rising [] _ _ _ _ found _ = absurd (grind only found)
+  rising ((_, _) ∷ _) _ zero _ before _ _ = absurd (omega only before)
+  rising ((_, _) ∷ line) zero (suc j) (_, rest) _ found later = grind only (at_least line j rest later, found)
+  rising ((_, _) ∷ line) (suc i) (suc j) (_, rest) before found later =
+      rising line i j rest (omega only before) found later
+
+  -- The tickets of the line are in the order that a binary search takes for granted.
+  pub is_ordered : (line : List (ledger-Ticket × W)) (ticket : ℕ) {least next : ℕ} → AreInOrder least line next
+      → IsOrdered (λ it. nat_cmp (number it.0) ticket) line
+  is_ordered line ticket order i j one other before found later =
+      let rises = rising line i j order before found later in
+      (λ is. grind only (rises, is), λ is. grind only (rises, is))
+
+  unknown_ticket : (line : List (ledger-Ticket × W)) (ticket : ℕ)
+      → ((i : ℕ) (it : ledger-Ticket × W) → get_elem? line i ≡ some it → number it.0 ≢ ticket)
+      → (waiter_with ticket line ≡ none) × (without ticket line ≡ line)
+  unknown_ticket [] _ _ = (refl, refl)
+  unknown_ticket (it ∷ line) ticket differs =
+      let other = differs 0 it refl in
+      let (nobody, same) = unknown_ticket line ticket (λ i it found. differs (suc i) it found) in
+      (grind only (other, nobody), grind only (other, same))
+
+  known_ticket : (line : List (ledger-Ticket × W)) (index : ℕ) {least next : ℕ} {it : ledger-Ticket × W}
+      → AreInOrder least line next → get_elem? line index ≡ some it
+      → (waiter_with (number it.0) line ≡ some it.1)
+        × (without (number it.0) line ≡ take index line ++ drop (suc index) line)
+  known_ticket [] _ _ found = absurd (grind only found)
+  known_ticket ((ticket, waiter) ∷ line) zero {it = it} (_, rest) found =
+      let (_, same) = unknown_ticket line (number ticket)
+        (λ i other at is. omega only (at_least line i rest at, is)) in
+      grind only (found, same)
+  known_ticket ((ticket, _) ∷ line) (suc index) {it = it} (_, rest) found =
+      let (someone, same) = known_ticket line index rest found in
+      let later = at_least line index rest found in
+      (grind only (later, someone), grind only (later, same))
+
+  -- What `leave` answers and leaves, by what the search in it finds.
+  abbrev pub Leaves : (ticket : ℕ) (line : List (ledger-Ticket × W)) → Result ℕ ℕ → Type 0
+  Leaves ticket line (Ok index) =
+      (it : ledger-Ticket × W) × (get_elem? line index ≡ some it) × (waiter_with ticket line ≡ some it.1)
+      × (without ticket line ≡ take index line ++ drop (index + 1) line)
+  Leaves ticket line (Err _) = (waiter_with ticket line ≡ none) × (without ticket line ≡ line)
+
+  pub search_tells : (line : List (ledger-Ticket × W)) (ticket : ℕ) {next : ℕ} (found : Result ℕ ℕ)
+      → AreInOrder 0 line next → FindsOne (λ it. nat_cmp (number it.0) ticket) line found → Leaves ticket line found
+  search_tells line ticket (Ok index) order (it, at, equal) =
+      let same : number it.0 ≡ ticket = grind only equal in
+      let (someone, rest) = known_ticket line index order at in
+      (it, at, subst (λ ticket. waiter_with ticket line ≡ some it.1) same someone,
+        subst (λ ticket. without ticket line ≡ take index line ++ drop (index + 1) line) same
+          (rest ∙ ap (λ next. take index line ++ drop next line) (let one : suc index ≡ index + 1 = omega in one)))
+  search_tells line ticket (Err index) _ (before, behind) =
+      unknown_ticket line ticket λ i it at. by_bool (ltb i index)
+        (λ is. let less = before i it (grind only is) at in λ same. grind only (less, same))
+        (λ is. let greater = behind i it (grind only is) at in λ same. grind only (greater, same))
+
+mod _ {C : Type 0} where
+  offers_last : (free : ℕ) (front : List (ledger-Idle C)) (last : ledger-Idle C)
+      → offers free (front ++ [ last ]) ≡ some last.aged ∷ offers free front
+  offers_last free front last =
+      ap (λ it. map (λ (idle : ledger-Idle C). some idle.aged) it ++ replicate free none)
+        (reverse-append front [ last ])
+
+  offers_free : (free : ℕ) → offers {C = C} (suc free) [] ≡ none ∷ offers free []
+  unfolding replicate
+  offers_free free = refl
+
+mod _ {W C : Type 0} where
+  -- The waiter in front gets the connection that lay idle last.
+  given_idle : (free : ℕ) (idle : List (ledger-Idle C)) (first : ledger-Ticket × W)
+      (line : List (ledger-Ticket × W)) {last : ledger-Idle C} → get_elem? idle (length idle - 1) ≡ some last
+      → let front = take (length idle - 1) idle in
+        (length idle ≡ suc (length front))
+        × (zip (waiters (first ∷ line)) (offers free idle)
+          ≡ (first.1, some last.aged) ∷ zip (waiters line) (offers free front))
+        × (drop (length idle + free) (first ∷ line) ≡ drop (length front + free) line)
+        × (take (length idle - suc (length line)) idle ≡ take (length front - length line) front)
+  given_idle free idle first line {last = last} found =
+      let front = take (length idle - 1) idle in
+      let below = at_bound idle (length idle - 1) found in
+      let whole : idle ≡ front ++ [ last ] = with_last idle (length idle - 1) omega found in
+      let longer : length idle ≡ suc (length front) = grind only (lengths, below) in
+      (longer,
+        ap (λ it. zip (waiters (first ∷ line)) (offers free it)) whole
+          ∙ ap (zip (waiters (first ∷ line))) (offers_last free front last),
+        ap (λ it. drop it (first ∷ line))
+          (let same : length idle + free ≡ suc (length front + free) = omega only longer in same),
+        ap (λ it. take it idle)
+            (let same : length idle - suc (length line) ≡ length front - length line = omega only longer in same)
+          ∙ ap (take (length front - length line)) whole
+          ∙ take-append_of_le (length front - length line) front [ last ] omega)
+
+  -- With no connection idle, the waiter in front gets a free place.
+  given_place : (free : ℕ) (first : ledger-Ticket × W) (line : List (ledger-Ticket × W)) → 0 < free
+      → (zip (waiters (first ∷ line)) (offers {C = C} free [])
+          ≡ (first.1, none) ∷ zip (waiters line) (offers (free - 1) []))
+        × (drop free (first ∷ line) ≡ drop (free - 1) line)
+  given_place free first line some_free =
+      let same : free ≡ suc (free - 1) = omega only some_free in
+      (ap (λ it. zip (waiters (first ∷ line)) (offers {C = C} it [])) same
+          ∙ ap (zip (waiters (first ∷ line))) (offers_free (free - 1)),
+        ap (λ it. drop it (first ∷ line)) same)
+
+  pub serves_idle : (ledger : ledger-Ledger W C) {first : ledger-Ticket × W} {last : ledger-Idle C}
+      → get_elem? ledger.line 0 ≡ some first → get_elem? ledger.idle (length ledger.idle - 1) ≡ some last
+      → let next = served (record ledger {
+          idle = take (length ledger.idle - 1) ledger.idle;
+          line = drop 1 ledger.line;
+        }) in served ledger ≡ ((first.1, some last.aged) ∷ next.0, next.1)
+  serves_idle ledger {first = first} {last = last} at_front at_back =
+      let free = ledger.limits.connections - ledger.taken in
+      let idle = ledger.idle in
+      let line = drop 1 ledger.line in
+      let front = take (length idle - 1) idle in
+      let split = drop_at ledger.line 0 at_front in
+      let (longer, grants, behind, kept) = given_idle free idle first line at_back in
+      let count : ledger.taken + (min (length ledger.line) (length idle + free) - length idle)
+          ≡ ledger.taken + (min (length line) (length front + free) - length front) =
+        let same : length ledger.line ≡ suc (length line) = ap length split in
+        omega only (same, longer) in
+      λ i. ((ap (λ it. zip (waiters it) (offers free idle)) split ∙ grants) i,
+        record ledger {
+          taken = count i;
+          idle = (ap (λ it. take (length idle - length it) idle) split ∙ kept) i;
+          line = (ap (drop (length idle + free)) split ∙ behind) i;
+        })
+
+  pub serves_place : (ledger : ledger-Ledger W C) {first : ledger-Ticket × W}
+      → get_elem? ledger.line 0 ≡ some first → ledger.idle ≡ [] → ledger.taken < ledger.limits.connections
+      → let next = served (record ledger { taken = ledger.taken + 1; idle = []; line = drop 1 ledger.line }) in
+        served ledger ≡ ((first.1, none) ∷ next.0, next.1)
+  serves_place ledger {first = first} at_front no_idle some_free =
+      let free = ledger.limits.connections - ledger.taken in
+      let left = ledger.limits.connections - (ledger.taken + 1) in
+      let line = drop 1 ledger.line in
+      let split = drop_at ledger.line 0 at_front in
+      let (grants, behind) = given_place free first line (omega only some_free) in
+      let same : free - 1 ≡ left = omega only some_free in
+      let empty : length ledger.idle ≡ 0 = ap length no_idle in
+      let all_free : length ledger.idle + free ≡ free = omega only empty in
+      let count : ledger.taken + (min (length ledger.line) (length ledger.idle + free) - length ledger.idle)
+          ≡ ledger.taken + 1 + (min (length line) (0 + left) - 0) =
+        let longer : length ledger.line ≡ suc (length line) = ap length split in
+        omega only (longer, empty, some_free) in
+      λ i. ((ap₂ (λ it idle. zip (waiters it) (offers free idle)) split no_idle ∙ grants
+            ∙ ap (λ it. (first.1, none) ∷ zip (waiters line) (offers {C = C} it [])) same) i,
+        record ledger {
+          taken = count i;
+          idle = (ap (λ idle. take (length idle - length ledger.line) idle) no_idle
+            ∙ take-nil (0 - length ledger.line) ∙ sym (take-nil (0 - length line))) i;
+          line = (ap₂ drop all_free split ∙ behind ∙ ap (λ it. drop it line)
+            (let none_idle : free - 1 ≡ 0 + left = omega only some_free in none_idle)) i;
+        })
+
+  -- What was granted so far and what the rest of the line gets are together what the whole line gets.
+  pub granted_so_far : (grants : List (W × Option (ledger-Aged C))) {grant : W × Option (ledger-Aged C)}
+      (now next after all : List (W × Option (ledger-Aged C)) × ledger-Ledger W C)
+      → now ≡ (grant ∷ next.0, next.1) → after ≡ next → grants ++ now.0 ≡ all.0 → now.1 ≡ all.1
+      → ((grants ++ [ grant ]) ++ after.0 ≡ all.0) × (after.1 ≡ all.1)
+  granted_so_far grants {grant = grant} now next after all turn same given left =
+      (ap (λ it. (grants ++ [ grant ]) ++ it.0) same ∙ append_assoc grants [ grant ] next.0
+          ∙ ap (λ it. grants ++ it.0) (sym turn) ∙ given,
+        ap (λ it. it.1) same ∙ ap (λ it. it.1) (sym turn) ∙ left)
+
+  zipped_with_none : (names : List W) → zip names (offers {C = C} 0 []) ≡ []
+  unfolding replicate
+  zipped_with_none [] = refl
+  zipped_with_none (_ ∷ _) = refl
+
+  pub serves_none : (ledger : ledger-Ledger W C)
+      → (ledger.line ≡ []) ⊎ ((ledger.idle ≡ []) × (ledger.limits.connections ≤ ledger.taken))
+      → served ledger ≡ ([], ledger)
+  serves_none ledger (inl nobody) =
+      let empty : length ledger.line ≡ 0 = ap length nobody in
+      let free = ledger.limits.connections - ledger.taken in
+      let count : ledger.taken + (min (length ledger.line) (length ledger.idle + free) - length ledger.idle)
+          ≡ ledger.taken = omega only empty in
+      λ i. (ap (λ it. zip (waiters it) (offers free ledger.idle)) nobody i,
+        record ledger {
+          taken = count i;
+          idle = take_of_length-le ledger.idle {i = length ledger.idle - length ledger.line} (omega only empty) i;
+          line = (ap (drop (length ledger.idle + free)) nobody ∙ drop-nil (length ledger.idle + free)
+            ∙ sym nobody) i;
+        })
+  serves_none ledger (inr (no_idle, full)) =
+      let empty : length ledger.idle ≡ 0 = ap length no_idle in
+      let free = ledger.limits.connections - ledger.taken in
+      let none_free : free ≡ 0 = omega only full in
+      let count : ledger.taken + (min (length ledger.line) (length ledger.idle + free) - length ledger.idle)
+          ≡ ledger.taken = omega only (empty, none_free) in
+      λ i. ((ap₂ (λ idle it. zip (waiters ledger.line) (offers it idle)) no_idle none_free
+            ∙ zipped_with_none (waiters ledger.line)) i,
+        record ledger {
+          taken = count i;
+          idle = (ap (λ idle. take (length idle - length ledger.line) idle) no_idle
+            ∙ take-nil (0 - length ledger.line) ∙ sym no_idle) i;
+          line = ap (λ it. drop it ledger.line)
+            (let none_given : length ledger.idle + free ≡ 0 = omega only (empty, none_free) in none_given) i;
+        })
