@@ -1,5 +1,5 @@
--- The ways to a server of PostgreSQL, after the table of `sslmode` in the section "SSL Support" of the libpq manual, and
--- which failure of the first way leads to the second.
+-- The ways to a server of PostgreSQL, after the table of `sslmode` in the section "SSL Support" of the libpq manual,
+-- and which failure of the first way leads to the second.
 
 from Rattle.core.specs.Traits.Cmp use text_eq
 from Rattle.rattlebell__postgres_async.types use
@@ -50,8 +50,8 @@ abbrev pub told : (first second : error-OpenError) → error-OpenError
 told first NoTls = first
 told first second = cond (is_way_refused second) first second
 
--- The way of a request to cancel, for a connection within TLS or without it. It holds a secret of that connection, so it
--- is protected as well, and as the mode requires.
+-- The way of a request to cancel, for a connection within TLS or without it. It holds a secret of that connection, so
+-- it is protected as well, and as the mode requires.
 abbrev pub cancel_way : config-TlsMode → (is_encrypted : Bool) → config-Way
 cancel_way Require _ = config-Way.Tls
 cancel_way _ is_encrypted = cond is_encrypted config-Way.Tls Plain
