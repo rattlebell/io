@@ -3,12 +3,12 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
 from Rattle.core.specs.Lemmas.Traits.Listing use place_from
 from Rattle.rattlebell__http_async.specs.Lines use line_of
-from Rattle.rattlebell__http_async.specs.Reading use Read, after_read, data_of, gives, refuses
+from Rattle.rattlebell__http_async.specs.Reading use Read, after_read, after_result, data_of, gives, refuses
 from Rattle.rattlebell__http_async.specs.Section use new_section, read_section
 from Rattle.rattlebell__http_async.specs.Syntax use is_digit, is_empty, is_value_byte, number, starts_with, trimmed
 from Rattle.rattlebell__http_async.types use
     BodyTooLarge, Chunk, End, SizeLine, Trailers, protocol-chunked-ChunkedBody, protocol-chunked-ChunkedPart,
-    protocol-chunked-Phase, protocol-fault-Fault
+    protocol-chunked-Phase, protocol-fault-Fault, protocol-limits-Limits
 from RattleGenerated.Prelude use Err, Ok, Result
 from RattleLanguage.Options use all
 from native.Bool use leb, ltb
@@ -46,13 +46,13 @@ size_of line =
 
 -- ---- The body
 
--- A body of at most `most` bytes, with trailers of at most so many bytes and so many fields.
-abbrev pub new_chunked : (most bytes fields : ℕ) → protocol-chunked-ChunkedBody
-new_chunked most bytes fields = record {
+-- The trailers have the limits of the headers, counted anew.
+abbrev pub new_chunked : protocol-limits-Limits → protocol-chunked-ChunkedBody
+new_chunked limits = record {
   phase = SizeLine;
-  body_left = most;
+  body_left = limits.body;
   extensions_left = most_extensions;
-  trailers = new_section bytes fields
+  trailers = new_section limits
 }
 
 abbrev pub ChunkedRead : Type 0
@@ -65,9 +65,13 @@ in_phase body phase = record body { phase = phase }
 abbrev pub in_chunk : protocol-chunked-ChunkedBody → (left : ℕ) → protocol-chunked-ChunkedBody
 in_chunk body left = in_phase body (protocol-chunked-Phase.Data left)
 
+-- What the parts are of a read of the data of a chunk.
+abbrev pub of_chunk_data : protocol-chunked-ChunkedBody → Read ℕ (List ℕ) → ChunkedRead
+of_chunk_data body = after_read (in_chunk body)
+    (λ piece left rest. gives (protocol-chunked-ChunkedPart.Data piece) (in_chunk body left) rest)
+
 abbrev pub read_data : protocol-chunked-ChunkedBody → (left : ℕ) (text : List ℕ) → ChunkedRead
-read_data body left text = after_read (in_chunk body)
-    (λ piece left rest. gives (protocol-chunked-ChunkedPart.Data piece) (in_chunk body left) rest) (data_of left text)
+read_data body left text = of_chunk_data body (data_of left text)
 
 abbrev pub read_trailers : protocol-chunked-ChunkedBody → (text : List ℕ) → ChunkedRead
 read_trailers body text = after_read (λ trailers. record body { trailers = trailers })
@@ -79,10 +83,9 @@ abbrev pub read_behind_size : protocol-chunked-ChunkedBody → (size : ℕ) (tex
 read_behind_size body zero text = read_trailers (in_phase body Trailers) text
 read_behind_size body (suc size) text = read_data body (suc size) text
 
-abbrev pub after_size : protocol-chunked-ChunkedBody → Result (ℕ × ℕ) protocol-fault-Fault → (rest : List ℕ)
-    → ChunkedRead
-after_size body (Err fault) rest = refuses fault rest
-after_size body (Ok (size, extension)) rest =
+-- What follows the line that gives a size, and so many bytes of extensions with it.
+abbrev pub after_size : protocol-chunked-ChunkedBody → (line : ℕ × ℕ) (rest : List ℕ) → ChunkedRead
+after_size body (size, extension) rest =
     cond (ltb body.extensions_left extension) (refuses Chunk rest)
       (cond (ltb body.body_left size) (refuses BodyTooLarge rest) (read_behind_size (record body {
           body_left = body.body_left - size;
@@ -90,7 +93,7 @@ after_size body (Ok (size, extension)) rest =
         }) size rest))
 
 abbrev pub read_size : protocol-chunked-ChunkedBody → (text : List ℕ) → ChunkedRead
-read_size body text = after_read (λ _. body) (λ line _ rest. after_size body (size_of line) rest)
+read_size body text = after_read (λ _. body) (λ line _. after_result (after_size body) (size_of line))
     (line_of (most_digits + body.extensions_left) Chunk text)
 
 -- An empty line stands between the data of a chunk and the next size.

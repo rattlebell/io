@@ -1,6 +1,7 @@
 pub from Rattle.rattlebell__http_async.specs.Decoder use Answer, Call, Held, IsSettled, asks, between_requests
-pub from Rattle.rattlebell__http_async.specs.Decoder use bytes_fed, bytes_taken, fed, feeds, held, most_unread, new_held
-pub from Rattle.rattlebell__http_async.specs.Decoder use next_of, next_taken, run, told, told_by
+pub from Rattle.rattlebell__http_async.specs.Decoder use bytes_fed, bytes_taken, fed, feeds, headers_held, held
+pub from Rattle.rattlebell__http_async.specs.Decoder use most_unread, new_held, next_of, next_taken, run, told, told_by
+pub from Rattle.rattlebell__http_async.specs.Lemmas.Decoder use EventWithin, room_after
 pub from Rattle.rattlebell__http_async.specs.Lemmas.Framing use HasOneLength
 pub from Rattle.rattlebell__http_async.specs.Lemmas.Head use HeadFits
 pub from Rattle.rattlebell__http_async.specs.Lemmas.Message use method_reads_back, no_line_break
