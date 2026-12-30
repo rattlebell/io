@@ -251,9 +251,9 @@ are total: none panics and each ends.
   of the next request (`sized_body_ends`).
 - **No byte is lost and none is read twice.** The bytes fed are those that each `next` took, in order, and those unread
   (`no_byte_lost`).
-- **Any cut.** Two decoders that were fed the same bytes gave the same events, the data of a body taken byte by byte,
-  and hold the same, a `Fault` among it, once `next` changes neither any more. Where the bytes were cut, and when `next`
-  ran between them, makes no difference (`cut_anywhere`).
+- **Any cut.** Two decoders that began with the same `Limits` and were fed the same bytes gave the same events, the data
+  of a body taken byte by byte, and hold the same, a `Fault` among it, once `next` changes neither any more. Where the
+  bytes were cut, and when `next` ran between them, makes no difference (`cut_anywhere`).
 - **Limits.** The headers of each request, its body, and its trailers stay within `Limits`, whatever a peer sends. So do
   the headers and the trailers read so far, also where the peer never ends them. Where `next` asks for more bytes, no
   more are unread than the longest line the limits allow and its carriage return, or 16401 bytes, the most of a line

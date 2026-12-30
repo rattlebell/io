@@ -335,9 +335,9 @@ run_tells (asks ∷ calls) room it fits =
       ∙ ap (told_first (told_by answer)) (run_tells calls later next next_fits)
       ∙ ap (λ events. (events, (all_told last).1)) (sym (append_assoc (told_by answer) (told answers) (all_told last).0))
 
--- **How the bytes are cut changes nothing.** Two decoders that were fed the same bytes, in whatever portions and with
--- whatever calls of `next` between them, told the same and hold the same, once each is settled. A fault is among what
--- they hold.
+-- **How the bytes are cut changes nothing.** Two decoders that began with the same limits and were fed the same bytes,
+-- in whatever portions and with whatever calls of `next` between them, told the same and hold the same, once each is
+-- settled. A fault is among what they hold.
 pub cut_anywhere : (limits : protocol-limits-Limits) (one other : List Call) → bytes_fed one ≡ bytes_fed other
     → IsSettled (run one (new_held limits)).1 → IsSettled (run other (new_held limits)).1
     → (told (run one (new_held limits)).0 ≡ told (run other (new_held limits)).0)
