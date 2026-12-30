@@ -17,3 +17,5 @@ pub use method::{Method, OtherMethod};
 pub use request::{Authority, Request, Target, Version};
 pub use response::Response;
 pub use status::Status;
+
+pub(crate) use syntax::{is_same_name, trimmed};
