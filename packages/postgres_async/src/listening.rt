@@ -48,6 +48,7 @@ impl Listening {
     pub fn new(silence: Duration, answer: Duration) -> Listening
         ensures {
             (result.silence ≡ silence) × (result.answer ≡ answer) × (result.failures ≡ 0) × (result.is_asked ≡ false)
+              × (specs.duration.nanos result.stood_since ≡ 0) × (specs.duration.nanos result.since ≡ 0)
         }
     {
         Listening {
@@ -68,8 +69,8 @@ impl Listening {
         ensures counts { self.new ≡ record self.old { failures = specs.listening.counted (self.old.failures + 1) } }
     {
         self.failures = self.failures.saturating_add(1);
-        let doublings = (self.failures - 1).min(u64::BITS - 1);
-        let longest = FIRST_PAUSE_MILLIS.saturating_mul(1 << doublings).min(PAUSE_MAX_MILLIS);
+        let doubled = FIRST_PAUSE_MILLIS.saturating_mul(2u64.saturating_pow(self.failures - 1));
+        let longest = doubled.min(PAUSE_MAX_MILLIS);
         (longest / 2, longest)
     }
 
@@ -86,14 +87,11 @@ impl Listening {
     /// had stood for long.
     #[total]
     pub fn break_down(&mut self, now: Duration) -> (u64, u64)
-        ensures pause {
-            let stood = specs.duration.nanos now - specs.duration.nanos self.old.stood_since in
-            result ≡ specs.listening.pause (specs.listening.in_a_row self.old.failures stood + 1)
-        }
-        ensures counts {
+        ensures {
             let stood = specs.duration.nanos now - specs.duration.nanos self.old.stood_since in
             let failures = specs.listening.in_a_row self.old.failures stood + 1 in
-            self.new ≡ record self.old { failures = specs.listening.counted failures }
+            (result ≡ specs.listening.pause failures)
+              × (self.new ≡ record self.old { failures = specs.listening.counted failures })
         }
     {
         if now.saturating_sub(self.stood_since).as_millis() >= u128::from(PAUSE_MAX_MILLIS) {
@@ -124,8 +122,8 @@ impl Listening {
     #[total]
     pub fn patience(&self) -> Patience
         ensures {
-            specs.duration.nanos result.until ≡ min (specs.duration.nanos self.now.since
-              + specs.duration.nanos (cond self.now.is_asked self.now.answer self.now.silence)) (2 ^ 64 * 10 ^ 9 - 1)
+            let wait = cond self.now.is_asked self.now.answer self.now.silence in
+            specs.duration.nanos result.until ≡ specs.listening.wait_end self.now.since wait
         }
         ensures next { result.then ≡ specs.listening.behind_silence self.now.is_asked }
     {

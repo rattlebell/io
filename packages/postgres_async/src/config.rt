@@ -190,7 +190,18 @@ impl TlsMode {
     pub(crate) fn cancel_way(self, is_encrypted: bool) -> Way
         ensures { result ≡ specs.config.cancel_way self is_encrypted }
     {
-        if is_encrypted || matches!(self, TlsMode::Require) { Way::Tls } else { Way::Plain }
+        if is_encrypted || self.requires_tls() { Way::Tls } else { Way::Plain }
+    }
+
+    /// Whether nothing secret may go over a connection without TLS.
+    #[total]
+    fn requires_tls(self) -> bool
+        ensures { result ≡ specs.config.requires_tls self }
+    {
+        match self {
+            TlsMode::Disable | TlsMode::Allow | TlsMode::Prefer => false,
+            TlsMode::Require => true,
+        }
     }
 }
 

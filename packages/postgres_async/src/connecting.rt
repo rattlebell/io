@@ -44,7 +44,7 @@ pub(crate) async fn log_in(
 ) -> Result<Connection, OpenError>
     requires { specs.connecting.Protects config.now.tls_mode socket }
 {
-    let options = login_options(config, matches!(socket, MaybeTls::Tls(_)));
+    let options = login_options(config, &socket);
     let nonce = array().map_err(OpenError::Random)?;
     let session = Session::new(options, nonce, config.cached_statements).map_err(OpenError::Options)?;
     let mut wire = Wire::new(socket, session);
@@ -59,9 +59,9 @@ pub(crate) async fn log_in(
     }
 }
 
-/// What the login says. The password goes in clear text within TLS alone.
+/// What the login says over `socket`. The password goes in clear text within TLS alone.
 #[total]
-fn login_options(config: &Config, is_encrypted: bool) -> Options
+fn login_options(config: &Config, socket: &MaybeTls<Dialed>) -> Options
     ensures {
         (result.user ≡ config.now.user) × (result.database ≡ config.now.database)
           × (result.password ≡ config.now.password) × (result.parameters ≡ config.now.parameters)
@@ -69,7 +69,7 @@ fn login_options(config: &Config, is_encrypted: bool) -> Options
     }
     ensures clear_text {
         result.is_clear_text_password_allowed
-          ≡ specs.connecting.may_show_password is_encrypted config.now.is_clear_text_password_allowed
+          ≡ (specs.connecting.is_tls socket.now && config.now.is_clear_text_password_allowed)
     }
 {
     let mut options = Options::new(&config.user).with_max_message_length(config.limits.message);
@@ -82,7 +82,7 @@ fn login_options(config: &Config, is_encrypted: bool) -> Options
     for (name, value) in &config.parameters {
         options = options.with_parameter(name, value);
     }
-    if is_encrypted && config.is_clear_text_password_allowed {
+    if matches!(socket, MaybeTls::Tls(_)) && config.is_clear_text_password_allowed {
         options = options.with_clear_text_password_allowed();
     }
     options

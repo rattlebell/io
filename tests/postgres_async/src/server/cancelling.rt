@@ -1,7 +1,7 @@
 //! The request to cancel, which goes to the server that runs the statement, as well protected as the connection itself.
 
 use beasync::{join, Handle};
-use rattlebell__postgres_async::{OpenError, TlsMode};
+use rattlebell__postgres_async::{CancelRequest, OpenError, TlsMode};
 
 use super::login::{config, greeted_within_tls, within_tls};
 use super::script::{beside, expect_own_answer, plain_config, Host, Reach, END};
@@ -49,9 +49,19 @@ async fn over_a_connection_of_its_own(handle: Handle) {
 async fn within_tls_as_the_connection(handle: Handle) {
     let host = Host::new(&handle, ROOMY, config(TlsMode::Prefer));
     let (connection, _peer) = join(host.database.connect(), greeted_within_tls(&host)).await;
-    let request = connection.unwrap().cancel_request().unwrap();
-    let taking = async { within_tls(&host).await.hears(&[cancel_line()]).await };
-    beside(host.database.cancel(&request), taking).await.unwrap();
+    goes_within_tls_alone(&host, &connection.unwrap().cancel_request().unwrap()).await;
+}
+
+/// Where the mode requires TLS, a request goes within it, also one of a connection that has none.
+async fn within_tls_as_the_mode_requires(handle: Handle) {
+    let (connection, _peer) = Host::new(&handle, ROOMY, plain_config()).connected().await;
+    let host = Host::new(&handle, ROOMY, config(TlsMode::Require));
+    goes_within_tls_alone(&host, &connection.cancel_request().unwrap()).await;
+}
+
+async fn goes_within_tls_alone(host: &Host, request: &CancelRequest) {
+    let taking = async { within_tls(host).await.hears(&[cancel_line()]).await };
+    beside(host.database.cancel(request), taking).await.unwrap();
 
     // The key does not go out in the clear, whatever the mode says of a connection.
     let refusing = async {
@@ -59,26 +69,7 @@ async fn within_tls_as_the_connection(handle: Handle) {
         other.answers(&["TlsRequest"], b"N").await;
         other.hears(&[END]).await;
     };
-    let cancelled = beside(host.database.cancel(&request), refusing).await;
-    assert!(matches!(cancelled, Err(OpenError::NoTls)));
-    assert!(host.is_left_alone());
-}
-
-/// Where the mode requires TLS, a request goes within it, also one of a connection that has none.
-async fn within_tls_as_the_mode_requires(handle: Handle) {
-    let (connection, _peer) = Host::new(&handle, ROOMY, plain_config()).connected().await;
-    let request = connection.cancel_request().unwrap();
-
-    let host = Host::new(&handle, ROOMY, config(TlsMode::Require));
-    let taking = async { within_tls(&host).await.hears(&[cancel_line()]).await };
-    beside(host.database.cancel(&request), taking).await.unwrap();
-
-    let refusing = async {
-        let mut other = host.dialled().await;
-        other.answers(&["TlsRequest"], b"N").await;
-        other.hears(&[END]).await;
-    };
-    let cancelled = beside(host.database.cancel(&request), refusing).await;
+    let cancelled = beside(host.database.cancel(request), refusing).await;
     assert!(matches!(cancelled, Err(OpenError::NoTls)));
     assert!(host.is_left_alone());
 }
