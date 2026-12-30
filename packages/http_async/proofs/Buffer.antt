@@ -3,11 +3,10 @@ mod Buffer ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌-◌
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends, equal_clones
-from Rattle.core.specs.Lemmas.Traits.Listing use items, places
 use Rattle.rattlebell__http_async.crate.needs as needs
 from Rattle.rattlebell__http_async.specs.Lemmas.Lines use line_feed_searched, returned_at
 from Rattle.rattlebell__http_async.specs.Reading use unread
-from Rattle.rattlebell__http_async.specs.Syntax use is_byte, place_of
+from Rattle.rattlebell__http_async.specs.Syntax use place_of
 from native.List use
     drop, drop-drop, drop-take, length, lengths, take, take-append_of_le, take-length, take_of_length-le
 from std.Logic use inl, inr
@@ -32,10 +31,10 @@ protocol-buffer-impl-Buffer-take_data-returns known =
 -- ---- Taking a line
 
 -- The first line feed of the unread bytes, and where the line up to it ends.
-line_feed_found {𝓁} : (known : needs.protocol-buffer-impl-Buffer-take_line-known-7 {𝓁})
+line_feed_found {𝓁} : (known : needs.protocol-buffer-impl-Buffer-take_line-known-6 {𝓁})
     → let buffer = known.args.self.old in
       let size = known.match-line_feed.end - buffer.start in
-      elim known.position-line_feed.result [
+      elim known.find_byte-line_feed.result [
         | some _ ↦ place_of 0x0a (unread buffer) ≡ some size
         | none ↦ (place_of 0x0a (unread buffer) ≡ none) × (size ≡ length (unread buffer))
       ]
@@ -44,12 +43,10 @@ line_feed_found known =
     let front = buffer.searched - buffer.start in
     let behind : drop front (unread buffer) ≡ drop buffer.searched buffer.bytes =
       grind (drop-drop front buffer.start buffer.bytes) in
-    let found =
-      places {test = is_byte 0x0a} known.position-line_feed.ensures.value (items known.iter.ensures.value) (grind) in
     let searched = line_feed_searched front (unread buffer) (grind (lengths)) (grind) in
     elim known.match-line_feed.branch [
-      | inl way ↦ grind (behind, found, searched, way.in-Some.is)
-      | inr way ↦ grind (behind, found, searched, way.in-None.is, lengths)
+      | inl way ↦ grind (behind, searched, way.in-Some.is)
+      | inr way ↦ grind (behind, searched, way.in-None.is, lengths)
     ]
 
 pub protocol-buffer-impl-Buffer-take_line-returns-then-sub-saturating_add {𝓁} :
