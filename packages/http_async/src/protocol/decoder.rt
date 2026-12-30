@@ -76,7 +76,8 @@ impl Decoder {
         }
     }
 
-    /// `None` where the bytes so far end in the middle. After an `Err` the state is that of no reader.
+    /// `None` where the bytes so far end in the middle. After an `Err` the state means nothing: `next` replaces it with
+    /// `State::Broken`.
     #[total]
     fn read_event(&mut self) -> Result<Option<Event>, Fault>
         ensures reads {
