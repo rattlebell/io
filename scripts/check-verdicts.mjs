@@ -23,8 +23,50 @@ const buildManifest = (fields) =>
   return JSON.stringify({ version: '0.0.0', description: 'A known verdict.', license: 'Apache-2.0', ...fields });
 };
 
+const buildHalfManifest = (fields = {}) =>
+{
+  return buildManifest({ name: 'half', root: 'src/lib.rt', ...fields });
+};
+
+const buildHalf = (body) =>
+{
+  return `#![dialect(Rust)]
+
+pub fn half(value: u64) -> u64
+    ensures { specs.half.AtMostHalf value result }
+{
+    ${body}
+}
+`;
+};
+
+const rightHalf = buildHalf('value / 2');
+const wrongHalf = buildHalf('value / 2 + 1');
+
+const buildProofs = (proofs) =>
+{
+  return `from RattleGenerated.Prelude use ThisTarget
+mod Half ⦃this_target : ThisTarget⦄ where
+
+use Rattle.half.crate.needs as needs
+${proofs}`;
+};
+
+const buildAnswer = (answer) =>
+{
+  return `
+pub half-half-returns {𝓁} : needs.half-half-returns-goal {𝓁}
+half-half-returns ${answer}
+`;
+};
+
+const axiom = `
+axiom unproven {𝓁} : needs.half-half-returns-goal {𝓁}
+`;
+
 // The pins of the checkout, and a program that takes the package half by its path, as the test programs take theirs.
-const programFiles = {
+// The package is laid out as "Contracts and proofs" in CONTRIBUTING.md says.
+const checkedFiles = {
   'package.json': await readCheckoutFile('package.json'),
   'tests/rattlebell.json': buildManifest({
     name: 'program',
@@ -38,64 +80,42 @@ const programFiles = {
     packages: { half: { source: 'path', path: '../packages/half', dependencies: [] } },
   }),
   'tests/src/main.rt': 'fn main() {}\n',
-};
-
-const specs = `from Prim.Native.Nat use ℕ, ◌*◌, ◌≤◌
+  'packages/half/rattlebell.json': buildHalfManifest(),
+  'packages/half/src/lib.rt': '//! Half of a number.\nmod half;\npub use half::half;\n',
+  'packages/half/specs/Lib.antt': 'pub mod Half\npub use Rattle.half.specs.Half as half\npub mod Lemmas\n',
+  'packages/half/specs/Half.antt': `from Prim.Native.Nat use ℕ, ◌*◌, ◌≤◌
 
 abbrev pub AtMostHalf : (value : ℕ) → (result : ℕ) → Type 0
 AtMostHalf value result = result * 2 ≤ value
-`;
+`,
+  'packages/half/specs/Lemmas.antt': 'pub mod Half\npub mod Laws\n',
+  'packages/half/lemmas/Half.antt': `from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.half.specs.Half use AtMostHalf
 
-const buildHalf = (body) =>
-{
-  return `#![dialect(Rust)]
-
-pub fn half(value: u64) -> u64
-    ensures { specs.AtMostHalf value result }
-{
-    ${body}
-}
-`;
-};
-
-const rightHalf = buildHalf('value / 2');
-const wrongHalf = buildHalf('value / 2 + 1');
-
-const defaultTactic = `from RattleGenerated.Prelude use ThisTarget
+pub no_larger : (value result : ℕ) → AtMostHalf value result → result ≤ value
+no_larger value result is = grind
+`,
+  'packages/half/lemmas/Laws.antt': 'pub from Rattle.half.specs.Lemmas.Half use no_larger\n',
+  'packages/half/proofs/Lib.antt': `from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-use Rattle.half.crate.needs as needs
-
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
-`;
 
-const axiom = `
-axiom unproven {𝓁} : needs.half-half-returns-goal {𝓁}
-`;
-
-const buildAnswer = (answer) =>
-{
-  return `
-pub half-half-returns {𝓁} : needs.half-half-returns-goal {𝓁}
-half-half-returns ${answer}
-`;
+pub mod Half
+`,
 };
 
-const checkPackage = async ({ half, proofs, unlistedProofs, proofKey }) =>
+const checkPackage = async ({ half, proofs, otherFiles = {} }) =>
 {
-  const unlistedFiles = unlistedProofs === undefined ? {} : { 'packages/half/proofs/Unlisted.antt': unlistedProofs };
-
   const { status, stdout, stderr } = await runTestScript({
     files: {
-      ...programFiles,
-      'packages/half/rattlebell.json': buildManifest({ name: 'half', root: 'src/lib.rt', proof: proofKey }),
-      'packages/half/src/lib.rt': '//! Half of a number.\nmod half;\npub use half::half;\n',
+      ...checkedFiles,
       'packages/half/src/half.rt': half,
-      'packages/half/specs/Lib.antt': specs,
-      'packages/half/proofs/Lib.antt': proofs,
-      ...unlistedFiles,
+      'packages/half/proofs/Half.antt': buildProofs(proofs),
+      ...otherFiles,
     },
-    command: ['scripts/check-verified-build.sh'],
+    // Ten minutes for a check that takes about ten seconds, so that one that hangs does not hold the job.
+    command: ['scripts/check-verified-build.sh', '--timeout', '600'],
     prepareRepository: (repositoryFolder) =>
     {
       return symlink(join(checkoutFolder, 'node_modules'), join(repositoryFolder, 'node_modules'));
@@ -107,38 +127,42 @@ const checkPackage = async ({ half, proofs, unlistedProofs, proofKey }) =>
 
 const verdictCases = [
   {
-    name: 'accepts a contract that is proven',
-    contents: { half: rightHalf, proofs: defaultTactic },
+    name: 'accepts a contract, a law, and a written proof',
+    contents: { half: rightHalf, proofs: buildAnswer('known = grind') },
     expectedStatus: 0,
     expectedOutput: /^half 0\.0\.0: accepted$/mu,
   },
   {
     name: 'refuses a goal that no proof answers',
-    contents: { half: wrongHalf, proofs: defaultTactic },
+    contents: { half: wrongHalf, proofs: '' },
     expectedStatus: 2,
     expectedOutput: /refused, with 1 unproved goal/u,
   },
   {
     name: 'refuses a goal that a proof answers with a hole',
-    contents: { half: wrongHalf, proofs: defaultTactic + buildAnswer('known = _') },
+    contents: { half: wrongHalf, proofs: buildAnswer('known = _') },
     expectedStatus: 2,
     expectedOutput: /can't infer `_`/u,
   },
   {
     name: 'refuses a goal that a proof answers with an axiom',
-    contents: { half: wrongHalf, proofs: defaultTactic + axiom + buildAnswer('= unproven') },
+    contents: { half: wrongHalf, proofs: axiom + buildAnswer('= unproven') },
     expectedStatus: 2,
     expectedOutput: /this rests on the axiom/u,
   },
   {
     name: 'refuses an axiom that no proof uses',
-    contents: { half: rightHalf, proofs: defaultTactic + axiom },
+    contents: { half: rightHalf, proofs: axiom },
     expectedStatus: 2,
     expectedOutput: /this rests on the axiom/u,
   },
   {
     name: 'refuses a file of proofs that no mod line lists',
-    contents: { half: rightHalf, proofs: defaultTactic, unlistedProofs: 'axiom unread : A\n' },
+    contents: {
+      half: rightHalf,
+      proofs: '',
+      otherFiles: { 'packages/half/proofs/Unlisted.antt': 'axiom unread : A\n' },
+    },
     expectedStatus: 2,
     expectedOutput: /no `mod` line names this file/u,
   },
@@ -146,8 +170,12 @@ const verdictCases = [
     name: 'calls a package uncheckable whose manifest names its axioms',
     contents: {
       half: wrongHalf,
-      proofs: defaultTactic + axiom + buildAnswer('= unproven'),
-      proofKey: { proved: true, axioms: ['proofs.unproven'] },
+      proofs: axiom + buildAnswer('= unproven'),
+      otherFiles: {
+        'packages/half/rattlebell.json': buildHalfManifest({
+          proof: { proved: true, axioms: ['proofs.Half.unproven'] },
+        }),
+      },
     },
     expectedStatus: 3,
     expectedOutput: /uncheckable, since it uses what the proof system does not check: axioms/u,
