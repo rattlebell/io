@@ -111,48 +111,37 @@ cookies-reading-domain_of-returns-then-eq known = grind (test_in)
 pub cookies-reading-domain_of-returns {𝓁} : needs.cookies-reading-domain_of-returns-goal {𝓁}
 cookies-reading-domain_of-returns known = grind (test_in)
 
-pub cookies-reading-impl-Attributes-a-read-returns-clause-names {𝓁} :
-    needs.cookies-reading-impl-Attributes-a-read-returns-clause-names-goal {𝓁}
-cookies-reading-impl-Attributes-a-read-returns-clause-names known =
+pub cookies-reading-impl-Attributes-a-read-returns {𝓁} : needs.cookies-reading-impl-Attributes-a-read-returns-goal {𝓁}
+cookies-reading-impl-Attributes-a-read-returns known =
     let name = known.split_at_equals-name.result.0.now in
     let said = case_ignored name in
     let expires = said (bytes "expires") _ known.eq_ignore_ascii_case.ensures.value in
     elim known.if-eq_ignore_ascii_case.branch [
-      | inl way ↦ grind (expires, text_eq-eq (in_lowercase name) (in_lowercase (bytes "expires")))
+      | inl way ↦
+          ( grind (expires, text_eq-eq (in_lowercase name) (in_lowercase (bytes "expires")))
+          , λ unnamed. absurd (grind (expires, unnamed)) )
       | inr way ↦
           let max_age = said (bytes "max-age") _ way.eq_ignore_ascii_case-else-eq_ignore_ascii_case.ensures.value in
           elim way.if-eq_ignore_ascii_case-else-eq_ignore_ascii_case.branch [
-          | inl way' ↦ grind (max_age, text_eq-eq (in_lowercase name) (in_lowercase (bytes "max-age")))
+          | inl way' ↦
+              ( grind (max_age, text_eq-eq (in_lowercase name) (in_lowercase (bytes "max-age")))
+              , λ unnamed. absurd (grind (max_age, unnamed)) )
           | inr way' ↦
               let domain =
                 said (bytes "domain") _ way'.eq_ignore_ascii_case-else-eq_ignore_ascii_case-2.ensures.value in
               elim way'.if-eq_ignore_ascii_case-else-eq_ignore_ascii_case-2.branch [
-              | inl domain_way ↦ grind (domain)
+              | inl domain_way ↦ (grind (domain), λ _. grind)
               | inr domain_way ↦
                   let path = said (bytes "path") _
                         domain_way.eq_ignore_ascii_case-else-eq_ignore_ascii_case-3.ensures.value in
                   elim domain_way.if-eq_ignore_ascii_case-else-eq_ignore_ascii_case-3.branch [
-                  | inl path_way ↦ grind (domain, path)
-                  | inr path_way ↦ grind (domain, path, said (bytes "secure") _
-                      path_way.eq_ignore_ascii_case-else-eq_ignore_ascii_case-4.ensures.value)
+                  | inl path_way ↦ (grind (domain, path), λ _. grind)
+                  | inr path_way ↦
+                      ( grind (domain, path, said (bytes "secure") _
+                          path_way.eq_ignore_ascii_case-else-eq_ignore_ascii_case-4.ensures.value)
+                      , λ _. grind )
                   ]
               ]
-          ]
-    ]
-
-pub cookies-reading-impl-Attributes-a-read-returns-clause-ends {𝓁} :
-    needs.cookies-reading-impl-Attributes-a-read-returns-clause-ends-goal {𝓁}
-cookies-reading-impl-Attributes-a-read-returns-clause-ends known unnamed =
-    let name = known.split_at_equals-name.result.0.now in
-    let said = case_ignored name in
-    let expires = said (bytes "expires") _ known.eq_ignore_ascii_case.ensures.value in
-    elim known.if-eq_ignore_ascii_case.branch [
-      | inl way ↦ absurd (grind (expires, unnamed))
-      | inr way ↦
-          let max_age = said (bytes "max-age") _ way.eq_ignore_ascii_case-else-eq_ignore_ascii_case.ensures.value in
-          elim way.if-eq_ignore_ascii_case-else-eq_ignore_ascii_case.branch [
-          | inl way' ↦ absurd (grind (max_age, unnamed))
-          | inr way' ↦ grind
           ]
     ]
 

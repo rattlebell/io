@@ -2,6 +2,7 @@
 
 //! The store of the cookies, sections 5.7 and 5.8.
 
+use std::cmp::Ordering;
 use std::lang::rust::native::{Ord, PartialEq};
 use std::marker::Model;
 
@@ -159,21 +160,41 @@ impl CookieJar {
 fn hold_bounds(kept: &mut Vec<Kept>, domain: &str)
     ensures { specs.jar.MakesRoom domain.now kept.old kept.new }
 {
-    if kept.iter().filter(|held| held.cookie.domain.as_str().eq(domain)).count() > MAX_COOKIES_PER_DOMAIN {
-        let first = kept.iter().enumerate().filter(|(_, held)| held.cookie.domain.as_str().eq(domain)).min_by(
-            |(_, left), (_, right)| {
-                left.cookie.is_secure.cmp(&right.cookie.is_secure).then(left.last_use.cmp(&right.last_use))
-            },
-        );
-        if let Some((index, _)) = first {
-            kept.remove(index);
-        }
+    keep_to(
+        kept,
+        MAX_COOKIES_PER_DOMAIN,
+        |held| held.cookie.domain.as_str().eq(domain),
+        |left, right| left.cookie.is_secure.cmp(&right.cookie.is_secure).then(left.last_use.cmp(&right.last_use)),
+    );
+    keep_to(kept, MAX_COOKIES, |_| true, |left, right| left.last_use.cmp(&right.last_use));
+}
+
+/// Where `is_counted` takes more than `most` cookies, drops the first of them in the order of `compare`.
+#[total]
+fn keep_to<C, O>(kept: &mut Vec<Kept>, most: usize, is_counted: C, compare: O)
+where
+    C: Fn(&Kept) -> bool + Unconditional,
+    O: Fn(&Kept, &Kept) -> Ordering + Unconditional,
+    requires {
+        ((test : _) × specs.jar.IsTestedBy (C-Fn.post is_counted) test)
+          × ((cmp : _) × specs.jar.IsOrderedBy (O-Fn.post compare) cmp)
     }
-    if kept.len() > MAX_COOKIES {
-        let first = kept.iter().enumerate().min_by(|(_, left), (_, right)| left.last_use.cmp(&right.last_use));
-        if let Some((index, _)) = first {
-            kept.remove(index);
-        }
+    ensures {
+        (test : _) (cmp : _) → specs.jar.IsTestedBy (C-Fn.post is_counted) test
+          → specs.jar.IsOrderedBy (O-Fn.post compare) cmp
+          → specs.jar.KeepsTo most test cmp kept.old kept.new
+    }
+{
+    if kept.iter().filter(|held| is_counted(held)).count() <= most {
+        return;
+    }
+    let first = kept
+        .iter()
+        .enumerate()
+        .filter(|(_, held)| is_counted(held))
+        .min_by(|(_, left), (_, right)| compare(left, right));
+    if let Some((index, _)) = first {
+        kept.remove(index);
     }
 }
 
@@ -193,7 +214,7 @@ fn touch(kept: &mut [Kept], place: &Place<'_>, last_use: u64)
 #[total]
 fn going<'a>(kept: &'a [Kept], place: &Place<'_>) -> Vec<&'a Cookie>
     ensures {
-        specs.jar.IsOrdered (specs.jar.going place.now kept.now) (specs.jar.seen result)
+        specs.jar.IsOrdered (specs.jar.going place.now kept.now) (specs.jar.values result)
     }
 {
     let mut going: Vec<&Cookie> =
@@ -206,21 +227,13 @@ fn going<'a>(kept: &'a [Kept], place: &Place<'_>) -> Vec<&'a Cookie>
 /// The value of the header, or `None` for no cookie.
 #[total]
 fn header_of(cookies: &[&Cookie]) -> Option<String>
-    ensures { result ≡ specs.jar.header_of (specs.jar.seen cookies.now) }
+    ensures { result ≡ specs.jar.header_of (specs.jar.values cookies.now) }
 {
     if cookies.is_empty() {
         return None;
     }
-    let mut header = String::new();
-    for cookie in cookies {
-        if !header.is_empty() {
-            header.push_str("; ");
-        }
-        header.push_str(&cookie.name);
-        header.push('=');
-        header.push_str(&cookie.value);
-    }
-    Some(header)
+    let pairs: Vec<String> = cookies.iter().map(|cookie| format!("{}={}", cookie.name, cookie.value)).collect();
+    Some(pairs.join("; "))
 }
 
 /// Whether `new`, which came over http, would stand over a secure cookie of `kept`.

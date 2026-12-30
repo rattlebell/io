@@ -7,7 +7,7 @@ from Prim.Native.Nat use ℕ, ◌+◌
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool, by_ordering, flipped, less_then_at_most
 from Rattle.core.specs.Lemmas.Traits.Iterator use count_from
 from Rattle.core.specs.Lemmas.Traits.Listing use Combined, Lists, lists_keep
-from Rattle.core.specs.Traits.Cmp use Greater, IsAtMost, IsTotalOrder, Ordering, is_le, is_lt
+from Rattle.core.specs.Traits.Cmp use IsAtMost, IsTotalOrder, Ordering, is_le, is_lt
 from Rattle.core.specs.Traits.Iterator use Reduces, Steps, Turn
 from Rattle.core.specs.Traits.Iterator.Drained use kept as passing
 from Rattle.core.specs.Traits.Iterator.Results use lesser
@@ -31,19 +31,11 @@ mod _ {B : Type 0} (cmp : B → B → Ordering) where
       (list ≡ front ++ gone ∷ behind) × (all (comes_before gone) front ≡ true)
         × (all (is_no_later gone) behind ≡ true)
 
-  mod _ (order : IsTotalOrder cmp) (gone next : B) (later : cmp gone next ≡ Greater) where
-    all_behind : (list : List B) → all (is_no_later gone) list ≡ true → all (comes_before next) list ≡ true
-    all_behind [] _ = refl
-    all_behind (first ∷ rest) every =
-        let no_later : IsAtMost cmp gone first = grind only every in
-        let before = less_then_at_most order next gone first (flipped order later) no_later in
-        grind only (before, every, all_behind rest)
-
-    all_before : (list : List B) → all (comes_before gone) list ≡ true → all (comes_before next) list ≡ true
-    all_before [] _ = refl
-    all_before (first ∷ rest) every =
-        let before = order.trans next gone first (flipped order later) (grind only every) in
-        grind only (before, every, all_before rest)
+  all_weaker : (one other : B → Bool) → ((it : B) → one it ≡ true → other it ≡ true) → (list : List B)
+      → all one list ≡ true → all other list ≡ true
+  all_weaker one other implies [] _ = refl
+  all_weaker one other implies (first ∷ rest) every =
+      grind only (implies first (grind only every), every, all_weaker one other implies rest)
 
   all_joined : (test : B → Bool) (one other : List B) → all test one ≡ true → all test other ≡ true
       → all test (one ++ other) ≡ true
@@ -84,11 +76,18 @@ mod _ {B : Type 0} (cmp : B → B → Ordering) where
                   (grind only (is_next, equal))))
               λ greater.
                 let is_x : next ≡ x = grind only (is_next, greater) in
+                let sooner = flipped order greater in
                 (stays, front ++ view kept ∷ behind, [], grind (whole, is_x, append_assoc),
                   subst (λ it. all (comes_before (view it)) (front ++ view kept ∷ behind) ≡ true) (sym is_x)
                     (all_joined _ front (view kept ∷ behind)
-                      (all_before order (view kept) (view x) greater front before)
-                      (all_behind order (view kept) (view x) greater (view kept ∷ behind)
+                      (all_weaker (comes_before (view kept)) (comes_before (view x))
+                        (λ it before_it. grind only (order.trans (view x) (view kept) it sooner (grind only before_it)))
+                        front before)
+                      (all_weaker (is_no_later (view kept)) (comes_before (view x))
+                        (λ it no_later_it.
+                          let at_most : IsAtMost cmp (view kept) it = grind only no_later_it in
+                          grind only (less_then_at_most order (view x) (view kept) it sooner at_most))
+                        (view kept ∷ behind)
                         (grind only (no_later, order.antisymm (view kept) (view kept))))),
                   refl))
           runs in

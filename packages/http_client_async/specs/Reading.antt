@@ -110,14 +110,6 @@ pub record Named : Type 0 where
 abbrev pub named : (domain path : Option (List ℕ)) (is_secure : Bool) → Named
 named domain path is_secure = record { domain = domain; path = path; is_secure = is_secure }
 
--- The same with the end of the life that the attributes name.
-pub record Timed : Type 0 where
-  pub named : Named
-  pub expiry : Option DateTime
-
-abbrev pub timed : Named → (expiry : Option DateTime) → Timed
-timed named expiry = record { named = named; expiry = expiry }
-
 -- The last attribute of a name counts, and one with a longer value is passed over (section 5.6).
 abbrev pub with_attribute : Named → (piece : List ℕ) → Named
 with_attribute it piece =
@@ -192,7 +184,16 @@ Sets place text now it =
     (expiry : Option DateTime) × EndsInTime now expiry
       × (any names_life (pieces (cut_at 0x3b text).1) ≡ false → expiry ≡ none) × (it ≡ cookie_of place text expiry)
 
--- What holds of each cookie, wherever it came from. The invariant of a private type alone writes this word, so it may
--- change with that type.
+-- Only private types write the rest, so it may change with those types.
+
+-- What the attributes that are read so far name, with the end of the life that they name.
+pub record Timed : Type 0 where
+  pub named : Named
+  pub expiry : Option DateTime
+
+abbrev pub timed : Named → (expiry : Option DateTime) → Timed
+timed named expiry = record { named = named; expiry = expiry }
+
+-- What holds of each cookie, wherever it came from.
 abbrev pub KeepsRules : Cookie → Type 0
 KeepsRules it = 0 < length it.name × (is_rooted it.path ≡ true) × (breaks_rule it ≡ false)

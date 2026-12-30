@@ -134,8 +134,10 @@ impl<'a> Attributes<'a> {
     /// program has neither scripts nor a site.
     #[total]
     fn read(&mut self, piece: &'a [u8], now: DateTime)
-        ensures names { self.new.named ≡ specs.reading.with_attribute self.old.named piece.now }
-        ensures ends { specs.reading.names_life piece.now ≡ false → self.new.expiry ≡ self.old.expiry }
+        ensures {
+            (self.new.named ≡ specs.reading.with_attribute self.old.named piece.now)
+                × (specs.reading.names_life piece.now ≡ false → self.new.expiry ≡ self.old.expiry)
+        }
     {
         let (name, value) = split_at_equals(piece);
         if value.len() > MAX_ATTRIBUTE_BYTES {
