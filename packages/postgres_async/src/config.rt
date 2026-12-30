@@ -159,7 +159,10 @@ pub enum Way {
 
 impl TlsMode {
     /// The way to try first.
-    pub fn first_way(self) -> Way {
+    #[total]
+    pub fn first_way(self) -> Way
+        ensures { result ≡ specs.config.first_way self }
+    {
         match self {
             TlsMode::Disable | TlsMode::Allow => Way::Plain,
             TlsMode::Prefer | TlsMode::Require => Way::Tls,
@@ -170,7 +173,10 @@ impl TlsMode {
     ///
     /// `failed` is the way on which the attempt stood then. Under `Prefer` it is `Way::Plain` where the server has no
     /// TLS, since the attempt went on without it, so plain is not tried twice.
-    pub fn second_way(self, failed: Way, failure: &OpenError) -> Option<Way> {
+    #[total]
+    pub fn second_way(self, failed: Way, failure: &OpenError) -> Option<Way>
+        ensures { result ≡ specs.config.second_way self failed failure.now }
+    {
         match (self, failed) {
             (TlsMode::Allow, Way::Plain) if is_way_refused(failure) => Some(Way::Tls),
             (TlsMode::Prefer, Way::Tls) if is_way_refused(failure) || is_tls_missing(failure) => Some(Way::Plain),
@@ -180,25 +186,38 @@ impl TlsMode {
 
     /// The way of a request to cancel, where `is_encrypted` says whether TLS protects the connection it is for. The
     /// request is protected as well as that connection, and as the mode requires.
-    pub(crate) fn cancel_way(self, is_encrypted: bool) -> Way {
+    #[total]
+    pub(crate) fn cancel_way(self, is_encrypted: bool) -> Way
+        ensures { result ≡ specs.config.cancel_way self is_encrypted }
+    {
         if is_encrypted || matches!(self, TlsMode::Require) { Way::Tls } else { Way::Plain }
     }
 }
 
 /// What to tell where both ways failed: the failure of the second one, such as a wrong password. Where the server took
 /// offence at that way itself, or does not have it, the first one says what is to be mended.
-pub fn choose_failure(first: OpenError, second: OpenError) -> OpenError {
+#[total]
+pub fn choose_failure(first: OpenError, second: OpenError) -> OpenError
+    ensures { result ≡ specs.config.told first second }
+{
     if is_way_refused(&second) || matches!(second, OpenError::NoTls) { first } else { second }
 }
 
 /// Whether no TLS that holds came about.
-fn is_tls_missing(failure: &OpenError) -> bool {
+#[total]
+fn is_tls_missing(failure: &OpenError) -> bool
+    ensures { result ≡ specs.config.is_tls_missing failure.now }
+{
     matches!(failure, OpenError::NoTls | OpenError::ServerName(_) | OpenError::Roots(_) | OpenError::Tls(_))
 }
 
 /// Whether the server refused the login for the way it came.
-fn is_way_refused(failure: &OpenError) -> bool {
+#[total]
+fn is_way_refused(failure: &OpenError) -> bool
+    ensures { result ≡ specs.config.is_way_refused failure.now }
+{
     let OpenError::Refused(error) = failure else { return false };
     let code = &error.diagnostic.code;
-    code.class() == REFUSED_LOGIN && code.as_str() != WRONG_PASSWORD
+    // The lawful `eq`, since the dialect's `==` states nothing.
+    PartialEq::eq(code.class(), REFUSED_LOGIN) && !PartialEq::eq(code.as_str(), WRONG_PASSWORD)
 }

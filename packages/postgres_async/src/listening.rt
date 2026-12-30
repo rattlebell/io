@@ -44,7 +44,12 @@ pub enum Silence {
 impl Listening {
     /// A subscription without a connection yet, which asks the server after `silence` and gives it `answer` to say
     /// something.
-    pub fn new(silence: Duration, answer: Duration) -> Listening {
+    #[total]
+    pub fn new(silence: Duration, answer: Duration) -> Listening
+        ensures {
+            (result.silence ≡ silence) × (result.answer ≡ answer) × (result.failures ≡ 0) × (result.is_asked ≡ false)
+        }
+    {
         Listening {
             silence,
             answer,
@@ -57,7 +62,11 @@ impl Listening {
 
     /// An attempt to connect failed. Gives the shortest and longest pause before the next one, in milliseconds. Pick
     /// one by chance, so that the clients of a server that comes back do not all come at once.
-    pub fn fail(&mut self) -> (u64, u64) {
+    #[total]
+    pub fn fail(&mut self) -> (u64, u64)
+        ensures pause { result ≡ specs.listening.pause (self.old.failures + 1) }
+        ensures counts { self.new ≡ record self.old { failures = specs.listening.counted (self.old.failures + 1) } }
+    {
         self.failures = self.failures.saturating_add(1);
         let doublings = (self.failures - 1).min(u64::BITS - 1);
         let longest = FIRST_PAUSE_MILLIS.saturating_mul(1 << doublings).min(PAUSE_MAX_MILLIS);
@@ -65,34 +74,61 @@ impl Listening {
     }
 
     /// The connection stands and listens.
-    pub fn stand(&mut self, now: Duration) {
+    #[total]
+    pub fn stand(&mut self, now: Duration)
+        ensures { self.new ≡ record self.old { stood_since = now; since = now; is_asked = false } }
+    {
         self.stood_since = now;
         self.hear(now);
     }
 
     /// The connection broke. Gives the pause before the next attempt as `fail` does, one of the first failure where it
     /// had stood for long.
-    pub fn break_down(&mut self, now: Duration) -> (u64, u64) {
-        if now.saturating_sub(self.stood_since) >= Duration::from_millis(PAUSE_MAX_MILLIS) {
+    #[total]
+    pub fn break_down(&mut self, now: Duration) -> (u64, u64)
+        ensures pause {
+            let stood = specs.duration.nanos now - specs.duration.nanos self.old.stood_since in
+            result ≡ specs.listening.pause (specs.listening.in_a_row self.old.failures stood + 1)
+        }
+        ensures counts {
+            let stood = specs.duration.nanos now - specs.duration.nanos self.old.stood_since in
+            let failures = specs.listening.in_a_row self.old.failures stood + 1 in
+            self.new ≡ record self.old { failures = specs.listening.counted failures }
+        }
+    {
+        if now.saturating_sub(self.stood_since).as_millis() >= u128::from(PAUSE_MAX_MILLIS) {
             self.failures = 0;
         }
         self.fail()
     }
 
     /// Something came from the server.
-    pub fn hear(&mut self, now: Duration) {
+    #[total]
+    pub fn hear(&mut self, now: Duration)
+        ensures { self.new ≡ record self.old { since = now; is_asked = false } }
+    {
         self.since = now;
         self.is_asked = false;
     }
 
     /// The server was asked whether it still stands.
-    pub fn ask(&mut self, now: Duration) {
+    #[total]
+    pub fn ask(&mut self, now: Duration)
+        ensures { self.new ≡ record self.old { since = now; is_asked = true } }
+    {
         self.since = now;
         self.is_asked = true;
     }
 
-    /// How long to wait now.
-    pub fn patience(&self) -> Patience {
+    /// How long to wait now, at most until `Duration::MAX`.
+    #[total]
+    pub fn patience(&self) -> Patience
+        ensures {
+            specs.duration.nanos result.until ≡ min (specs.duration.nanos self.now.since
+              + specs.duration.nanos (cond self.now.is_asked self.now.answer self.now.silence)) (2 ^ 64 * 10 ^ 9 - 1)
+        }
+        ensures next { result.then ≡ specs.listening.behind_silence self.now.is_asked }
+    {
         let (wait, then) =
             if self.is_asked { (self.answer, Silence::GiveUp) } else { (self.silence, Silence::Ask) };
         Patience { until: self.since.saturating_add(wait), then }

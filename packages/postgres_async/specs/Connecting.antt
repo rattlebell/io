@@ -1,0 +1,27 @@
+-- What may be said over which socket. Only the contracts of private functions write these words, so they may change with
+-- them.
+
+from Rattle.rattlebell__postgres_async.types use Require, config-TlsMode, config-Way
+from Rattle.rattlebell__tls_async.types use maybe-MaybeTls
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Path use ◌≡◌
+
+abbrev pub is_tls : {A : Type 0} → maybe-MaybeTls A → Bool
+is_tls (maybe-MaybeTls.Tls _) = true
+is_tls (maybe-MaybeTls.Plain _) = false
+
+-- A mode that requires TLS begins no attempt without it.
+abbrev pub Begins : config-TlsMode → config-Way → Type 0
+Begins mode way = mode ≡ Require → way ≡ config-Way.Tls
+
+-- A mode that requires TLS says nothing over a socket without it.
+abbrev pub Protects : {A : Type 0} → config-TlsMode → maybe-MaybeTls A → Type 0
+Protects mode socket = mode ≡ Require → is_tls socket ≡ true
+
+-- A socket that goes the way.
+abbrev pub Goes : {A : Type 0} → config-Way → maybe-MaybeTls A → Type 0
+Goes way socket = way ≡ config-Way.Tls → is_tls socket ≡ true
+
+-- A password goes in clear text only where the caller allows it, and only within TLS.
+abbrev pub may_show_password : (is_encrypted is_allowed : Bool) → Bool
+may_show_password is_encrypted is_allowed = is_encrypted && is_allowed
