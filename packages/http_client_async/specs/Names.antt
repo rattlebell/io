@@ -1,13 +1,18 @@
--- Two words on the name of a host, which is the list of its bytes. Only the contracts of private functions write them,
--- so they may change with those functions.
+-- Words on a name, such as that of a host, which is the list of its bytes. Only the contracts of private functions
+-- write them, so they may change with those functions.
 
 from Prim.Native.Nat use ℕ, ◌-◌
 from Rattle.core.specs.Sequences.Search use ends_with as list_ends_with
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
 from native.Bool use eqb
 from native.List use length, take
 from std.Bool use Bool, cond
 from std.List use List
 from text.TextBytes use bytes
+
+abbrev pub same_name : (one other : List ℕ) → Bool
+same_name one other = text_eq (in_lowercase one) (in_lowercase other)
 
 abbrev pub ends_with : (name end : List ℕ) → Bool
 ends_with = list_ends_with eqb

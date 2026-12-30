@@ -244,13 +244,14 @@ Your own `with_header("x-api-key", ..)` is no credential to the client: take `wi
   it keeps lets none leave. One to a new origin, where there is no room, lets the pool asked for longest ago leave.
 - What reads a `set-cookie` header is total, whatever bytes the header holds: it sets one cookie or none. None comes
   from a header with a control byte other than the tab, without a pair that `rattlebell__cookie` reads, with `Secure`
-  over `http`, or with a `Domain` that is neither the host nor one above it. Nor from one that breaks a bound, of 4096
-  bytes for the name and the value together and of 1024 for the domain and for the path, or a rule of a name with
-  `__Secure-` or `__Host-`. Every other header sets one.
-- Such a cookie has the first pair of the header, and of each attribute the last one whose value has at most 1024 bytes.
-  Without a `Domain` it goes to its host alone. A host of a single label, such as `localhost`, sets one for itself and
-  none for the hosts below it, so none sets one for all of `com`, and an address has none below it. It ends no later
-  than 400 days from now, or it lives as long as the jar.
+  over `http`, or with a `Domain` that the host may not name. It may name itself and each domain above it of more than
+  one label, so `a.test` sets none for all of `test`, and nothing stands above an address. Nor does one come from a
+  header that breaks a bound, of 4096 bytes for the name and the value together and of 1024 for the domain and for the
+  path, or a rule of a name with `__Secure-` or `__Host-`. Every other header sets one.
+- Such a cookie has the first pair of the header. Of `Domain`, `Path`, and `Secure` each, the last one counts whose
+  value has at most 1024 bytes. Without a `Domain`, or with an empty one, the cookie goes to its host alone, and so does
+  each one of a host of a single label, such as `localhost`. It ends no later than 400 days from now, or it lives as
+  long as the jar.
 - A host and a path match those of a cookie as sections 5.1.3 and 5.1.4 of rfc6265bis say.
 
 Every other public function is partial, so a `#[total]` caller cannot call it.

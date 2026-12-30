@@ -2,29 +2,27 @@
 -- (draft-ietf-httpbis-rfc6265bis-22), sections 5.4 to 5.7. A text is the list of its bytes. Only the contracts of
 -- private functions write these words, so they may change with those functions.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
-from Rattle.core.specs.Lemmas.Traits.Listing use place_from
-from Rattle.core.specs.Text.Char use is_ascii_control, is_ascii_whitespace
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.core.specs.Text.Char use is_ascii_whitespace
 from Rattle.core.specs.Text.Str use in_lowercase, is_utf8
 from Rattle.core.specs.Traits.Cmp use and_then, int_cmp, is_le, nat_cmp, text_eq
+from Rattle.rattlebell__cookie.specs.Chars use is_refused_control
 from Rattle.rattlebell__cookie.specs.Header use pairs_of, pieces
 from Rattle.rattlebell__datetime.specs.Instant use DateTime, unix_seconds
 from Rattle.rattlebell__datetime.specs.Lemmas.Laws use time_order
-from Rattle.rattlebell__http_client.specs.Syntax use same_name, without_end
 from Rattle.rattlebell__http_client_async.specs.Domain use
     Place, default_path, domain_matches, is_address, is_rooted, is_single_label
+from Rattle.rattlebell__http_client_async.specs.Names use same_name
 from RattleGenerated.Prelude use ⊤, Err, Ok
 from RattleIntegers.Integer use pos, ◌+ℤ◌
 from RattleLanguage.Options use any, is_some, only_if
 from native.Bool use eqb, ltb
-from native.List use drop, length, take
+from native.List use length, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], foldl, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 from text.TextBytes use bytes
-
--- ---- A cookie
 
 -- A contract sees a cookie of the jar as this.
 pub record Cookie : Type 0 where
@@ -51,39 +49,54 @@ cookie name value domain is_host_only path is_secure expiry = record {
   expiry = expiry;
 }
 
+abbrev pub most_pair_bytes : ℕ
+most_pair_bytes = 4096
+
+-- Of the value of an attribute, and so of a domain and a path.
+abbrev pub most_attribute_bytes : ℕ
+most_attribute_bytes = 1024
+
+-- Section 5.5: 400 days, in seconds.
+abbrev pub longest_life : ℕ
+longest_life = 34560000
+
 -- In any case, as section 5.7 compares the prefixes of a name.
 abbrev pub has_prefix : (text start : List ℕ) → Bool
 has_prefix text start = same_name (take (length start) text) start
 
--- What holds of each cookie, wherever it came from: the bounds of its size (section 5.6, and 5.5 for the attributes)
--- and the rules of the prefixes of a name (section 4.1.3).
-abbrev pub KeepsRules : Cookie → Type 0
-KeepsRules it =
-    0 < length it.name × length it.name + length it.value ≤ 4096
-      × length it.domain ≤ 1024 × length it.path ≤ 1024 × (is_rooted it.path ≡ true)
-      × (has_prefix it.name (bytes "__Secure-") ≡ true → it.is_secure ≡ true)
-      × (has_prefix it.name (bytes "__Host-") ≡ true
-          → (it.is_secure ≡ true) × (it.is_host_only ≡ true) × (it.path ≡ bytes "/"))
+-- Which cookie no jar holds: one past a bound of its size (section 5.6 for the pair, 5.7 for the domain and the path),
+-- or one that breaks the promise of the prefix of its name (section 4.1.3).
+abbrev pub breaks_rule : Cookie → Bool
+breaks_rule it =
+    ltb most_pair_bytes (length it.name + length it.value)
+      || ltb most_attribute_bytes (length it.domain) || ltb most_attribute_bytes (length it.path)
+      || has_prefix it.name (bytes "__Secure-") && not it.is_secure
+      || has_prefix it.name (bytes "__Host-")
+        && not (it.is_secure && it.is_host_only && text_eq it.path (bytes "/"))
 
 -- Section 5.7 and 5.8: one that lives as long as the jar never expires.
 abbrev pub is_expired : (now : DateTime) → Cookie → Bool
 is_expired now it = elim it.expiry [ none ↦ false | some expiry ↦ is_le (some (time_order expiry now)) ]
 
--- ---- What a header names
-
 -- What stands before the first `mark`, and what stands behind it, or all of the text and nothing.
 abbrev pub cut_at : (mark : ℕ) (text : List ℕ) → List ℕ × List ℕ
-cut_at mark text = elim (place_from 0 text λ byte. eqb byte mark) [
-  | none ↦ (text, [])
-  | some place ↦ (take place text, drop (place + 1) text)
-]
+cut_at mark [] = ([], [])
+cut_at mark (byte ∷ rest) =
+    let (front, back) = cut_at mark rest in cond (eqb mark byte) ([], rest) (byte ∷ front, back)
 
 abbrev pub without_blank_start : List ℕ → List ℕ
 without_blank_start [] = []
 without_blank_start (byte ∷ rest) = cond (is_ascii_whitespace byte) (without_blank_start rest) (byte ∷ rest)
 
+abbrev pub without_blank_end : List ℕ → List ℕ
+without_blank_end [] = []
+without_blank_end (byte ∷ rest) = elim (without_blank_end rest) [
+  | [] ↦ cond (is_ascii_whitespace byte) [] [ byte ]
+  | next ∷ kept ↦ byte ∷ next ∷ kept
+]
+
 abbrev pub trimmed : List ℕ → List ℕ
-trimmed text = without_end is_ascii_whitespace (without_blank_start text)
+trimmed text = without_blank_end (without_blank_start text)
 
 -- The name and the value of an attribute.
 abbrev pub attribute : (piece : List ℕ) → List ℕ × List ℕ
@@ -98,17 +111,11 @@ pub record Named : Type 0 where
 abbrev pub named : (domain path : Option (List ℕ)) (is_secure : Bool) → Named
 named domain path is_secure = record { domain = domain; path = path; is_secure = is_secure }
 
--- What was read of the attributes so far, with the ends that `Max-Age` and `Expires` give.
-pub record Attributes : Type 0 where
-  pub named : Named
-  pub max_age : Option DateTime
-  pub expires : Option DateTime
-
--- The last attribute of a name counts, and one with a value of more than 1024 bytes is passed over (section 5.6).
+-- The last attribute of a name counts, and one with a longer value is passed over (section 5.6).
 abbrev pub with_attribute : Named → (piece : List ℕ) → Named
 with_attribute it piece =
     let (name, value) = attribute piece in
-    cond (ltb 1024 (length value)) it
+    cond (ltb most_attribute_bytes (length value)) it
       (cond (same_name name (bytes "domain")) (named (some value) it.path it.is_secure)
         (cond (same_name name (bytes "path")) (named it.domain (some value) it.is_secure)
           (cond (same_name name (bytes "secure")) (named it.domain it.path true) it)))
@@ -138,48 +145,36 @@ abbrev pub path_for : (path : List ℕ) (attribute : Option (List ℕ)) → List
 path_for path none = default_path path
 path_for path (some text) = cond (is_rooted text) text (default_path path)
 
--- ---- A cookie that was read
-
--- Section 5.5: no longer than 400 days from now.
 abbrev pub EndsInTime : (now : DateTime) (expiry : Option DateTime) → Type 0
 EndsInTime now none = ⊤
 EndsInTime now (some expiry) =
-    is_le (some (and_then (int_cmp (unix_seconds expiry) (unix_seconds now +ℤ pos 34560000))
+    is_le (some (and_then (int_cmp (unix_seconds expiry) (unix_seconds now +ℤ pos longest_life))
       (nat_cmp expiry.nanosecond now.nanosecond))) ≡ true
 
--- What a cookie holds of the control bytes: none but the tab.
-abbrev pub is_refused_control : ℕ → Bool
-is_refused_control byte = is_ascii_control byte && not (eqb byte 0x09)
-
--- Which headers set no cookie from `place`. The first piece has to hold a pair that a server reads. `Secure` comes over
--- `https` alone, a `Domain` names the host or a domain above it, and no size and no prefix of a name breaks its rule.
-abbrev pub is_refused : Place → (text : List ℕ) → Bool
-is_refused place text =
+-- The cookie that the header `text` sets from `place`, with the life of `expiry`, or none. It has the first pair as a
+-- server reads it from a `Cookie` header, the host and the path that it goes to, and `Secure` where the header names
+-- it, which `http` may not. A name with `__Host-` asks for a `Path` in the header, beside what it asks of the cookie.
+abbrev pub cookie_of : Place → (text : List ℕ) (expiry : Option DateTime) → Option Cookie
+cookie_of place text expiry =
     let (pair, attributes) = cut_at 0x3b text in
     let named = named_in attributes in
-    any is_refused_control text || elim (pairs_of pair) [
-      | [] ↦ true
-      | (Err _ ∷ _) ↦ true
-      | (Ok (name, value) ∷ _) ↦
-          named.is_secure && not place.is_secure || elim (domain_for place.host named.domain) [
-            | none ↦ true
-            | some (domain, is_host_only) ↦
-                let path = path_for place.path named.path in
-                ltb 4096 (length name + length value) || ltb 1024 (length domain) || ltb 1024 (length path)
-                || has_prefix name (bytes "__Secure-") && not named.is_secure
-                || has_prefix name (bytes "__Host-")
-                  && not (named.is_secure && is_host_only && is_some named.path && text_eq path (bytes "/"))
-          ]
-    ]
+    cond (any is_refused_control text || named.is_secure && not place.is_secure) none
+      (elim (pairs_of pair) [
+        | [] ↦ none
+        | (Err _ ∷ _) ↦ none
+        | (Ok (name, value) ∷ _) ↦ elim (domain_for place.host named.domain) [
+          | none ↦ none
+          | some (domain, is_host_only) ↦
+              let path = path_for place.path named.path in
+              let it = cookie name value domain is_host_only path named.is_secure expiry in
+              only_if (not (breaks_rule it || has_prefix name (bytes "__Host-") && not (is_some named.path))) it
+        ]
+      ])
 
--- What a cookie from `place` has from the header `text`: the first pair as a server reads it from a `Cookie` header,
--- the host and the path that it goes to, `Secure` where the header names it, which `http` may not, and a bounded life.
-abbrev pub IsSetBy : Place → (text : List ℕ) (now : DateTime) → Cookie → Type 0
-IsSetBy place text now it =
-    let (pair, attributes) = cut_at 0x3b text in
-    let named = named_in attributes in
-    ((others : _) × (pairs_of pair ≡ Ok (it.name, it.value) ∷ others))
-      × (domain_for place.host named.domain ≡ some (it.domain, it.is_host_only))
-      × (it.path ≡ path_for place.path named.path)
-      × (it.is_secure ≡ named.is_secure) × (it.is_secure ≡ true → place.is_secure ≡ true)
-      × EndsInTime now it.expiry
+-- What a header sets at `now`: one cookie with a bounded life, or none.
+abbrev pub Sets : Place → (text : List ℕ) (now : DateTime) → Option Cookie → Type 0
+Sets place text now it = (expiry : Option DateTime) × EndsInTime now expiry × (it ≡ cookie_of place text expiry)
+
+-- What holds of each cookie, wherever it came from.
+abbrev pub KeepsRules : Cookie → Type 0
+KeepsRules it = 0 < length it.name × (is_rooted it.path ≡ true) × (breaks_rule it ≡ false)
