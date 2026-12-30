@@ -255,9 +255,9 @@ are total: none panics and each ends.
   of a body taken byte by byte, and hold the same, a `Fault` among it, once `next` changes neither any more. Where the
   bytes were cut, and when `next` ran between them, makes no difference (`cut_anywhere`).
 - **Limits.** The headers of each request, its body, and its trailers stay within `Limits`, whatever a peer sends. So do
-  the headers and the trailers read so far, also where the peer never ends them. Where `next` asks for more bytes, no
-  more are unread than the longest line the limits allow and its carriage return, or 16401 bytes, the most of a line
-  with the size of a chunk and its extensions, which no setting holds (`stays_within`).
+  the headers and the trailers read so far, also where the peer never ends them. Where `next` asks for more bytes, at
+  most one line and its carriage return are unread. Such a line is no longer than the largest of `request_line`,
+  `headers`, and 16400 bytes, the most of a chunk size with its extensions, which no setting holds (`stays_within`).
 - **A loop on `next` ends.** After two calls for each unread byte and two more, another one changes nothing, so `next`
   asks for more bytes or gives its `Fault` (`comes_to_rest`).
 
