@@ -86,7 +86,7 @@ impl Status {
     /// The status of the number, or `MessageError::InvalidStatus` for one below 100 or above 599.
     #[total]
     pub fn new(code: u16) -> Result<Status, MessageError>
-        ensures { result ≡ specs.status_of code }
+        ensures { result ≡ specs.message.status_of code }
     {
         if !matches!(code, 100..=599) {
             return Err(MessageError::InvalidStatus { code });

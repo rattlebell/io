@@ -1,21 +1,11 @@
 from RattleGenerated.Prelude use ThisTarget
-mod Message ⦃this_target : ThisTarget⦄ where
+mod Headers ⦃this_target : ThisTarget⦄ where
 
 from Rattle.rattlebell__http_async.crate.given use
-    message-headers-impl-Headers-all-given, message-headers-impl-Headers-get-given, message-syntax-trimmed-given
+    message-headers-impl-Headers-all-given, message-headers-impl-Headers-get-given
 from Rattle.rattlebell__http_async.specs.Message use values_of
-from Rattle.rattlebell__http_async.specs.Syntax use without_blank_end, without_blank_start
-from native.List use length
 from std.List use map, ◌++◌
 from std.Path use ◌≡◌
-
-abbrev pub message-syntax-trimmed {𝓁} : message-syntax-trimmed-given {𝓁, _}
-message-syntax-trimmed = record {
-  loop-content = λ now. without_blank_start now.text.now ≡ without_blank_start now.content.now;
-  loop-content-measure = λ now. length now.content;
-  loop-content-2 = λ now. without_blank_end now.content-initial.now ≡ without_blank_end now.content.now;
-  loop-content-2-measure = λ now. length now.content;
-}
 
 abbrev pub message-headers-impl-Headers-get {𝓁} : message-headers-impl-Headers-get-given {𝓁, _}
 message-headers-impl-Headers-get = record {

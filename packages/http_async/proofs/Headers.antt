@@ -1,5 +1,5 @@
 from RattleGenerated.Prelude use ThisTarget
-mod Message ⦃this_target : ThisTarget⦄ where
+mod Headers ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ
 from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out

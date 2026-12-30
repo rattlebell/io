@@ -54,7 +54,8 @@ token_unbroken [] _ = refl
 token_unbroken (x ∷ rest) is =
     weaker_test is_token_byte (λ byte. not (is_break byte)) (λ _ is_byte. grind (is_byte)) (x ∷ rest) (grind only is)
 
--- No name and no value of any headers holds a carriage return, a line feed, or a NUL, so none starts another line.
+-- No name and no value of any headers holds a carriage return, a line feed, or a NUL, so none starts another line. What
+-- it asks of the headers, the clause `holds` of `Headers::iter` and of each other reader gives.
 pub no_line_break : (headers : message-headers-Headers) → AreFields headers.fields
     → all (λ pair. is_unbroken pair.0 && is_unbroken pair.1) (pairs_of headers) ≡ true
 no_line_break headers = by_fields headers.fields

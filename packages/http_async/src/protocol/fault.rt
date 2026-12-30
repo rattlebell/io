@@ -48,7 +48,7 @@ impl Fault {
     /// The status of the response for the fault.
     #[total]
     pub fn status(&self) -> Status
-        ensures { result.code ≡ specs.refusal_code self.now }
+        ensures { result.code ≡ specs.fault.refusal_code self.now }
     {
         match self {
             Fault::RequestLine

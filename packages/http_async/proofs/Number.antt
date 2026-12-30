@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Number ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Traits.Listing use all_pass, items, reaches_after
+use Rattle.rattlebell__http_async.crate.needs as needs
+from Rattle.rattlebell__http_async.specs.Lemmas.Text use digits_are_text, no_number, number_parsed
+from Rattle.rattlebell__http_async.specs.Syntax use is_digit
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Options use all
+from std.Path use sym, ◌∙◌, ◌≡◌
+
+pub protocol-number-parse_number-all-requires-is_digit-allowed {𝓁} :
+    needs.protocol-number-parse_number-all-requires-is_digit-allowed-goal {𝓁}
+protocol-number-parse_number-all-requires-is_digit-allowed known state item reached =
+    let reaches = reaches_after (λ _. ⊤) reached (items known.iter.ensures.value) (grind) in
+    grind (reaches.0)
+
+digits_checked {𝓁} : (known : needs.protocol-number-parse_number-known-2 {𝓁})
+    → known.all.result ≡ all (is_digit known.args.radix) known.args.text.now
+digits_checked known =
+    all_pass {test = is_digit known.args.radix} known.all.ensures.value (items known.iter.ensures.value) (grind) ∙ grind
+
+pub protocol-number-parse_number-returns-then-not-all {𝓁} : needs.protocol-number-parse_number-returns-then-not-all-goal {𝓁}
+protocol-number-parse_number-returns-then-not-all known =
+    sym (no_number known.args.radix known.args.text.now (sym (digits_checked known.before) ∙ known.if-not-all.is))
+
+pub protocol-number-parse_number-returns-in_err-ok {𝓁} : needs.protocol-number-parse_number-returns-in_err-ok-goal {𝓁}
+protocol-number-parse_number-returns-in_err-ok known =
+    let digits = sym (digits_checked known.before.before.before) ∙ known.if-not-all.is in
+    absurd (grind (digits_are_text known.args.radix known.requires known.args.text.now digits))
+
+pub protocol-number-parse_number-returns {𝓁} : needs.protocol-number-parse_number-returns-goal {𝓁}
+protocol-number-parse_number-returns known =
+    let radix = known.args.radix in
+    let each = digits_checked known.before.before.before in
+    let heard = known.in_ok-ok.field-0.now in
+    let same : heard ≡ known.args.text.now = grind in
+    let parsed =
+      number_parsed radix known.requires heard known.from_str_radix.result
+        (grind only (each, known.if-not-all.is, same)) known.from_str_radix.ensures.parses in
+    grind only (parsed, same, known.ok-2.ensures.value)

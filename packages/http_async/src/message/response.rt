@@ -21,7 +21,7 @@ impl<B> Response<B> {
     /// A response without headers.
     #[total]
     pub fn new(status: Status, body: B) -> Response<B>
-        ensures { result ≡ record { status = status; headers = specs.no_headers; body = body } }
+        ensures { result ≡ record { status = status; headers = specs.message.no_headers; body = body } }
     {
         Response { status, headers: Headers::new(), body }
     }
@@ -31,8 +31,8 @@ impl<B> Response<B> {
     pub fn with_header<V: AsRef<[u8]>>(mut self, name: &str, value: V) -> Result<Response<B>, MessageError>
         ensures {
             (text : List ℕ) × V-AsSlice.as_ref_gives value text
-            × (result ≡ specs.in_ok (λ headers. record self { headers = headers })
-                (specs.appended self.headers name.now text))
+            × (result ≡ specs.message.in_ok (λ headers. record self { headers = headers })
+                (specs.message.appended self.headers name.now text))
         }
     {
         self.headers.append(name, value)?;

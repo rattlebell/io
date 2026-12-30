@@ -1,4 +1,5 @@
--- The line of a header, RFC 9112, section 5: how a sender writes it, and how a receiver reads it.
+-- The line of a header, RFC 9112, section 5: how a sender writes it, and how a receiver reads it. Only the contracts of
+-- private functions write these words, so they can change with them.
 
 from Prim.Native.Nat use ℕ, ◌+◌
 from Rattle.core.specs.Lemmas.Traits.Listing use place_from
