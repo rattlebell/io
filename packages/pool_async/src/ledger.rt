@@ -4,6 +4,7 @@
 //! answers with the `Moves` that follow. It asks no clock, so a time is the `Duration` since some fixed start, such as
 //! that of the pool.
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use std::mem;
@@ -83,7 +84,10 @@ impl<W, C> Ledger<W, C> {
 
     /// Puts `waiter` at the end of the line, and gives the ticket it can leave with. After 2^64 - 1 tickets every
     /// waiter is refused, with a ticket that nobody in the line has.
-    pub fn join(&mut self, waiter: W, now: Duration) -> (Ticket, Moves<W, C>) {
+    #[total]
+    pub fn join(&mut self, waiter: W, now: Duration) -> (Ticket, Moves<W, C>)
+        ensures { (result, self.new) ≡ specs.ledger.joined waiter (specs.duration.nanos now) self.old }
+    {
         let ticket = Ticket(self.next_ticket);
         let Some(next_ticket) = self.next_ticket.checked_add(1) else {
             let mut moves = self.settle(now);
@@ -96,14 +100,26 @@ impl<W, C> Ledger<W, C> {
     }
 
     /// Takes the waiter with `ticket` out of the line, or gives `None` where it was served or refused before.
-    pub fn leave(&mut self, ticket: Ticket) -> Option<W> {
-        let index = self.line.binary_search_by_key(&ticket, |(other, _)| *other).ok()?;
-        self.line.remove(index).map(|(_, waiter)| waiter)
+    #[total]
+    pub fn leave(&mut self, ticket: Ticket) -> Option<W>
+        ensures { specs.ledger.IsInOrder self.old → (result, self.new) ≡ specs.ledger.left ticket self.old }
+    {
+        let Ticket(number) = ticket;
+        let index = self.line.binary_search_by(|entry: &(Ticket, W)| -> Ordering
+            ensures { result ≡ specs.cmp.nat_cmp (specs.ledger.number entry.now.0) number.now }
+        {
+            Ord::cmp(&entry.0.0, &number)
+        }).ok()?;
+        let (_, waiter) = self.line.remove(index)?;
+        Some(waiter)
     }
 
     /// Takes a lent connection back, to be closed where it is not good any more. While none is lent, one that comes
     /// back all the same is closed.
-    pub fn give_back(&mut self, aged: Aged<C>, is_good: bool, now: Duration) -> Moves<W, C> {
+    #[total]
+    pub fn give_back(&mut self, aged: Aged<C>, is_good: bool, now: Duration) -> Moves<W, C>
+        ensures { (result, self.new) ≡ specs.ledger.given_back aged is_good now self.old }
+    {
         if !self.is_any_lent() {
             self.unplaced = self.unplaced.saturating_add(1);
         } else if is_good {
@@ -118,7 +134,10 @@ impl<W, C> Ledger<W, C> {
     /// Takes back a place without a connection: one was closed, or none was opened. While no place is lent, there is
     /// none to take back. The next call after `give_back` closed a connection because none was lent stands for that
     /// connection, and takes back none either.
-    pub fn free_place(&mut self, now: Duration) -> Moves<W, C> {
+    #[total]
+    pub fn free_place(&mut self, now: Duration) -> Moves<W, C>
+        ensures { (result, self.new) ≡ specs.ledger.freed (specs.duration.nanos now) self.old }
+    {
         if self.unplaced > 0 {
             self.unplaced -= 1;
         } else if self.is_any_lent() {
@@ -131,7 +150,10 @@ impl<W, C> Ledger<W, C> {
     /// front, by the connection that came back last, else by a free place. Then idle connections over the limit are
     /// closed, those that have lain longest first. In a closed ledger every idle connection is closed and every waiter
     /// refused.
-    pub fn settle(&mut self, now: Duration) -> Moves<W, C> {
+    #[total]
+    pub fn settle(&mut self, now: Duration) -> Moves<W, C>
+        ensures { (result, self.new) ≡ specs.ledger.settled (specs.duration.nanos now) self.old }
+    {
         if self.is_closed {
             return self.empty();
         }
@@ -142,7 +164,13 @@ impl<W, C> Ledger<W, C> {
     }
 
     /// Closes the ledger for good. A connection that is lent out then is closed when it comes back.
-    pub fn close(&mut self, now: Duration) -> Moves<W, C> {
+    #[total]
+    pub fn close(&mut self, now: Duration) -> Moves<W, C>
+        ensures {
+            (result, self.new)
+                ≡ specs.ledger.settled (specs.duration.nanos now) (record self.old { is_closed = true })
+        }
+    {
         self.is_closed = true;
         self.settle(now)
     }
@@ -177,12 +205,18 @@ impl<W, C> Ledger<W, C> {
     }
 
     /// Whether a place is taken by anything but an idle connection.
-    fn is_any_lent(&self) -> bool {
+    #[total]
+    fn is_any_lent(&self) -> bool
+        ensures { result ≡ ltb (length self.now.idle) self.now.taken }
+    {
         self.idle.len() < self.taken
     }
 
     /// Closes every idle connection and refuses every waiter.
-    fn empty(&mut self) -> Moves<W, C> {
+    #[total]
+    fn empty(&mut self) -> Moves<W, C>
+        ensures { (result, self.new) ≡ specs.ledger.emptied self.old }
+    {
         let closing = connections(mem::take(&mut self.idle));
         let mut refused = Vec::new();
         for (_, waiter) in mem::take(&mut self.line) {
@@ -192,7 +226,10 @@ impl<W, C> Ledger<W, C> {
     }
 
     /// Takes out the idle connections past their life or their idle time.
-    fn retire(&mut self, now: Duration) -> Vec<C> {
+    #[total]
+    fn retire(&mut self, now: Duration) -> Vec<C>
+        ensures { (result, self.new) ≡ specs.ledger.retired (specs.duration.nanos now) self.old }
+    {
         let mut closing = Vec::new();
         for idle in mem::take(&mut self.idle) {
             if self.has_ended(&idle, now) {
@@ -205,7 +242,10 @@ impl<W, C> Ledger<W, C> {
     }
 
     /// Serves the line from its front, by the connection that came back last, else by a free place.
-    fn serve(&mut self) -> Vec<(W, Option<Aged<C>>)> {
+    #[total]
+    fn serve(&mut self) -> Vec<(W, Option<Aged<C>>)>
+        ensures { (result, self.new) ≡ specs.ledger.served self.old }
+    {
         let mut grants = Vec::new();
         while !self.line.is_empty() {
             let connection = self.idle.pop_back().map(|idle| idle.aged);
@@ -223,14 +263,21 @@ impl<W, C> Ledger<W, C> {
     }
 
     /// Takes out the idle connections over the limit, those that have lain longest first.
-    fn trim(&mut self) -> Vec<C> {
+    #[total]
+    fn trim(&mut self) -> Vec<C>
+        ensures { (result, self.new) ≡ specs.ledger.trimmed self.old }
+    {
         let surplus = self.idle.len().saturating_sub(self.limits.idle);
         let kept = self.idle.split_off(surplus);
         connections(mem::replace(&mut self.idle, kept))
     }
 
-    fn has_ended(&self, idle: &Idle<C>, now: Duration) -> bool {
-        self.ends_at(idle) <= now
+    // Compares nanoseconds, since what `<=` of two `Duration` answers is stated nowhere.
+    #[total]
+    fn has_ended(&self, idle: &Idle<C>, now: Duration) -> bool
+        ensures { result ≡ specs.ledger.has_ended self.now.limits (specs.duration.nanos now) idle.now }
+    {
+        self.ends_at(idle).as_nanos() <= now.as_nanos()
     }
 
     #[total]
@@ -242,7 +289,10 @@ impl<W, C> Ledger<W, C> {
     }
 }
 
-fn connections<C>(idle: VecDeque<Idle<C>>) -> Vec<C> {
+#[total]
+fn connections<C>(idle: VecDeque<Idle<C>>) -> Vec<C>
+    ensures { result ≡ specs.ledger.connections idle }
+{
     let mut connections = Vec::new();
     for idle in idle {
         connections.push(idle.aged.connection);

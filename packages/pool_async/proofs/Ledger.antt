@@ -1,13 +1,168 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Ledger ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use min
+from Prim.Native.Nat use min, ◌+◌, ◌-◌, ◌<◌
+from Rattle.core.specs.Lemmas.Traits.Calls use each_call
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
 from Rattle.core.specs.Numbers.Int.Duration use nanos
-use Rattle.rattlebell__pool_async.crate.needs as needs
-from Rattle.rattlebell__pool_async.specs.Ledger use earliest
+from Rattle.core.specs.Traits.Cmp use nat_cmp
+from Rattle.rattlebell__pool_async.specs.Lemmas.Ledger use
+    Leaves, granted_so_far, is_ordered, last_or_none, search_tells, serves_idle, serves_none, serves_place
+from Rattle.rattlebell__pool_async.specs.Ledger use IsInOrder, earliest, number, served
 from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden as Hidden
-from std.List use []
-from std.Path use subst, ◌≡◌
+use Rattle.rattlebell__pool_async.crate.needs as needs
+from native.List use drop, length, length-eq-zero_iff, lengths, take
+from std.List use [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What the search of `leave` finds.
+searched {𝓁} : ⦃hidden : Hidden {𝓁}⦄ {generics : _} (known : needs.ledger-impl-Ledger-W-C-leave-known-1 {𝓁} generics)
+    → IsInOrder known.args.self.old
+    → Leaves (number known.args.ticket) known.args.self.old.line known.binary_search_by.result
+searched known order =
+    let ticket = number known.args.ticket in
+    let line = known.args.self.old.line in
+    search_tells line ticket known.binary_search_by.result order
+      (known.binary_search_by.ensures.finds (λ it. nat_cmp (number it.0) ticket)
+        (each_call _ (λ closure. closure.number.now ≡ ticket) (λ it order. order ≡ nat_cmp (number it.now.0) ticket)
+          (λ before it order after holds told.
+            (ap (λ it. it.now) told.lower.1 ∙ holds, told.lower.0 ∙ ap (nat_cmp (number it.now.0)) holds))
+          refl)
+        (is_ordered line ticket order))
+
+pub ledger-impl-Ledger-W-C-leave-returns-in_err-index {𝓁} : ⦃hidden : Hidden {𝓁}⦄
+    → needs.ledger-impl-Ledger-W-C-leave-returns-in_err-index-goal {𝓁}
+ledger-impl-Ledger-W-C-leave-returns-in_err-index _ known order =
+    grind only (searched known.before order, known.ok-index.ensures.value, known.in_err-index.is, known.end-self)
+
+pub ledger-impl-Ledger-W-C-leave-returns-in_err-waiter {𝓁} : ⦃hidden : Hidden {𝓁}⦄
+    → needs.ledger-impl-Ledger-W-C-leave-returns-in_err-waiter-goal {𝓁}
+ledger-impl-Ledger-W-C-leave-returns-in_err-waiter _ known order =
+    grind only (searched known.before.before.before order, known.ok-index.ensures.value, known.in_ok-index.is,
+      known.remove-waiter.ensures.value, known.in_err-waiter.is)
+
+pub ledger-impl-Ledger-W-C-leave-returns {𝓁} : ⦃hidden : Hidden {𝓁}⦄
+    → needs.ledger-impl-Ledger-W-C-leave-returns-goal {𝓁}
+ledger-impl-Ledger-W-C-leave-returns _ known order =
+    grind only (searched known.before.before.before.before order, known.ok-index.ensures.value, known.in_ok-index.is,
+      known.remove-waiter.ensures.value, known.remove-waiter.ensures.rest, known.in_ok-waiter.is, known.end-self)
+
+pub ledger-impl-Ledger-W-C-empty-loop-waiter-preserved {𝓁} : ⦃hidden : Hidden {𝓁}⦄
+    → needs.ledger-impl-Ledger-W-C-empty-loop-waiter-preserved-goal {𝓁}
+ledger-impl-Ledger-W-C-empty-loop-waiter-preserved _ known = grind (append_assoc)
+
+pub ledger-impl-Ledger-W-C-empty-returns {𝓁} : ⦃hidden : Hidden {𝓁}⦄
+    → needs.ledger-impl-Ledger-W-C-empty-returns-goal {𝓁}
+ledger-impl-Ledger-W-C-empty-returns _ known = grind (append-nil)
+
+pub ledger-impl-Ledger-W-C-retire-loop-idle-preserved {𝓁} : ⦃hidden : Hidden {𝓁}⦄
+    → needs.ledger-impl-Ledger-W-C-retire-loop-idle-preserved-goal {𝓁}
+ledger-impl-Ledger-W-C-retire-loop-idle-preserved _ known = grind (append_assoc, lengths)
+
+pub ledger-impl-Ledger-W-C-retire-returns {𝓁} : ⦃hidden : Hidden {𝓁}⦄
+    → needs.ledger-impl-Ledger-W-C-retire-returns-goal {𝓁}
+ledger-impl-Ledger-W-C-retire-returns _ known = grind (append-nil)
+
+pub ledger-connections-loop-idle-preserved {𝓁} : ⦃hidden : Hidden {𝓁}⦄
+    → needs.ledger-connections-loop-idle-preserved-goal {𝓁}
+ledger-connections-loop-idle-preserved _ known = grind (append_assoc)
+
+pub ledger-connections-returns {𝓁} : ⦃hidden : Hidden {𝓁}⦄
+    → needs.ledger-connections-returns-goal {𝓁}
+ledger-connections-returns _ known = grind (append-nil)
+
+pub ledger-impl-Ledger-W-C-serve-loop-self-preserved {𝓁} : ⦃hidden : Hidden {𝓁}⦄
+    → needs.ledger-impl-Ledger-W-C-serve-loop-self-preserved-goal {𝓁}
+ledger-impl-Ledger-W-C-serve-loop-self-preserved _ known =
+    let (grants, rest) = known.loop-self.invariant in
+    let idle = known.loop-self.self-idle in
+    let line = known.loop-self.self-line in
+    let before = record known.args.self.old { taken = known.loop-self.self-taken; idle = idle; line = line } in
+    let some_waiter : 0 < length line = grind only (known.is_empty.ensures.value, known.loop-self-test.is) in
+    let (first, at_front) = has_some line 0 some_waiter in
+    let pushed : known.after-match-pop_front.grants
+        ≡ known.loop-self.grants ++ [ (first.1, known.map-connection.result) ] =
+      elim known.after-match-pop_front.branch [
+        | inl one ↦ grind only (one.grants-is, one.push.ensures.value, one.in-Some.is, known.pop_front.ensures.first,
+            at_front)
+        | inr no_one ↦ absurd (grind only (no_one.in-None.is, known.pop_front.ensures.first, at_front))
+      ] in
+    let after = record known.args.self.old {
+      taken = known.if-is_none.self-taken;
+      idle = known.borrow-pop_back.new;
+      line = known.borrow-pop_front.new;
+    } in
+    let all = served known.args.self.old in
+    elim (last_or_none idle) [
+      | inl (no_idle, nothing) ↦
+          let given : known.map-connection.result ≡ none =
+            grind only (known.map-connection.ensures.value, known.pop_back.ensures.last, nothing) in
+          elim known.if-is_none.branch [
+            | inl way ↦
+                let next = record before { taken = before.taken + 1; idle = []; line = drop 1 line } in
+                let same : after ≡ next = λ i. record before {
+                  taken = way.self-taken-is i;
+                  idle = (known.pop_back.ensures.rest ∙ ap (λ it. take (length it - 1) it) no_idle) i;
+                  line = known.pop_front.ensures.rest i;
+                } in
+                let turn = serves_place before at_front no_idle way.if-taken-connections.is in
+                let (granted, left) = granted_so_far known.loop-self.grants (served before) (served next)
+                  (served after) all turn (ap served same) grants rest in
+                (ap (λ it. it ++ (served after).0)
+                    (pushed ∙ ap (λ it. known.loop-self.grants ++ [ (first.1, it) ]) given) ∙ granted,
+                  left)
+            | inr way ↦ absurd (grind only (known.is_none.ensures.value, way.if-is_none.is, given))
+          ]
+      | inr (last, at_back) ↦
+          let given : known.map-connection.result ≡ some last.aged =
+            grind only (known.map-connection.ensures.value, known.pop_back.ensures.last, at_back) in
+          elim known.if-is_none.branch [
+            | inl way ↦ absurd (grind only (known.is_none.ensures.value, way.if-is_none.is, given))
+            | inr way ↦
+                let next = record before { idle = take (length idle - 1) idle; line = drop 1 line } in
+                let same : after ≡ next = λ i. record before {
+                  taken = way.self-taken-is i;
+                  idle = known.pop_back.ensures.rest i;
+                  line = known.pop_front.ensures.rest i;
+                } in
+                let turn = serves_idle before at_front at_back in
+                let (granted, left) = granted_so_far known.loop-self.grants (served before) (served next)
+                  (served after) all turn (ap served same) grants rest in
+                (ap (λ it. it ++ (served after).0)
+                    (pushed ∙ ap (λ it. known.loop-self.grants ++ [ (first.1, it) ]) given) ∙ granted,
+                  left)
+          ]
+    ]
+
+pub ledger-impl-Ledger-W-C-serve-returns {𝓁} : ⦃hidden : Hidden {𝓁}⦄
+    → needs.ledger-impl-Ledger-W-C-serve-returns-goal {𝓁}
+ledger-impl-Ledger-W-C-serve-returns _ known =
+    let (grants, rest) = known.loop-self.invariant in
+    let idle = known.loop-self.self-idle in
+    let line = known.loop-self.self-line in
+    let now = record known.args.self.old { taken = known.loop-self.self-taken; idle = idle; line = line } in
+    let (last, kept) : (served now ≡ ([], now)) × (known.after-loop-self.self-idle ≡ idle) =
+      elim known.after-loop-self.branch [
+        | inl way ↦ elim (last_or_none idle) [
+            | inl (no_idle, _) ↦
+                (serves_none now (inr (no_idle, way.if-taken-connections.is)),
+                  way.self-idle-is ∙ way.pop_back.ensures.rest ∙ ap (λ it. take (length it - 1) it) no_idle
+                    ∙ sym no_idle)
+            | inr (last, at_back) ↦ absurd (grind only (way.map-connection.ensures.value,
+                way.pop_back.ensures.last, at_back, way.is_none.ensures.value, way.if-is_none.is))
+          ]
+        | inr way ↦
+            let nobody : line ≡ [] = (length-eq-zero_iff line).0
+              (grind only (known.is_empty.ensures.value, way.loop-self-test.is)) in
+            (serves_none now (inl nobody), way.self-idle-is)
+      ] in
+    let all = served known.args.self.old in
+    let granted : known.loop-self.grants ≡ all.0 =
+      sym (append-nil known.loop-self.grants) ∙ ap (λ it. known.loop-self.grants ++ it.0) (sym last) ∙ grants in
+    let left : now ≡ all.1 = ap (λ it. it.1) (sym last) ∙ rest in
+    λ i. (granted i, (known.end-self ∙ (λ j. record now { idle = kept j }) ∙ left) i)
 
 pub ledger-impl-Ledger-W-C-next_end-returns {𝓁} : ⦃hidden : Hidden {𝓁}⦄
     → needs.ledger-impl-Ledger-W-C-next_end-returns-goal {𝓁}
