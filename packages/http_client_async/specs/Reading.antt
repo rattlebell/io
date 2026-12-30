@@ -1,6 +1,5 @@
 -- What a client reads in a `Set-Cookie` header, and what each cookie keeps to, after rfc6265bis
--- (draft-ietf-httpbis-rfc6265bis-22), sections 5.4 to 5.7. A text is the list of its bytes. Only the contracts of
--- private functions write these words, so they may change with those functions.
+-- (draft-ietf-httpbis-rfc6265bis-22), sections 5.4 to 5.7. A text is the list of its bytes.
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
 from Rattle.core.specs.Text.Char use is_ascii_whitespace
@@ -171,9 +170,29 @@ cookie_of place text expiry =
         ]
       ])
 
--- What a header sets at `now`: one cookie with a bounded life, or none.
+-- Whether an attribute names the life of a cookie, where one with a longer value is passed over too.
+abbrev pub names_life : (piece : List ℕ) → Bool
+names_life piece =
+    let (name, value) = attribute piece in
+    not (ltb most_attribute_bytes (length value))
+      && (same_name name (bytes "expires") || same_name name (bytes "max-age"))
+
+-- What a header sets at `now`: one cookie with a bounded life, or none. A cookie whose header names no life lives as
+-- long as the jar.
 abbrev pub Sets : Place → (text : List ℕ) (now : DateTime) → Option Cookie → Type 0
-Sets place text now it = (expiry : Option DateTime) × EndsInTime now expiry × (it ≡ cookie_of place text expiry)
+Sets place text now it =
+    (expiry : Option DateTime) × EndsInTime now expiry
+      × (any names_life (pieces (cut_at 0x3b text).1) ≡ false → expiry ≡ none) × (it ≡ cookie_of place text expiry)
+
+-- Only private types write the rest, so it may change with those types.
+
+-- What the attributes that are read so far name, with the end of the life that they name.
+pub record Timed : Type 0 where
+  pub named : Named
+  pub expiry : Option DateTime
+
+abbrev pub timed : Named → (expiry : Option DateTime) → Timed
+timed named expiry = record { named = named; expiry = expiry }
 
 -- What holds of each cookie, wherever it came from.
 abbrev pub KeepsRules : Cookie → Type 0

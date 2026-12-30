@@ -251,8 +251,19 @@ Your own `with_header("x-api-key", ..)` is no credential to the client: take `wi
 - Such a cookie has the first pair of the header. Of `Domain`, `Path`, and `Secure` each, the last one counts whose
   value has at most 1024 bytes. Without a `Domain`, or with an empty one, the cookie goes to its host alone, and so does
   each one of a host of a single label, such as `localhost`. It ends no later than 400 days from now, or it lives as
-  long as the jar.
+  long as the jar, as each one does whose header has neither a `Max-Age` nor an `Expires`.
 - A host and a path match those of a cookie as sections 5.1.3 and 5.1.4 of rfc6265bis say.
+- `new`, `store`, `header_for`, `len`, `is_empty`, and `clear` of `CookieJar` are total.
+- `header_for` names a cookie exactly where it has not expired and the host, the path, and the scheme of the URL match:
+  one that a header without a `Domain` set goes to its host alone, and one with `Secure` over `https` alone. One with a
+  longer path stands first, and of two as long the one that was created earlier.
+- `store` changes nothing but this: the expired cookies leave, and then the header may set a cookie. It takes the place
+  of the one with the same name, domain, and path that also goes to its host alone or also does not, or removes that one
+  where it is expired itself. Without such a one it comes in last. One over `http` that would stand over a cookie with
+  `Secure` changes nothing.
+- A `CookieJar` holds at most 180 cookies of one domain and 3000 in all. Where a new one passes the bound of its domain,
+  one of that domain leaves, those without `Secure` before those with it and then the one used longest ago. Past 3000
+  the one used longest ago leaves, of whatever domain. The others keep their order.
 
 Every other public function is partial, so a `#[total]` caller cannot call it.
 
@@ -262,10 +273,10 @@ Not proven:
   does IO states no contract yet.
 - Which pause is drawn between the least and the longest.
 - When the connections of an origin close whose pool has left.
-- Which instant a `Max-Age` or an `Expires` names, and which of the two counts. Of a date it is proven only that it is
-  read without a panic and names no year before 1601.
-- What `CookieJar` keeps of the cookies it reads, and what it sends.
-- Anything of the other public functions: only `address::is_public` and `RetryPolicy::pauses` state a contract.
+- Which instant a `Max-Age` or an `Expires` names, and which of the two counts, so neither that a `Max-Age=0` removes a
+  cookie. Of a date it is proven only that it is read without a panic and names no year before 1601.
+- Anything of the other public functions: only `address::is_public`, `RetryPolicy::pauses`, and those of `CookieJar`
+  state a contract.
 
 ## Decisions later packages rest on
 

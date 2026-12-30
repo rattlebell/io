@@ -1,6 +1,5 @@
 -- Which hosts and which paths a cookie belongs to, after rfc6265bis (draft-ietf-httpbis-rfc6265bis-22), sections 5.1.2
--- to 5.1.4. A host and a path are the lists of their bytes. Only the contracts of private functions write these words,
--- so they may change with those functions.
+-- to 5.1.4. A host and a path are the lists of their bytes.
 
 from Prim.Native.Nat use ℕ
 from Rattle.core.specs.Sequences.Search use starts_with as list_starts_with

@@ -119,11 +119,15 @@ struct Attributes<'a> {
     expires: Option<DateTime>,
 }
 
+// A contract sees `max_age` and `expires` as one expiry, since each asks only whether a header names a life at all.
+// Which of the two counts, `read_cookie` decides, and no contract states it.
 impl<'a> Model for Attributes<'a> {
-    ghost Value = { specs.reading.Named };
+    ghost Value = { specs.reading.Timed };
     ghost Attributes = {
         λ domain path is_secure max_age expires.
-          specs.reading.named (specs.map (λ it. it.now) domain) (specs.map (λ it. it.now) path) is_secure
+          specs.reading.timed
+            (specs.reading.named (specs.map (λ it. it.now) domain) (specs.map (λ it. it.now) path) is_secure)
+            (elim max_age [ Some expiry ↦ Some expiry | None ↦ expires ])
     };
 }
 
@@ -132,7 +136,10 @@ impl<'a> Attributes<'a> {
     /// program has neither scripts nor a site.
     #[total]
     fn read(&mut self, piece: &'a [u8], now: DateTime)
-        ensures { self.new ≡ specs.reading.with_attribute self.old piece.now }
+        ensures {
+            (self.new.named ≡ specs.reading.with_attribute self.old.named piece.now)
+                × (specs.reading.names_life piece.now ≡ false → self.new.expiry ≡ self.old.expiry)
+        }
     {
         let (name, value) = split_at_equals(piece);
         if value.len() > MAX_ATTRIBUTE_BYTES {
@@ -166,7 +173,7 @@ fn read_max_age(value: &[u8], now: DateTime) -> Option<DateTime> {
     if digits.is_empty() || !digits.iter().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    // Of digits alone, only a number beyond an `i64` is refused.
+    // Of digits alone, `parse` fails only past an `i64`, and such a life counts as the longest one.
     let seconds = std::str::from_utf8(digits).ok()?.parse::<i64>().unwrap_or(i64::MAX).min(MAX_AGE_SECONDS);
     if is_negative || seconds <= 0 {
         return Some(DateTime::MIN);
@@ -190,7 +197,10 @@ fn domain_of(place: &Place<'_>, attribute: Option<&[u8]>) -> Option<(String, boo
     ensures { result ≡ specs.reading.domain_for place.now.host (specs.map (λ it. it.now) attribute) }
 {
     let domain = std::str::from_utf8(named_domain(attribute)).ok()?.to_ascii_lowercase();
-    // A name such as `localhost` may set a cookie for itself, and none for all below it.
+    // A name of a single label, such as `localhost`, counts as a public suffix (section 5.7, step 9): it may set a
+    // cookie for itself, and none for all below it. An address such as `[::1]` has no dot either and is no suffix, so
+    // step 10 decides, by which any other `Domain` that the host matches gives a cookie that is not host-only. So
+    // `__Host-` refuses that cookie, and it replaces none that came without a `Domain`.
     let is_top = is_single_label(&domain) && !is_address(&domain);
     if domain.is_empty() || (is_top && domain.eq(&place.host)) {
         return Some((place.host.clone(), true));

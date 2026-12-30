@@ -21,11 +21,12 @@ from Rattle.rattlebell__http_client_async.crate.proofs.Case use case_ignored
 from Rattle.rattlebell__http_client_async.specs.Domain use default_path, is_rooted
 from Rattle.rattlebell__http_client_async.specs.Names use same_name
 from Rattle.rattlebell__http_client_async.specs.Reading use
-    EndsInTime, Named, cut_at, trimmed, with_attribute, without_blank_end, without_blank_start
+    EndsInTime, Named, cut_at, names_life, trimmed, with_attribute, without_blank_end, without_blank_start
 from RattleGenerated.Prelude use Ok
+from RattleLanguage.Options use any
 from native.Bool use eqb
 from native.List use drop, drop-drop, length, length-drop, length-map, length-take, take, take-nil
-from std.Bool use true
+from std.Bool use false, true
 from std.List use List, [], foldl, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
@@ -116,23 +117,29 @@ cookies-reading-impl-Attributes-a-read-returns known =
     let said = case_ignored name in
     let expires = said (bytes "expires") _ known.eq_ignore_ascii_case.ensures.value in
     elim known.if-eq_ignore_ascii_case.branch [
-      | inl way ↦ grind (expires, text_eq-eq (in_lowercase name) (in_lowercase (bytes "expires")))
+      | inl way ↦
+          ( grind (expires, text_eq-eq (in_lowercase name) (in_lowercase (bytes "expires")))
+          , λ unnamed. absurd (grind (expires, unnamed)) )
       | inr way ↦
           let max_age = said (bytes "max-age") _ way.eq_ignore_ascii_case-else-eq_ignore_ascii_case.ensures.value in
           elim way.if-eq_ignore_ascii_case-else-eq_ignore_ascii_case.branch [
-          | inl way' ↦ grind (max_age, text_eq-eq (in_lowercase name) (in_lowercase (bytes "max-age")))
+          | inl way' ↦
+              ( grind (max_age, text_eq-eq (in_lowercase name) (in_lowercase (bytes "max-age")))
+              , λ unnamed. absurd (grind (max_age, unnamed)) )
           | inr way' ↦
               let domain =
                 said (bytes "domain") _ way'.eq_ignore_ascii_case-else-eq_ignore_ascii_case-2.ensures.value in
               elim way'.if-eq_ignore_ascii_case-else-eq_ignore_ascii_case-2.branch [
-              | inl domain_way ↦ grind (domain)
+              | inl domain_way ↦ (grind (domain), λ _. grind)
               | inr domain_way ↦
                   let path = said (bytes "path") _
                         domain_way.eq_ignore_ascii_case-else-eq_ignore_ascii_case-3.ensures.value in
                   elim domain_way.if-eq_ignore_ascii_case-else-eq_ignore_ascii_case-3.branch [
-                  | inl path_way ↦ grind (domain, path)
-                  | inr path_way ↦ grind (domain, path, said (bytes "secure") _
-                      path_way.eq_ignore_ascii_case-else-eq_ignore_ascii_case-4.ensures.value)
+                  | inl path_way ↦ (grind (domain, path), λ _. grind)
+                  | inr path_way ↦
+                      ( grind (domain, path, said (bytes "secure") _
+                          path_way.eq_ignore_ascii_case-else-eq_ignore_ascii_case-4.ensures.value)
+                      , λ _. grind )
                   ]
               ]
           ]
@@ -150,9 +157,17 @@ one_more : (it : Named) (text : List ℕ) → let (piece, rest) = cut_at 0x3b te
     foldl with_attribute it (pieces text) ≡ foldl with_attribute (with_attribute it piece) (pieces rest)
 one_more it text = grind only (pieces_cut text)
 
+none_names : (text : List ℕ) → any names_life (pieces text) ≡ false → let (piece, rest) = cut_at 0x3b text in
+    (names_life piece ≡ false) × (any names_life (pieces rest) ≡ false)
+none_names text none_does = elim (pieces_cut text) [
+  | inl more ↦ (grind only (more, none_does), grind only (more, none_does))
+  | inr last ↦ (grind only (last, none_does), grind only (last))
+]
+
 pub cookies-reading-read_cookie-loop-rest-preserved {𝓁} : needs.cookies-reading-read_cookie-loop-rest-preserved-goal {𝓁}
 cookies-reading-read_cookie-loop-rest-preserved known =
-    grind (one_more known.loop-rest.attributes known.loop-rest.rest.now)
+    let text = known.loop-rest.rest.now in
+    (grind (one_more known.loop-rest.attributes.named text), λ unnamed. grind (none_names text, unnamed))
 
 pub cookies-reading-read_cookie-loop-rest-smaller {𝓁} : needs.cookies-reading-read_cookie-loop-rest-smaller-goal {𝓁}
 cookies-reading-read_cookie-loop-rest-smaller known =
@@ -164,23 +179,23 @@ pub cookies-reading-read_cookie-returns-then-any {𝓁} : needs.cookies-reading-
 cookies-reading-read_cookie-returns-then-any known =
     let refused =
       any_passes {test = is_refused_control} known.any.ensures.value (items known.iter.ensures.value) grind in
-    (none, tt, grind (refused))
+    (none, tt, λ _. refl, grind (refused))
 
 pub cookies-reading-read_cookie-returns-then-not-is_secure {𝓁} :
     needs.cookies-reading-read_cookie-returns-then-not-is_secure-goal {𝓁}
-cookies-reading-read_cookie-returns-then-not-is_secure known = (none, tt, grind)
+cookies-reading-read_cookie-returns-then-not-is_secure known = (none, tt, λ _. refl, grind)
 
 pub cookies-reading-read_cookie-returns-in_err-domain {𝓁} :
     needs.cookies-reading-read_cookie-returns-in_err-domain-goal {𝓁}
-cookies-reading-read_cookie-returns-in_err-domain known = (none, tt, grind)
+cookies-reading-read_cookie-returns-in_err-domain known = (none, tt, λ _. refl, grind)
 
 pub cookies-reading-read_cookie-returns-then-len-gt1024 {𝓁} :
     needs.cookies-reading-read_cookie-returns-then-len-gt1024-goal {𝓁}
-cookies-reading-read_cookie-returns-then-len-gt1024 known = (none, tt, grind)
+cookies-reading-read_cookie-returns-then-len-gt1024 known = (none, tt, λ _. refl, grind)
 
 pub cookies-reading-read_cookie-returns-then-not-is_of_host {𝓁} :
     needs.cookies-reading-read_cookie-returns-then-not-is_of_host-goal {𝓁}
-cookies-reading-read_cookie-returns-then-not-is_of_host known = (none, tt, grind)
+cookies-reading-read_cookie-returns-then-not-is_of_host known = (none, tt, λ _. refl, grind)
 
 -- The path of a cookie that names none starts as the path of the URL does.
 rooted : (path : List ℕ) → is_rooted path ≡ true → is_rooted (default_path path) ≡ true
@@ -217,4 +232,5 @@ cookies-reading-read_cookie-returns known =
       any_passes {test = is_refused_control} known.any.ensures.value (items known.iter.ensures.value) grind in
     (known.map.result, lives known.args.now _ _ known.map.ensures.value
         λ expiry cut said. let ran = said.lower in grind only (ran, least_ends known.args.now expiry ran.after.result),
+      λ unnamed. grind (unnamed),
       grind (refused, equal_clones _ _ known.to_vec.ensures.value))
