@@ -1,6 +1,6 @@
 -- Which requests go out again, and between which two pauses, in nanoseconds.
 
-from Prim.Native.Nat use max, min, ℕ, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use max, min, ℕ, ◌*◌, ◌/◌, ◌^◌
 from Rattle.core.specs.Numbers.Int.Duration use nanos
 from Rattle.core.types use time-Duration
 from Rattle.rattlebell__http_client.specs.Retries use may_retry
@@ -15,15 +15,11 @@ abbrev pub asked_for : Option time-Duration → ℕ
 asked_for none = 0
 asked_for (some pause) = nanos pause
 
--- A pause doubled `times` times, up to the longest that a `Duration` holds.
-abbrev pub doubled : (pause : time-Duration) (times : ℕ) → ℕ
-doubled pause times = min (nanos pause * 2 ^ times) (2 ^ 64 * 10 ^ 9 - 1)
-
 -- The least and the longest pause. The longest doubles with each retry up to the bound of the policy, the least is half
 -- of it, and neither is shorter than what the server asks for.
 abbrev pub pauses : retry-RetryPolicy → (retried : ℕ) → (asked : Option time-Duration) → Option (ℕ × ℕ)
 pauses policy retried asked =
-    let longest = min (doubled policy.first_pause retried) (nanos policy.max_pause) in
+    let longest = min (nanos policy.first_pause * 2 ^ retried) (nanos policy.max_pause) in
     cond (ltb retried policy.max_retries && leb (asked_for asked) (nanos policy.max_pause))
       (some (max (asked_for asked) (longest / 2), max (asked_for asked) longest)) none
 

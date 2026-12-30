@@ -9,25 +9,25 @@ from std.Logic use inl, inr
 from std.Path use refl, ◌≡◌
 
 -- `127.0.0.0/8`, with `127.0.0.1` in it.
-pub loopback : (ip : ℕ) → ip / 2 ^ 24 ≡ 127 → is_public (inl ip) ≡ false
-loopback ip is = grind
+pub loopback_not_public : (ip : ℕ) → ip / 2 ^ 24 ≡ 127 → is_public (inl ip) ≡ false
+loopback_not_public ip is = grind
 
 -- `10.0.0.0/8`, with `10.0.0.1` in it.
-pub private_use : (ip : ℕ) → ip / 2 ^ 24 ≡ 10 → is_public (inl ip) ≡ false
-private_use ip is = grind
+pub private_use_not_public : (ip : ℕ) → ip / 2 ^ 24 ≡ 10 → is_public (inl ip) ≡ false
+private_use_not_public ip is = grind
 
 -- `169.254.0.0/16`, with `169.254.169.254` in it, where clouds hand out credentials.
-pub link_local : (ip : ℕ) → ip / 2 ^ 16 ≡ 169 * 2 ^ 8 + 254 → is_public (inl ip) ≡ false
-link_local ip is = grind
+pub link_local_not_public : (ip : ℕ) → ip / 2 ^ 16 ≡ 169 * 2 ^ 8 + 254 → is_public (inl ip) ≡ false
+link_local_not_public ip is = grind
 
 -- `::1`.
-pub loopback_v6 : is_public (inr 1) ≡ false
-loopback_v6 = refl
+pub loopback_v6_not_public : is_public (inr 1) ≡ false
+loopback_v6_not_public = refl
 
 -- `::ffff:a.b.c.d` is as public as `a.b.c.d`.
-pub mapped : (ip : ℕ) → ip < 2 ^ 32 → is_public (inr (0xffff * 2 ^ 32 + ip)) ≡ is_public (inl ip)
-mapped ip _small = grind
+pub mapped_as_carried : (ip : ℕ) → ip < 2 ^ 32 → is_public (inr (0xffff * 2 ^ 32 + ip)) ≡ is_public (inl ip)
+mapped_as_carried ip _small = grind
 
 -- So is `64:ff9b::a.b.c.d`.
-pub translated : (ip : ℕ) → ip < 2 ^ 32 → is_public (inr (0x64ff9b * 2 ^ 96 + ip)) ≡ is_public (inl ip)
-translated ip _small = grind
+pub translated_as_carried : (ip : ℕ) → ip < 2 ^ 32 → is_public (inr (0x64ff9b * 2 ^ 96 + ip)) ≡ is_public (inl ip)
+translated_as_carried ip _small = grind

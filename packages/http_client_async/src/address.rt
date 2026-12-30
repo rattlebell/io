@@ -8,6 +8,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use rattlebell__url::Host;
 
+use crate::names::without_root;
+
 /// Whether `address` is one of the public internet: no loopback, no private or shared network, no link, no multicast,
 /// no block for documents or tests, and none that is reserved.
 ///
@@ -46,7 +48,7 @@ pub(crate) fn is_public_host(host: &Host) -> bool
 fn is_localhost(name: &str) -> bool
     ensures { result ≡ specs.address.is_localhost name.now }
 {
-    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    let name = without_root(name).to_ascii_lowercase();
     name.as_str().eq("localhost") || name.ends_with(".localhost")
 }
 

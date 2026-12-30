@@ -4,6 +4,8 @@
 
 use rattlebell__url::{Host, Url};
 
+use crate::names::without_root;
+
 /// Where a URL points, as the rules of cookies read it.
 pub(crate) struct Place<'a> {
     /// The name in lower case, or the address in its one written form, an IPv6 address in its brackets.
@@ -63,13 +65,13 @@ pub(crate) fn path_matches(path: &[u8], cookie_path: &[u8]) -> bool {
 
 /// Whether `domain` has a single label, such as `com`, also with the dot of the root behind it.
 pub(crate) fn is_single_label(domain: &str) -> bool {
-    !domain.strip_suffix('.').unwrap_or(domain).contains('.')
+    !without_root(domain).contains('.')
 }
 
 /// Whether `host` is an address and so has nothing below it: one in brackets, or a name whose last label is a number,
 /// which a resolver reads as an IPv4 address, such as `127.1` or `0x7f.1`.
 pub(crate) fn is_address(host: &str) -> bool {
-    let name = host.strip_suffix('.').unwrap_or(host);
+    let name = without_root(host);
     let last = name.rsplit('.').next().unwrap_or(name);
     let is_decimal = !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit());
     let is_hexadecimal =

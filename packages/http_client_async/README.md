@@ -240,7 +240,8 @@ Your own `with_header("x-api-key", ..)` is no credential to the client: take `wi
   One whose connection the server closed as idle counts as one that may have arrived.
 - The next hop of a redirect is what `RedirectPolicy::next_request` gives, or its error. Once a streamed body is gone,
   only a 303 whose next request has no body leads on, and any other is `Error::BodyGone`.
-- The client keeps connections to `origins` origins at most, and the one asked longest ago leaves.
+- The client keeps the pools of at most `origins` origins, and of one where that is 0. A request to an origin whose pool
+  it keeps lets none leave. One to a new origin, where there is no room, lets the pool asked for longest ago leave.
 
 Every other public function is partial, so a `#[total]` caller cannot call it.
 
@@ -249,7 +250,8 @@ Not proven:
 - That the client asks these functions at the right moment, such as the guard for each address it connects to. What
   does IO states no contract yet.
 - Which pause is drawn between the least and the longest.
-- Anything of `CookieJar`, `Deadlines`, `Proxy`, and `Fake`, which state no contract yet.
+- When the connections of an origin close whose pool has left.
+- Anything of the other public functions: only `address::is_public` and `RetryPolicy::pauses` state a contract.
 
 ## Decisions later packages rest on
 
