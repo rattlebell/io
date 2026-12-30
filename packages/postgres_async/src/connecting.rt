@@ -33,15 +33,18 @@ pub(crate) async fn ask_for_tls(socket: &Dialed) -> Result<TlsAnswer, OpenError>
     }
 }
 
-/// Logs in over a socket that is ready for it, which leads to `address`.
+/// Logs in over a socket that is ready for it, which leads to `address`. It is within TLS where the mode of `config`
+/// requires that, so a login never goes plain then.
 #[unconfined]
 pub(crate) async fn log_in(
     handle: &Handle,
     socket: MaybeTls<Dialed>,
     address: SocketAddr,
     config: &Config,
-) -> Result<Connection, OpenError> {
-    let options = login_options(config, matches!(socket, MaybeTls::Tls(_)));
+) -> Result<Connection, OpenError>
+    requires { specs.connecting.Protects config.now.tls_mode socket }
+{
+    let options = login_options(config, &socket);
     let nonce = array().map_err(OpenError::Random)?;
     let session = Session::new(options, nonce, config.cached_statements).map_err(OpenError::Options)?;
     let mut wire = Wire::new(socket, session);
@@ -56,8 +59,19 @@ pub(crate) async fn log_in(
     }
 }
 
-/// What the login says. The password goes in clear text within TLS alone.
-fn login_options(config: &Config, is_encrypted: bool) -> Options {
+/// What the login says over `socket`. The password goes in clear text within TLS alone.
+#[total]
+fn login_options(config: &Config, socket: &MaybeTls<Dialed>) -> Options
+    ensures {
+        (result.user ≡ config.now.user) × (result.database ≡ config.now.database)
+          × (result.password ≡ config.now.password) × (result.parameters ≡ config.now.parameters)
+          × (result.max_message_length ≡ config.now.limits.message)
+    }
+    ensures clear_text {
+        result.is_clear_text_password_allowed
+          ≡ (specs.connecting.is_tls socket.now && config.now.is_clear_text_password_allowed)
+    }
+{
     let mut options = Options::new(&config.user).with_max_message_length(config.limits.message);
     if let Some(database) = &config.database {
         options = options.with_database(database);
@@ -68,7 +82,7 @@ fn login_options(config: &Config, is_encrypted: bool) -> Options {
     for (name, value) in &config.parameters {
         options = options.with_parameter(name, value);
     }
-    if is_encrypted && config.is_clear_text_password_allowed {
+    if matches!(socket, MaybeTls::Tls(_)) && config.is_clear_text_password_allowed {
         options = options.with_clear_text_password_allowed();
     }
     options

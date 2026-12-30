@@ -33,6 +33,7 @@ pub fn run() {
     skipped_statements();
     statements_that_fit_no_message();
     winding_up();
+    counts_beyond_the_rest();
     debts();
     refused_debts();
     ends();
@@ -409,6 +410,21 @@ fn winding_up() {
     let answer = [described_as(&ID), bound(), suspended(), ready(IDLE)].concat();
     assert_eq!(receive(&mut session, &answer), ["bound", "suspended", "ready"]);
     assert!(session.is_settled());
+}
+
+/// A socket that counts more bytes than it was given took all of them, and the session goes on.
+fn counts_beyond_the_rest() {
+    for taken_before in [0, 3] {
+        let mut session = open(100);
+        session.run_script("SELECT 1").unwrap();
+        session.mark_sent(taken_before);
+        session.mark_sent(usize::MAX);
+        assert!(session.unsent().is_empty());
+        session.mark_sent(1);
+        assert!(session.unsent().is_empty());
+        assert_eq!(receive(&mut session, &done("SELECT 1", IDLE)), ["complete 1", "ready"]);
+        assert_eq!(run_whole(&mut session, &[plain("SELECT a")]), first_use("s1", "SELECT a"));
+    }
 }
 
 fn debts() {

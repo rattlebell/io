@@ -237,14 +237,21 @@ impl Session {
     }
 
     /// The bytes for the socket.
-    pub fn unsent(&self) -> &[u8] {
-        &self.unsent[self.sent..]
+    #[total]
+    pub fn unsent(&self) -> &[u8]
+        ensures { result.now ≡ drop self.now.sent self.now.unsent }
+    {
+        self.unsent.get(self.sent..).unwrap_or(&[])
     }
 
-    /// The socket took `count` of them.
-    pub fn mark_sent(&mut self, count: usize) {
-        self.sent += count;
-        if self.sent == self.unsent.len() {
+    /// The socket took `count` of them, or all where it counts more than there were.
+    #[total]
+    pub fn mark_sent(&mut self, count: usize)
+        ensures rest { drop self.new.sent self.new.unsent ≡ drop count (drop self.old.sent self.old.unsent) }
+        ensures kept { self.new ≡ record self.old { unsent = self.new.unsent; sent = self.new.sent } }
+    {
+        self.sent = self.sent.saturating_add(count);
+        if self.sent >= self.unsent.len() {
             self.sent = 0;
             self.unsent.clear();
             self.unsent.shrink_to(KEPT_CAPACITY);

@@ -13,32 +13,53 @@ const NAME_MAX: usize = 63;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Channel {
     name: String,
+    ghost is_name: { specs.channel.is_name name ≡ true },
 }
 
 impl Channel {
     /// The channel of this name, which has 1 to 63 bytes and no zero byte.
-    pub fn new(name: &str) -> Result<Channel, ChannelError> {
+    #[total]
+    pub fn new(name: &str) -> Result<Channel, ChannelError>
+        ensures { result ≡ specs.channel.named name.now }
+    {
         if name.is_empty() {
             return Err(ChannelError::Empty);
         }
         if name.len() > NAME_MAX {
             return Err(ChannelError::TooLong);
         }
-        if name.contains('\0') {
+        // Over the bytes, which the contract speaks of. `contains` states where a character begins.
+        if name.as_bytes().iter().any(|byte| *byte == 0) {
             return Err(ChannelError::ZeroByte);
         }
         Ok(Channel { name: name.to_string() })
     }
 
     /// The name.
-    pub fn as_str(&self) -> &str {
+    #[total]
+    pub fn as_str(&self) -> &str
+        ensures { result.now ≡ self.now.name }
+        ensures is_name { specs.channel.is_name result.now ≡ true }
+    {
         &self.name
     }
 
     /// The statement that listens to it. The name stands in quotes, a quote of its own doubled, since LISTEN takes no
     /// parameter.
-    pub fn listen_statement(&self) -> String {
-        format!("LISTEN \"{}\"", self.name.replace('"', "\"\""))
+    #[total]
+    pub fn listen_statement(&self) -> String
+        ensures { result ≡ specs.channel.listen self.now.name }
+    {
+        let mut statement = String::from("LISTEN \"");
+        // A loop, since `replace` does not state the exact text it gives.
+        for character in self.name.chars() {
+            if character == '"' {
+                statement.push('"');
+            }
+            statement.push(character);
+        }
+        statement.push('"');
+        statement
     }
 }
 

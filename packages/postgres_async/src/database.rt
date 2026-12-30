@@ -57,8 +57,8 @@ impl Database {
     }
 
     /// Asks the server to cancel what the connection of `request` runs, whose call then ends with
-    /// `SqlState::QUERY_CANCELED`. It goes over a connection of its own, within TLS if the other one has it, to the
-    /// address the other one reached, all within `Deadlines::connect`.
+    /// `SqlState::QUERY_CANCELED`. It goes over a connection of its own, within TLS if the other one has it or
+    /// `TlsMode::Require` asks for it, to the address the other one reached, all within `Deadlines::connect`.
     ///
     /// The server does not tell whether it found something to cancel. It is ready once the server took the request, so
     /// it reaches no statement that is sent later.
@@ -71,7 +71,9 @@ impl Database {
         &self.inner.handle
     }
 
-    pub(crate) fn config(&self) -> &Config {
+    pub(crate) fn config(&self) -> &Config
+        ensures { result.now ≡ self.now.inner.config }
+    {
         &self.inner.config
     }
 
@@ -101,7 +103,9 @@ impl Database {
 
     /// Makes one attempt, which begins on `way`. A failure comes with the way on which the attempt stood then.
     #[unconfined]
-    async fn connect_by(&self, way: Way) -> Result<Connection, (Way, OpenError)> {
+    async fn connect_by(&self, way: Way) -> Result<Connection, (Way, OpenError)>
+        requires { specs.connecting.Begins self.now.inner.config.tls_mode way }
+    {
         let (socket, address) = self.open_socket(way).await.map_err(|failure| (way, failure))?;
         let way = if matches!(socket, MaybeTls::Tls(_)) { Way::Tls } else { Way::Plain };
         let login = log_in(self.handle(), socket, address, self.config());
@@ -111,7 +115,10 @@ impl Database {
     /// Opens a socket that is ready for the login, and gives the address it leads to. Where the server has no TLS, it
     /// is a plain one if the mode allows that.
     #[unconfined]
-    async fn open_socket(&self, way: Way) -> Result<(MaybeTls<Dialed>, SocketAddr), OpenError> {
+    async fn open_socket(&self, way: Way) -> Result<(MaybeTls<Dialed>, SocketAddr), OpenError>
+        requires { specs.connecting.Begins self.now.inner.config.tls_mode way }
+        ensures { (made : _) → result ≡ Ok made → specs.connecting.Protects self.now.inner.config.tls_mode made.0 }
+    {
         let Inner { handle, dialer, config, .. } = &*self.inner;
         let host = config.address.map_or_else(|| config.host.clone(), |address| address.to_string());
         // It gets the whole deadline too, by which it spreads its attempts, so it may be the one to end first.
@@ -121,16 +128,24 @@ impl Database {
             error => OpenError::Unreachable(error),
         })?;
         let address = socket.address;
-        let is_plain_enough = config.tls_mode.second_way(Way::Tls, &OpenError::NoTls) == Some(Way::Plain);
-        let socket = match way {
-            Way::Plain => MaybeTls::Plain(socket),
+        let is_plain_enough = matches!(config.tls_mode.second_way(Way::Tls, &OpenError::NoTls), Some(Way::Plain));
+        Ok((self.secure_for(way, socket, is_plain_enough).await?, address))
+    }
+
+    /// Secures `socket`, on which nothing was said yet, as `way` asks: for `Way::Tls` by the request for TLS and the
+    /// handshake, for `Way::Plain` not at all. Where the server has no TLS, it stays plain if `is_plain_enough`.
+    #[unconfined]
+    async fn secure_for(&self, way: Way, socket: Dialed, is_plain_enough: bool) -> Result<MaybeTls<Dialed>, OpenError>
+        ensures { (made : _) → result ≡ Ok made → is_plain_enough ≡ false → specs.connecting.Goes way made }
+    {
+        match way {
+            Way::Plain => Ok(MaybeTls::Plain(socket)),
             Way::Tls => match ask_for_tls(&socket).await? {
-                TlsAnswer::Accepted => self.shake_hands(socket).await?,
-                TlsAnswer::Refused if is_plain_enough => MaybeTls::Plain(socket),
-                TlsAnswer::Refused => return Err(OpenError::NoTls),
+                TlsAnswer::Accepted => self.shake_hands(socket).await,
+                TlsAnswer::Refused if is_plain_enough => Ok(MaybeTls::Plain(socket)),
+                TlsAnswer::Refused => Err(OpenError::NoTls),
             },
-        };
-        Ok((socket, address))
+        }
     }
 
     #[unconfined]
@@ -138,13 +153,18 @@ impl Database {
         let socket = connect_any(self.handle(), &self.inner.dialer, vec![request.address])
             .await
             .map_err(|failures| OpenError::Unreachable(ConnectError::Refused(failures)))?;
-        let socket = if !request.is_encrypted {
-            MaybeTls::Plain(socket)
-        } else if ask_for_tls(&socket).await? == TlsAnswer::Accepted {
-            self.shake_hands(socket).await?
-        } else {
-            return Err(OpenError::NoTls);
-        };
+        let way = self.config().tls_mode.cancel_way(request.is_encrypted);
+        self.hand_in(request, self.secure_for(way, socket, false).await?).await
+    }
+
+    /// Writes `request`, which holds the key of its session, over a socket that goes the way of such a request.
+    #[unconfined]
+    async fn hand_in(&self, request: &CancelRequest, socket: MaybeTls<Dialed>) -> Result<(), OpenError>
+        requires {
+            let mode = self.now.inner.config.tls_mode in
+            specs.connecting.Goes (specs.config.cancel_way mode request.now.is_encrypted) socket
+        }
+    {
         write_all(&socket, &request.message).await.map_err(OpenError::Socket)?;
         // The server answers nothing and ends the connection once it has passed the request on, in whatever way.
         let _ = socket.read(&mut [0]).await;
@@ -153,12 +173,17 @@ impl Database {
 
     /// Makes the TLS handshake that the server waits for. It has no deadline but the one around the whole call.
     #[unconfined]
-    async fn shake_hands(&self, socket: Dialed) -> Result<MaybeTls<Dialed>, OpenError> {
+    async fn shake_hands(&self, socket: Dialed) -> Result<MaybeTls<Dialed>, OpenError>
+        ensures { (made : _) → result ≡ Ok made → specs.connecting.is_tls made ≡ true }
+    {
         let Inner { handle, config, .. } = &*self.inner;
         let name = ServerName::parse(&config.host).map_err(OpenError::ServerName)?;
         let tls = self.read_tls_config().await?;
         let stream = tls_async::connect(handle, &tls, name, socket, Duration::MAX);
-        stream.await.map(MaybeTls::Tls).map_err(OpenError::Tls)
+        match stream.await {
+            Ok(stream) => Ok(MaybeTls::Tls(stream)),
+            Err(error) => Err(OpenError::Tls(error)),
+        }
     }
 
     /// The roots, read when a connection first needs them. After a failure the next one tries again.
