@@ -166,9 +166,10 @@ Not proven:
 - The pool opens a connection when a caller needs one, and keeps no least number of them ready.
 - Whoever drives a `Ledger` gives back only what it was lent, once, and calls `free_place` once for each place it owes.
   A place counts as lent while it is taken and no idle connection holds it, so also while a connection is opened or
-  closed for it. While none is lent, one call too many does no harm: the connection is closed, and no place is freed.
-  While one is lent, the ledger cannot tell. The connection then passes for that of the lent place, and the `free_place`
-  frees that place, so there can be more connections than the limit.
+  closed for it. While none is lent, a call too many does no harm: the connection of such a `give_back` is closed, and
+  such a `free_place` frees nothing. While one is lent, the ledger cannot tell: the connection of such a `give_back`
+  passes for that of the lent place, and such a `free_place` frees that place. So there can be more connections than the
+  limit.
 - An `open` that fails is not tried again: its caller gets the error.
 - A connection whose server is gone without a word looks good until a request on it fails. Repeat such a request on a
   new connection where that does no harm.
