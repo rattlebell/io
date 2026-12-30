@@ -7,9 +7,10 @@ name is `rattlebell__<folder>`.
 
 ## State
 
-- **No contracts and no proofs so far.** No function states a contract, so no theorem covers what it returns, also
-  where `bell check`, the verified build of bell, accepts the package. Contracts and proofs come as later versions of
-  each package, and the README of each package says what that means for a caller today.
+- **Contracts and proofs come package by package.** A package that has them holds the folder `specs/`, and its README
+  says what is proven and what is not. The functions of any other package state no contract, so no theorem covers what
+  they return, also where `bell check`, the verified build of bell, accepts the package. Its README says what that means
+  for a caller.
 - **Versions start at 0.1.0.** Under 0.x a minor version may break the API.
 
 ## Using a version early
@@ -46,13 +47,15 @@ hold applies to it here. What a package takes from the registry is held, which r
 
 | Path                              | What it holds                                                                             |
 | --------------------------------- | ----------------------------------------------------------------------------------------- |
-| `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `CHANGELOG.md`, `src/`, `proofs/Lib.antt`    |
+| `packages/<name>`                 | a package: manifest, `LICENSE`, `README.md`, `CHANGELOG.md`, `src/`, `proofs/`            |
+| `packages/<name>/specs`           | what the contracts of the package say, in a package that states any                       |
+| `packages/<name>/lemmas`          | laws of its specs, of which `Laws.antt` is for the proofs of other packages               |
+| `packages/<name>/proofs`          | the default tactic of the verified build in `Lib.antt`, and the proofs of its contracts   |
 | `tests/<name>`                    | the private test program of one package                                                   |
 | `tests/src/<name>.rt`             | the checks of a package without one, in `io_tests`, the program they share                |
 | `tests/kit`                       | what the test programs share                                                              |
 | `tests/callers`                   | a library that awaits the calls of the packages, and its program for the verified build   |
 | `examples/<name>`                 | a private program that shows a package at work                                            |
-| `proofs/Lib.antt`                 | the default tactic of the verified build, which each package carries a copy of            |
 | `scripts/check.sh`                | the check that builds and tests, the same on a machine and in CI                          |
 | `scripts/with-tls-peer.sh`        | runs the test program beside a TLS server of `openssl`, which `scripts/check.sh` does     |
 | `scripts/with-redis-peers.sh`     | runs it beside servers of Redis and Valkey in containers, which `scripts/check.sh` does   |
@@ -60,6 +63,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `scripts/with-mysql-servers.sh`   | runs it beside servers of MySQL and MariaDB, whose containers it starts, a step of CI     |
 | `scripts/check-autobahn.sh`       | holds `websocket_async` against the Autobahn test suite, the same on a machine and in CI  |
 | `scripts/check-verified-build.sh` | the verified build of every package and every program, the same on a machine and in CI    |
+| `scripts/check-verdicts.mjs`      | the test that the verified build refuses what is not proven, a step of CI                 |
 | `scripts/common.sh`, `peer.sh`    | what the scripts beside them share                                                        |
 | `scripts/test-repository.mjs`     | what the tests of the scripts share                                                       |
 | `scripts/release`                 | the changelog and the title check of a pull request, with their tests                     |
@@ -132,6 +136,13 @@ The header of the script says what it runs. It needs what a build needs, and the
 fetches with the first proof: the two take 3.3 GB of disk, once for all programs. A machine with 16 GB of memory has
 enough for each proof. Where GNU time is installed, the script prints the seconds and the memory each one took, as in
 the log of CI.
+
+That it refuses an open goal and an axiom has a test, which needs the proof kit too, and so is no part of
+`pnpm run check`:
+
+```sh
+node --test scripts/check-verdicts.mjs
+```
 
 ## Releasing a package
 
