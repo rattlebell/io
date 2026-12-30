@@ -39,9 +39,15 @@ impl RetryPolicy {
         if retried >= self.max_retries || asked > self.max_pause {
             return None;
         }
-        let longest = self.first_pause.saturating_mul(2u32.saturating_pow(retried)).min(self.max_pause);
+        let longest = doubled(self.first_pause, retried).min(self.max_pause);
         Some((asked.max(longest / 2), asked.max(longest)))
     }
+}
+
+/// `pause` doubled `times` times, or the longest `Duration` where that is longer.
+fn doubled(pause: Duration, times: u32) -> Duration {
+    let nanos = pause.as_nanos().saturating_mul(2u128.saturating_pow(times));
+    Duration::from_nanos_u128(nanos.min(Duration::MAX.as_nanos()))
 }
 
 /// Whether `request` can be sent a second time: its body is none or whole, and not one a function writes once.

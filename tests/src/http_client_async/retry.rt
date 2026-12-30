@@ -28,6 +28,11 @@ fn pauses_double_up_to_the_longest() {
     assert_eq!(endless.pauses(5, None), Some((Duration::MAX / 2, Duration::MAX)));
     let hasty = RetryPolicy { max_retries: 1, first_pause: seconds(9), max_pause: Duration::ZERO };
     assert_eq!(hasty.pauses(0, None), Some((Duration::ZERO, Duration::ZERO)));
+    // A pause of a nanosecond doubles past the factor a `u32` holds too.
+    let patient = RetryPolicy { max_retries: 40, first_pause: Duration::from_nanos(1), max_pause: seconds(10) };
+    let longest = Duration::from_nanos(1 << 33);
+    assert_eq!(patient.pauses(33, None), Some((longest / 2, longest)));
+    assert_eq!(patient.pauses(34, None), Some((seconds(5), seconds(10))));
     // Twice nothing is nothing, also where the factor is more than a `u32` holds.
     let restless = RetryPolicy { max_retries: 40, first_pause: Duration::ZERO, max_pause: seconds(10) };
     assert_eq!(restless.pauses(32, None), Some((Duration::ZERO, Duration::ZERO)));
