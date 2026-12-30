@@ -19,7 +19,9 @@ pub fn run() {
     idle_limit();
     connection_that_comes_back_broken();
     places();
+    connection_that_was_never_lent();
     place_that_nobody_holds();
+    call_too_many_during_a_close();
     close();
     extreme_limits();
     lawful_traits();
@@ -128,11 +130,36 @@ fn places() {
     assert_eq!(waiting, [grants(&[("a", idle(1, 0))]), grants(&[("b", None)]), grants(&[("c", None)]), nothing()]);
 }
 
+fn connection_that_was_never_lent() {
+    for (mut ledger, granted) in [(Names::new(patient(1)), None), (with_idle(patient(1), &[(1, 0)]), idle(1, 0))] {
+        assert_eq!(ledger.give_back(opened(2, 0), true, at(0)), closes(&[2]));
+        assert_eq!(ledger.join("a", at(0)).1, grants(&[("a", granted)]));
+        // The place of "a" stays taken as the call for the closed one comes.
+        assert_eq!(ledger.free_place(at(1)), nothing());
+        assert_eq!(ledger.join("b", at(1)).1, nothing());
+    }
+}
+
 fn place_that_nobody_holds() {
     let mut ledger = with_idle(patient(1), &[(1, 0)]);
     assert_eq!(ledger.free_place(at(0)), nothing());
     assert_eq!(ledger.join("a", at(0)).1, grants(&[("a", idle(1, 0))]));
     assert_eq!(ledger.join("b", at(0)).1, nothing());
+}
+
+/// A connection that is being closed holds its place as a lent one does, so a call too many passes for its own.
+fn call_too_many_during_a_close() {
+    let closing = || {
+        let mut ledger = with_idle(Limits { idle_time: at(10), ..patient(1) }, &[(1, 0)]);
+        assert_eq!(ledger.settle(at(10)), closes(&[1]));
+        ledger
+    };
+    let mut ledger = closing();
+    assert_eq!(ledger.give_back(opened(2, 10), true, at(10)), nothing());
+    assert_eq!(ledger.join("a", at(10)).1, grants(&[("a", idle(2, 10))]));
+    let mut ledger = closing();
+    assert_eq!(ledger.free_place(at(10)), nothing());
+    assert_eq!(ledger.join("a", at(10)).1, grants(&[("a", None)]));
 }
 
 fn close() {
