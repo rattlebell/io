@@ -1,0 +1,18 @@
+-- What a caller of the pauses between two tries can rely on.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.core.specs.Numbers.Int.Duration use nanos
+from Rattle.core.types use time-Duration
+from Rattle.rattlebell__http_client_async.specs.Retry use pauses
+from Rattle.rattlebell__http_client_async.types use retry-RetryPolicy
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+pub pauses_in_order : (policy : retry-RetryPolicy) (retried : ℕ) (asked : Option time-Duration) (least longest : ℕ)
+    → pauses policy retried asked ≡ some (least, longest) → least ≤ longest × longest ≤ nanos policy.max_pause
+pauses_in_order policy retried asked least longest is = grind
+
+pub only_while_retries_left : (policy : retry-RetryPolicy) (retried : ℕ) (asked : Option time-Duration)
+    (pair : ℕ × ℕ) → pauses policy retried asked ≡ some pair → retried < policy.max_retries
+only_while_retries_left policy retried asked pair is = grind

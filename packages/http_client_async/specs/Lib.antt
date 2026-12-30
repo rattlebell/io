@@ -1,0 +1,14 @@
+pub from std.Option use map
+pub mod Lemmas
+pub mod Names
+pub use Rattle.rattlebell__http_client_async.specs.Names as names
+pub mod Address
+pub use Rattle.rattlebell__http_client_async.specs.Address as address
+pub mod Retry
+pub use Rattle.rattlebell__http_client_async.specs.Retry as retry
+pub mod Error
+pub use Rattle.rattlebell__http_client_async.specs.Error as error
+pub mod Redirect
+pub use Rattle.rattlebell__http_client_async.specs.Redirect as redirect
+pub mod Shelf
+pub use Rattle.rattlebell__http_client_async.specs.Shelf as shelf

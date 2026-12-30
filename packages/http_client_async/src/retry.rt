@@ -34,18 +34,26 @@ impl RetryPolicy {
     /// follows. `asked` is what the server asks for by `retry-after`.
     ///
     /// The client draws its pause between the two, so that clients that failed together do not come back together.
-    pub fn pauses(&self, retried: u32, asked: Option<Duration>) -> Option<(Duration, Duration)> {
-        let asked = asked.unwrap_or(Duration::ZERO);
-        if retried >= self.max_retries || asked > self.max_pause {
+    #[total]
+    pub fn pauses(&self, retried: u32, asked: Option<Duration>) -> Option<(Duration, Duration)>
+        ensures { specs.retry.in_nanos result ≡ specs.retry.pauses self.now retried asked }
+    {
+        let asked = asked.unwrap_or(Duration::ZERO).as_nanos();
+        // `as_nanos` gives the same, but only the `u64` of `as_secs` tells the prover that it fits a `Duration` again.
+        let most = self.max_pause.as_secs() as u128 * 1_000_000_000 + self.max_pause.subsec_nanos() as u128;
+        if retried >= self.max_retries || asked > most {
             return None;
         }
-        let longest = self.first_pause.saturating_mul(2u32.saturating_pow(retried)).min(self.max_pause);
-        Some((asked.max(longest / 2), asked.max(longest)))
+        let longest = self.first_pause.as_nanos().saturating_mul(2u128.saturating_pow(retried)).min(most);
+        Some((Duration::from_nanos_u128(asked.max(longest / 2)), Duration::from_nanos_u128(asked.max(longest))))
     }
 }
 
 /// Whether `request` can be sent a second time: its body is none or whole, and not one a function writes once.
-pub(crate) fn is_repeatable(request: &Request) -> bool {
+#[total]
+pub(crate) fn is_repeatable(request: &Request) -> bool
+    ensures { result ≡ specs.retry.is_repeatable request.now.body }
+{
     match request.body() {
         Body::Empty | Body::Whole(_) => true,
         Body::Sized(_) | Body::Chunked => false,
@@ -53,13 +61,19 @@ pub(crate) fn is_repeatable(request: &Request) -> bool {
 }
 
 /// Whether `request` may go out once more after `failure`: it can, and the server may get it twice.
-pub(crate) fn may_go_again(request: &Request, failure: Failure) -> bool {
+#[total]
+pub(crate) fn may_go_again(request: &Request, failure: Failure) -> bool
+    ensures { result ≡ specs.retry.may_go_again request.now failure }
+{
     is_repeatable(request) && request.may_retry(failure)
 }
 
 /// Whether `error`, on a connection that has served before, means that the server closed it as idle while `request` was
 /// on its way, and `request` may go out once more.
-pub(crate) fn is_stale(request: &Request, error: &Error) -> bool {
+#[total]
+pub(crate) fn is_stale(request: &Request, error: &Error) -> bool
+    ensures { result ≡ specs.retry.is_stale request.now error.now }
+{
     matches!(error, Error::Response(ResponseError::ClosedBeforeResponse))
         && error.failure().is_some_and(|failure| may_go_again(request, failure))
 }
@@ -68,6 +82,7 @@ pub(crate) fn is_stale(request: &Request, error: &Error) -> bool {
 /// what its caller gets. `retried` and `asked` are those of `RetryPolicy::pauses`.
 ///
 /// The longest pause has to end within `left`, what is left of the whole, so the draw between the two decides nothing.
+#[total]
 pub(crate) fn pauses_before_retry(
     policy: &RetryPolicy,
     request: &Request,
@@ -75,9 +90,15 @@ pub(crate) fn pauses_before_retry(
     retried: u32,
     asked: Option<Duration>,
     left: Duration,
-) -> Option<(Duration, Duration)> {
+) -> Option<(Duration, Duration)>
+    ensures {
+        specs.retry.in_nanos result
+          ≡ cond (specs.retry.may_go_again request.now failure)
+              (specs.retry.within left (specs.retry.pauses policy.now retried asked)) None
+    }
+{
     if !may_go_again(request, failure) {
         return None;
     }
-    policy.pauses(retried, asked).filter(|(_, longest)| *longest < left)
+    policy.pauses(retried, asked).filter(|(_, longest)| longest.as_nanos() < left.as_nanos())
 }

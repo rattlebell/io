@@ -12,7 +12,7 @@ use rattlebell__http_client::{
 use rattlebell__json::ParseError as JsonError;
 use rattlebell__multipart::WriteError as FormError;
 use rattlebell__net_async::ConnectError;
-use rattlebell__tls_async::{ConfigError, HandshakeError, RootsError, ServerNameError, SourceError};
+use rattlebell__tls_async::{ConfigError, HandshakeError, RootsError, ServerNameError, SourceError, TlsError};
 use rattlebell__url::{ParseError as UrlError, Part as UrlPart};
 
 /// The wait that passed its deadline, by the field of `Deadlines` that bounds it.
@@ -94,10 +94,17 @@ pub enum Error {
 
 impl Error {
     /// What went wrong as `Request::may_retry` sees it, or `None` where another try meets the same.
-    pub(crate) fn failure(&self) -> Option<Failure> {
+    #[total]
+    pub(crate) fn failure(&self) -> Option<Failure>
+        ensures { result ≡ specs.error.failure self.now }
+    {
         match self {
             Error::Connect(_)
-            | Error::Tls(HandshakeError::TimedOut | HandshakeError::Socket(_))
+            | Error::Tls(
+                HandshakeError::TimedOut
+                | HandshakeError::Socket(_)
+                | HandshakeError::Tls(TlsError::Truncated | TlsError::ClosedInHandshake),
+            )
             | Error::ProxyRefused { status: 502 | 503 | 504 }
             | Error::Proxy(ResponseError::ClosedBeforeResponse | ResponseError::ClosedInsideResponse)
             | Error::TimedOut(Phase::Connect) => Some(Failure::NotSent),

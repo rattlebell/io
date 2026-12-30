@@ -1,0 +1,32 @@
+-- The request that follows a redirect, by the policy of `http_client`. Only the contract of a private function writes
+-- these words, so they may change with that function.
+
+from Prim.Native.Nat use ℕ
+from Rattle.rattlebell__http_client.specs.Redirects use next_request
+from Rattle.rattlebell__http_client.types use
+    Empty, redirect-RedirectError, redirect-RedirectPolicy, request-Request, response-Response
+from Rattle.rattlebell__http_client_async.specs.Retry use is_repeatable
+from Rattle.rattlebell__http_client_async.types use BodyGone, Redirect, error-Error
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+abbrev pub is_empty : request-Request → Bool
+is_empty request = elim request.body [ Empty ↦ true | _ ↦ false ]
+
+-- What the policy says, but where the body of `request` went out piece by piece and is gone. There a 303 alone leads
+-- on, which asks for the next request without a body (RFC 9110, section 15.4.4).
+abbrev pub carried_on : request-Request → response-Response → Result (Option request-Request) redirect-RedirectError
+    → Result (Option request-Request) error-Error
+carried_on request response (Err error) = Err (Redirect error)
+carried_on request response (Ok none) = Ok none
+carried_on request response (Ok (some next)) =
+    cond (is_repeatable request.body || eqb response.status 303 && is_empty next) (Ok (some next)) (Err BodyGone)
+
+-- Without a policy the client follows none. `followed` counts the redirects that led to `request`.
+abbrev pub next_hop : Option redirect-RedirectPolicy → request-Request → response-Response → (followed : ℕ)
+    → Result (Option request-Request) error-Error
+next_hop none request response followed = Ok none
+next_hop (some policy) request response followed =
+    carried_on request response (next_request policy request response followed)

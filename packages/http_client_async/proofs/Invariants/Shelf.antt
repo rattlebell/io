@@ -1,0 +1,9 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Shelf ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rattlebell__http_client_async.crate.given use shelf-Shelf-is_parametric-goal
+from native.List use length-map
+
+-- The bound on the count of the entries says nothing of the entries themselves.
+pub shelf-Shelf-is_parametric {𝓁} : shelf-Shelf-is_parametric-goal {𝓁}
+shelf-Shelf-is_parametric = grind length-map

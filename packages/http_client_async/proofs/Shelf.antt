@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Shelf ⦃this_target : ThisTarget⦄ where
+
+use Rattle.rattlebell__http_client_async.crate.needs as needs
+from Rattle.core.specs.Lemmas.Traits.Listing use items, place_from, places
+from Rattle.rattlebell__http_client_async.crate.contracts use shelf-impl-Shelf-K-V-get_or_make-Generics
+from std.Path use ◌∙◌, ◌≡◌
+
+-- The search of `get_or_make` finds the place where the words part the entries.
+found {𝓁} : (generics : shelf-impl-Shelf-K-V-get_or_make-Generics {𝓁})
+    → (known : needs.shelf-impl-Shelf-K-V-get_or_make-known-1 {𝓁} generics)
+    → known.position.result
+      ≡ place_from 0 known.args.self.old.entries λ entry. generics.K-PartialEq.eq entry.0 known.args.key.now
+found generics known =
+    places {test = λ entry. generics.K-PartialEq.eq entry.0 known.args.key.now} known.position.ensures.value
+      (items (known.iter.ensures.value ∙ known.deref.ensures.value))
+      (λ x g said. let ran = said.lower in (ran.end-value, grind only (ran.self-returns, ran.eq.ensures)),
+      λ x g said. let ran = said.lower in grind only (ran.self-returns, ran.eq.ensures),
+      grind only (known.deref.ensures.value, known.deref.range-length, known.target-width))
+
+pub shelf-impl-Shelf-K-V-get_or_make-returns-in-Some-clause-makes {𝓁}
+    : needs.shelf-impl-Shelf-K-V-get_or_make-returns-in-Some-clause-makes-goal {𝓁}
+shelf-impl-Shelf-K-V-get_or_make-returns-in-Some-clause-makes generics known is_new =
+    let before = known.before.before.before.before in
+    absurd (grind (is_new, found generics before, known.in-Some.is, known.remove-entry.ensures.value))
+
+pub shelf-impl-Shelf-K-V-get_or_make-returns-in-Some-clause-gives {𝓁}
+    : needs.shelf-impl-Shelf-K-V-get_or_make-returns-in-Some-clause-gives-goal {𝓁}
+shelf-impl-Shelf-K-V-get_or_make-returns-in-Some-clause-gives generics known =
+    grind (found generics known.before.before.before.before)
+
+pub shelf-impl-Shelf-K-V-get_or_make-returns-clause-gives {𝓁}
+    : needs.shelf-impl-Shelf-K-V-get_or_make-returns-clause-gives-goal {𝓁}
+shelf-impl-Shelf-K-V-get_or_make-returns-clause-gives generics known =
+    grind (found generics known.before.before.before.before)

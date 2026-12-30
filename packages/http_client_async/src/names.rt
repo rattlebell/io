@@ -1,0 +1,11 @@
+#![dialect(Rust)]
+
+//! What the name of a host says, whichever way it is written.
+
+/// `name` without the dot at its end, which stands for the root and changes nothing about where the name leads.
+#[total]
+pub(crate) fn without_root(name: &str) -> &str
+    ensures { result.now ≡ specs.names.without_root name.now }
+{
+    name.strip_suffix('.').unwrap_or(name)
+}
