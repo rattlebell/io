@@ -17,27 +17,27 @@ from text.TextBytes use bytes
 abbrev pub seconds : ℕ → time-Duration
 seconds count = record { secs = count; nanos = 0 }
 
-abbrev pub deadlines : config-Deadlines
-deadlines = record { connect = seconds 10; call = seconds 30; silence = seconds 30 }
+abbrev pub default_deadlines : config-Deadlines
+default_deadlines = record { connect = seconds 10; call = seconds 30; silence = seconds 30 }
 
 abbrev pub mebibytes : ℕ → ℕ
 mebibytes count = count * 1024 * 1024
 
-abbrev pub limits : config-ResponseLimits
-limits = record { message = mebibytes 16; result = mebibytes 64 }
+abbrev pub default_limits : config-ResponseLimits
+default_limits = record { message = mebibytes 16; result = mebibytes 64 }
 
-abbrev pub mode : config-TlsMode
-mode = Prefer
+abbrev pub default_mode : config-TlsMode
+default_mode = Prefer
 
-abbrev pub roots : config-RootsSource
-roots = System
+abbrev pub default_roots : config-RootsSource
+default_roots = System
 
 -- One server and one login, and the default for the rest.
 abbrev pub fresh : (host user : List ℕ) → config-Config
 fresh host user = record {
     host = host; address = none; port = 5432; user = user; password = none; database = none; parameters = [];
-    tls_mode = mode; roots = roots; is_clear_text_password_allowed = false; deadlines = deadlines;
-    limits = limits; cached_statements = 100;
+    tls_mode = default_mode; roots = default_roots; is_clear_text_password_allowed = false;
+    deadlines = default_deadlines; limits = default_limits; cached_statements = 100;
   }
 
 abbrev pub first_way : config-TlsMode → config-Way

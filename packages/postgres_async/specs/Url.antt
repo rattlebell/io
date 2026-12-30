@@ -13,7 +13,7 @@ from Rattle.core.specs.Text.Str use in_lowercase, is_utf8
 from Rattle.core.specs.Traits.Cmp use text_eq
 from Rattle.core.types use time-Duration
 pub from Rattle.rattlebell__postgres.specs use lent
-from Rattle.rattlebell__postgres_async.specs.Config use fresh, mode, seconds
+from Rattle.rattlebell__postgres_async.specs.Config use default_mode, fresh, seconds
 from Rattle.rattlebell__postgres_async.specs.Texts use has_sign
 from Rattle.rattlebell__postgres_async.types use
     Allow, Disable, File, Host, NoUser, Parameter, Prefer, Require, Scheme, Syntax, System, Value, config-Config,
@@ -303,7 +303,7 @@ with_pairs offset (pair ∷ later) reading =
 
 -- The store of the machine is for a certificate that is checked, so it stands beside no weaker mode.
 abbrev pub mode_with : (system_roots : Option ℕ) (mode : Option config-TlsMode) → Result config-TlsMode error-UrlError
-mode_with none none = Ok mode
+mode_with none none = Ok default_mode
 mode_with none (some named) = Ok named
 mode_with (some _) none = Ok Require
 mode_with (some _) (some Require) = Ok Require

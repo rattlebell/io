@@ -22,10 +22,11 @@ impl Config {
     /// Reads a URL such as `postgresql://app:secret@db.example:5432/shop?sslmode=require`. The scheme may be `postgres`
     /// too. A sign that has a meaning in a URL, such as `@` or `/` in a password, stands as a percent escape.
     ///
-    /// These parameters are taken behind the `?`, and each one replaces what stands before it: `host`, `hostaddr`,
-    /// `port`, `dbname`, `user`, `password`, `connect_timeout` in seconds (0 for ever), `application_name`, `options`,
-    /// `sslmode`, `ssl=true` for `sslmode=require`, `sslrootcert` with a path or `system`, and `channel_binding` with
-    /// `disable` or `prefer`, since this package binds no channel. Any other is an error, as in libpq.
+    /// These parameters are taken behind the `?`: `host`, `hostaddr`, `port`, `dbname`, `user`, `password`,
+    /// `connect_timeout` in seconds (0 for ever), `application_name`, `options`, `sslmode`, `ssl=true` for
+    /// `sslmode=require`, `sslrootcert` with a path or `system`, and `channel_binding` with `disable` or `prefer`, since
+    /// this package binds no channel. Any other is an error, as in libpq. Each one replaces what stands before it, but
+    /// for `application_name` and `options`, which are all sent in their order.
     ///
     /// A number is digits alone, and a port is 1 to 65535.
     ///
@@ -97,6 +98,7 @@ impl Reading {
         requires { specs.url.IsPlacedPart usize_bits start (specs.url.authority_shown parsed.now) }
         ensures { result ≡ specs.url.with_authority start parsed.now.authority self }
     {
+        // An authority always has a host, if an empty one, so without a host there is no login and no port either.
         let Some(host) = parsed.host_str() else { return Ok(self) };
         let mut offset = start;
         if let Some(user_info) = parsed.user_info() {
@@ -180,7 +182,8 @@ impl Reading {
         self.read_parameter(Piece::read(name, offset)?, value)
     }
 
-    /// Takes the parameter `name`, which replaces what stands before it.
+    /// Takes the parameter `name`. It replaces what stands before it, but for a setting of the session, which joins
+    /// those before it.
     #[total]
     fn read_parameter(mut self, name: Piece, value: Piece) -> Result<Reading, UrlError>
         ensures { result ≡ specs.url.with_parameter name value self }

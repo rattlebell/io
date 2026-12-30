@@ -7,6 +7,7 @@
 pub(crate) fn has_sign(text: &str, sign: u8) -> bool
     ensures { result ≡ specs.texts.has_sign sign text.now }
 {
-    // Over the bytes, which the contract speaks of. `contains` states where a character begins.
+    // Not `contains`, whose contract speaks of the places where a character begins, so it does not say this of the
+    // bytes.
     text.as_bytes().iter().any(|byte| *byte == sign)
 }
