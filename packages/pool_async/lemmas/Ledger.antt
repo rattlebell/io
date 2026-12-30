@@ -592,7 +592,7 @@ mod _ {W C : Type 0} where
         (Perm.trans (Perm.append_left over shared)
           (Perm.trans given_first (Perm.append_left given (Perm.append_right kept (Perm.symm closed)))))
 
-  -- None of the ends that are left has come, so whoever sleeps until the next one sleeps.
+  -- None of the ends that are left has come, so whoever sleeps until the next one does not wake at once.
   pub none_ended : (now : ℕ) (ledger : ledger-Ledger W C)
       → now < never → now < earliest ledger.limits (settled now ledger).1.idle
   none_ended now ledger early =
