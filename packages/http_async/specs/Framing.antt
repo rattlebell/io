@@ -5,7 +5,7 @@ from Prim.Native.Nat use ℕ
 from Rattle.core.specs.Sequences.Slice.Nested use flattened
 from Rattle.core.specs.Text.Str use is_utf8
 from Rattle.core.specs.Traits.Iterator.Drained use kept
-from Rattle.rattlebell__http_async.specs.Message use values_of
+from Rattle.rattlebell__http_async.specs.Message use and_then, in_ok, values_of
 from Rattle.rattlebell__http_async.specs.Syntax use has_item, is_empty, list_items, number, same_name
 from Rattle.rattlebell__http_async.types use
     BodyTooLarge, Chunked, ContentLength, Expectation, Http10, Http11, LengthBesideCoding, Sized, TransferCoding,
@@ -45,10 +45,8 @@ abbrev pub codings_checked : (codings : List (List ℕ)) → Result ⊤ protocol
 codings_checked [] = Err TransferCoding
 codings_checked (coding ∷ []) = cond (is_chunked coding) (Ok tt) (Err TransferCoding)
 codings_checked (coding ∷ next ∷ rest) =
-    cond (is_doubtful coding) (Err TransferCoding) (elim (codings_checked (next ∷ rest)) [
-      | Ok _ ↦ Err UnknownTransferCoding
-      | Err fault ↦ Err fault
-    ])
+    cond (is_doubtful coding) (Err TransferCoding)
+      (and_then (codings_checked (next ∷ rest)) λ _. Err UnknownTransferCoding)
 
 -- Of the values of `Content-Length`. Several are refused, also equal ones.
 abbrev pub declared_length : (most : ℕ) (values : List (List ℕ)) → Result ℕ protocol-fault-Fault
@@ -65,10 +63,9 @@ abbrev pub body_length : (most : ℕ) (http11 : Bool) → message-headers-Header
 body_length most http11 headers =
     let lengths = values_of headers (bytes "content-length") in
     let codings = values_of headers (bytes "transfer-encoding") in
-    cond (is_empty codings)
-      (elim (declared_length most lengths) [ Ok length ↦ Ok (Sized length) | Err fault ↦ Err fault ])
+    cond (is_empty codings) (in_ok Sized (declared_length most lengths))
       (cond (not http11) (Err TransferCoding) (cond (not (is_empty lengths)) (Err LengthBesideCoding)
-        (elim (codings_checked (items_among codings)) [ Ok _ ↦ Ok Chunked | Err fault ↦ Err fault ])))
+        (in_ok (λ _. Chunked) (codings_checked (items_among codings)))))
 
 abbrev pub has_body : protocol-framing-BodyLength → Bool
 has_body (Sized length) = not (eqb length 0)
@@ -96,18 +93,13 @@ abbrev pub head_of : (most : ℕ) → message-request-Request ⊤ → Result pro
 head_of most request =
     let headers = request.headers in
     let http11 = is_http11 request.version in
-    elim (body_length most http11 headers) [
-      | Err fault ↦ Err fault
-      | Ok body ↦ elim (expectation headers) [
-        | Err fault ↦ Err fault
-        | Ok waits ↦ Ok (record {
-            request = request;
-            body = body;
-            keeps_alive = not (connection_says headers (bytes "close"))
-              && (http11 || connection_says headers (bytes "keep-alive"));
-            expects_continue = waits && http11 && has_body body;
-            upgrades = cond (http11 && not (has_body body) && connection_says headers (bytes "upgrade"))
-              (offers headers) []
-          })
-      ]
-    ]
+    and_then (body_length most http11 headers) λ body.
+      in_ok (λ waits. record {
+        request = request;
+        body = body;
+        keeps_alive = not (connection_says headers (bytes "close"))
+          && (http11 || connection_says headers (bytes "keep-alive"));
+        expects_continue = waits && http11 && has_body body;
+        upgrades = cond (http11 && not (has_body body) && connection_says headers (bytes "upgrade"))
+          (offers headers) []
+      }) (expectation headers)

@@ -46,31 +46,27 @@ IsBelow most (refuses _ _) = ⊤
 abbrev AreBelow : (most : ℕ) → EventRead → Type 0
 AreBelow most read = IsBelow most read × IsBelow most (by_one read)
 
+shorter : (state next : protocol-decoder-State) (text rest : List ℕ) → 1 + length rest ≤ length text
+    → rank next rest < rank state text
+shorter state next text rest less = omega only (less, spare_small next)
+
 below_by : (state : protocol-decoder-State) (text : List ℕ) {Fits : Type 0} {NextFits : protocol-decoder-State → Type 0}
     {most : protocol-decoder-State → ℕ} {IsGood : protocol-decoder-Event → protocol-decoder-State → Type 0}
     (read : EventRead) → Sound Fits event_size text NextFits most IsGood read → AreBelow (rank state text) read
-below_by state text read sound = by_read read sound
-  where
-  shorter : (next : protocol-decoder-State) (rest : List ℕ) → 1 + length rest ≤ length text
-      → rank next rest < rank state text
-  shorter next rest less = omega only (less, spare_small next)
-
-  by_read : {Fits : Type 0} {NextFits : protocol-decoder-State → Type 0} {most : protocol-decoder-State → ℕ}
-      {IsGood : protocol-decoder-Event → protocol-decoder-State → Type 0}
-      (read : EventRead) → Sound Fits event_size text NextFits most IsGood read → AreBelow (rank state text) read
-  by_read (waits _ _) _ = (tt, tt)
-  by_read (gives (protocol-decoder-Event.Data (x ∷ piece)) next rest) (left, _) =
-      let less = leaves_shorter left in
-      (shorter next rest (omega only less),
-        shorter (with_more (length piece) next) (piece ++ rest) (omega only (less, length-append piece rest)))
-  by_read (gives (protocol-decoder-Event.Data []) next rest) (left, _) =
-      let less = shorter next rest (leaves_shorter left) in (less, less)
-  by_read (gives NeedMore next rest) (left, _) = let less = shorter next rest (leaves_shorter left) in (less, less)
-  by_read (gives (protocol-decoder-Event.Head _) next rest) (left, _) =
-      let less = shorter next rest (leaves_shorter left) in (less, less)
-  by_read (gives (protocol-decoder-Event.End _) next rest) (left, _) =
-      let less = shorter next rest (leaves_shorter left) in (less, less)
-  by_read (refuses _ _) _ = (tt, tt)
+below_by state text (waits _ _) _ = (tt, tt)
+below_by state text (gives (protocol-decoder-Event.Data (x ∷ piece)) next rest) (left, _) =
+    let less = leaves_shorter left in
+    (shorter state next text rest (omega only less),
+      shorter state (with_more (length piece) next) text (piece ++ rest) (omega only (less, length-append piece rest)))
+below_by state text (gives (protocol-decoder-Event.Data []) next rest) (left, _) =
+    let less = shorter state next text rest (leaves_shorter left) in (less, less)
+below_by state text (gives NeedMore next rest) (left, _) =
+    let less = shorter state next text rest (leaves_shorter left) in (less, less)
+below_by state text (gives (protocol-decoder-Event.Head _) next rest) (left, _) =
+    let less = shorter state next text rest (leaves_shorter left) in (less, less)
+below_by state text (gives (protocol-decoder-Event.End _) next rest) (left, _) =
+    let less = shorter state next text rest (leaves_shorter left) in (less, less)
+below_by state text (refuses _ _) _ = (tt, tt)
 
 -- What a decoder told, and what it holds then.
 abbrev Out : Type 0

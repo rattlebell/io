@@ -13,12 +13,11 @@ from Rattle.rattlebell__http_async.specs.Lemmas.Lists use
     all_ascii, all_where_none_fails, none_fails_where_all, place_joined, place_moved, place_within
 from Rattle.rattlebell__http_async.specs.Lemmas.Reading use Sound, grown, leaves_all, leaves_shorter
 from Rattle.rattlebell__http_async.specs.Lines use
-    at_colon, at_line_feed, before_return, header_text, is_framing_name, is_line_feed, line_of, sent_pairs, with_line,
-    with_lines
+    at_colon, at_line_feed, before_return, header_text, is_framing_name, line_of, sent_pairs, with_line, with_lines
 from Rattle.rattlebell__http_async.specs.Message use AreFields, followed_by, is_field, no_headers, pairs_of
 from Rattle.rattlebell__http_async.specs.Reading use Read, gives, refuses, waits
 from Rattle.rattlebell__http_async.specs.Syntax use
-    cut_at, is_byte, is_token, is_token_byte, is_value_byte, token_fault, trimmed
+    cut_at, is_byte, is_token, is_token_byte, is_value_byte, place_of, token_fault, trimmed
 from Rattle.rattlebell__http_async.types use
     BareLineFeed, message-headers-Field, message-headers-Headers, protocol-fault-Fault
 from RattleGenerated.Prelude use Ok, ⊤
@@ -28,31 +27,31 @@ from native.List use
     drop, drop-append_of_le, drop-drop, drop_left, get_elem?, get_elem?-eq-get_or, get_or-drop, get_or-take, length,
     length-append, length-drop, length-take_of_le, lengths, take, take-append-drop, take-append_of_le, take-take,
     take_left
-from std.Bool use Bool, cond, false, not, true
+from std.Bool use cond, false, not, true
 from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- The first line of a text
 
-not_cut : (test : ℕ → Bool) (text : List ℕ) → cut_at test text ≡ none → place_from 0 text test ≡ none
-not_cut test text is = by_place (place_from 0 text test) refl
+not_cut : (sought : ℕ) (text : List ℕ) → cut_at sought text ≡ none → place_of sought text ≡ none
+not_cut sought text is = by_place (place_of sought text) refl
   where
-  by_place : (place : Option ℕ) → place_from 0 text test ≡ place → place_from 0 text test ≡ none
+  by_place : (place : Option ℕ) → place_of sought text ≡ place → place_of sought text ≡ none
   by_place none found = found
   by_place (some place) found = absurd (grind only (is, found))
 
 -- A search that starts behind a front without a line feed finds the first one of the text.
 pub line_feed_searched : (front : ℕ) (text : List ℕ) → front ≤ length text
     → at_line_feed (take front text) ≡ none
-    → place_from 0 text is_line_feed
-      ≡ elim (place_from 0 (drop front text) is_line_feed) [ some place ↦ some (front + place) | none ↦ none ]
+    → place_of 0x0a text
+      ≡ elim (place_of 0x0a (drop front text)) [ some place ↦ some (front + place) | none ↦ none ]
 line_feed_searched front text within is =
-    let joined = place_joined is_line_feed 0 (take front text) (drop front text) in
+    let joined = place_joined (is_byte 0x0a) 0 (take front text) (drop front text) in
     let size : 0 + length (take front text) ≡ front + 0 = grind (length-take_of_le front text within) in
-    ap (λ text. place_from 0 text is_line_feed) (sym (take-append-drop front text)) ∙ joined
-      ∙ grind only (not_cut is_line_feed (take front text) is, size)
-      ∙ place_moved is_line_feed front 0 (drop front text)
+    ap (λ text. place_of 0x0a text) (sym (take-append-drop front text)) ∙ joined
+      ∙ grind only (not_cut 0x0a (take front text) is, size)
+      ∙ place_moved (is_byte 0x0a) front 0 (drop front text)
 
 -- A line that stands in the bytes from `start` to `end`, where `last` is its last byte.
 pub returned_at : (bytes : List ℕ) (start end last : ℕ) → start < end → end ≤ length bytes
@@ -78,13 +77,13 @@ IsSoundLine most text = Sound ⊤ (λ _. 1) text (λ _. ⊤) (λ _. most + 1) (�
 
 pub line_sound : (most : ℕ) (too_long : protocol-fault-Fault) (text : List ℕ)
     → IsSoundLine most text (line_of most too_long text)
-line_sound most too_long text = by_place (place_from 0 text is_line_feed) refl
+line_sound most too_long text = by_place (place_of 0x0a text) refl
   where
   becomes : (read : Read ⊤ (List ℕ)) → line_of most too_long text ≡ read → IsSoundLine most text read
       → IsSoundLine most text (line_of most too_long text)
   becomes read is sound = subst (IsSoundLine most text) (sym is) sound
 
-  by_place : (place : Option ℕ) → place_from 0 text is_line_feed ≡ place
+  by_place : (place : Option ℕ) → place_of 0x0a text ≡ place
       → IsSoundLine most text (line_of most too_long text)
   by_place none found = by_bool (leb (length text) (most + 1))
       (λ fits. becomes (waits tt text) (grind only (found, fits)) (leaves_all text, λ _. (tt, grind only fits)))
@@ -94,7 +93,7 @@ line_sound most too_long text = by_place (place_from 0 text is_line_feed) refl
       (λ long. becomes (refuses too_long text) (grind only (found, long)) (leaves_all text))
     where
     within : place < 0 + length text
-    within = (place_within is_line_feed 0 text place found).1
+    within = (place_within (is_byte 0x0a) 0 text place found).1
 
     by_line : leb (length (take place text)) (most + 1) ≡ true
         → (kept : Option (List ℕ)) → before_return (take place text) ≡ kept
@@ -115,30 +114,30 @@ line_given {most} {too_long} text line rest is =
 
 pub line_grows : (most : ℕ) (too_long : protocol-fault-Fault) (text more : List ℕ)
     → line_of most too_long (text ++ more) ≡ grown (λ _. line_of most too_long) more (line_of most too_long text)
-line_grows most too_long text more = by_place (place_from 0 text is_line_feed) refl
+line_grows most too_long text more = by_place (place_of 0x0a text) refl
   where
-  joined : place_from 0 (text ++ more) is_line_feed
-      ≡ elim (place_from 0 text is_line_feed) [
+  joined : place_of 0x0a (text ++ more)
+      ≡ elim (place_of 0x0a text) [
         | some place ↦ some place
-        | none ↦ place_from (0 + length text) more is_line_feed
+        | none ↦ place_from (0 + length text) more (is_byte 0x0a)
       ]
-  joined = place_joined is_line_feed 0 text more
+  joined = place_joined (is_byte 0x0a) 0 text more
 
-  by_place : (place : Option ℕ) → place_from 0 text is_line_feed ≡ place
+  by_place : (place : Option ℕ) → place_of 0x0a text ≡ place
       → line_of most too_long (text ++ more) ≡ grown (λ _. line_of most too_long) more (line_of most too_long text)
   by_place none found = by_bool (leb (length text) (most + 1))
       (λ fits. grind only (found, fits))
-      (λ long. by_more long (place_from (0 + length text) more is_line_feed) refl)
+      (λ long. by_more long (place_from (0 + length text) more (is_byte 0x0a)) refl)
     where
     by_more : leb (length text) (most + 1) ≡ false
-        → (place : Option ℕ) → place_from (0 + length text) more is_line_feed ≡ place
+        → (place : Option ℕ) → place_from (0 + length text) more (is_byte 0x0a) ≡ place
         → line_of most too_long (text ++ more) ≡ grown (λ _. line_of most too_long) more (line_of most too_long text)
     by_more long none found' = grind (found, long, joined, found', length-append text more)
     by_more long (some place) found' =
-        let (behind, within) = place_within is_line_feed (0 + length text) more place found' in
+        let (behind, within) = place_within (is_byte 0x0a) (0 + length text) more place found' in
         grind (found, long, joined, found', behind, within, lengths)
   by_place (some place) found =
-      let within = (place_within is_line_feed 0 text place found).1 in
+      let within = (place_within (is_byte 0x0a) 0 text place found).1 in
       let line = take-append_of_le place text more (omega only within) in
       let rest = drop-append_of_le (place + 1) text more (omega only within) in
       let same : at_line_feed (text ++ more) ≡ some (take place text, drop (place + 1) text ++ more) =

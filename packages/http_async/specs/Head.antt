@@ -5,7 +5,7 @@ from Rattle.core.specs.Text.Str use is_utf8
 from Rattle.core.specs.Traits.Cmp use text_eq
 from Rattle.rattlebell__http_async.specs.Framing use head_of
 from Rattle.rattlebell__http_async.specs.Lines use line_of
-from Rattle.rattlebell__http_async.specs.Message use method_of
+from Rattle.rattlebell__http_async.specs.Message use and_then, in_ok, method_of
 from Rattle.rattlebell__http_async.specs.Reading use Read, after_read, gives, refuses
 from Rattle.rattlebell__http_async.specs.Section use new_section, read_section
 from Rattle.rattlebell__http_async.specs.Syntax use cut_at, is_byte, is_digit, is_empty
@@ -42,21 +42,20 @@ abbrev pub request_line_of_parts : (method target version : List ℕ)
     → Result protocol-head-RequestLine protocol-fault-Fault
 request_line_of_parts method target version = elim (method_of method) [
   | Err _ ↦ Err protocol-fault-Fault.RequestLine
-  | Ok method ↦ elim (version_of version) [
-    | Err fault ↦ Err fault
-    | Ok version ↦ elim (target_of method target) [
-      | Err fault ↦ Err fault
-      | Ok (target, authority) ↦
-          Ok (record { method = method; target = target; authority = authority; version = version })
-      ]
-    ]
+  | Ok method ↦ and_then (version_of version) λ version.
+      in_ok (λ (target, authority). record {
+        method = method;
+        target = target;
+        authority = authority;
+        version = version
+      }) (target_of method target)
 ]
 
 -- One space stands between two parts, and none within one.
 abbrev pub request_line_of : (line : List ℕ) → Result protocol-head-RequestLine protocol-fault-Fault
-request_line_of line = elim (cut_at (is_byte 0x20) line) [
+request_line_of line = elim (cut_at 0x20 line) [
   | none ↦ Err protocol-fault-Fault.RequestLine
-  | some (method, rest) ↦ elim (cut_at (is_byte 0x20) rest) [
+  | some (method, rest) ↦ elim (cut_at 0x20 rest) [
     | none ↦ Err protocol-fault-Fault.RequestLine
     | some (target, version) ↦ cond (is_utf8 method && is_utf8 target) (request_line_of_parts method target version)
         (Err protocol-fault-Fault.RequestLine)
@@ -67,9 +66,8 @@ request_line_of line = elim (cut_at (is_byte 0x20) line) [
 
 abbrev pub joined_head : protocol-limits-Limits → protocol-head-RequestLine → message-headers-Headers
     → Result protocol-framing-Head protocol-fault-Fault
-joined_head limits line headers = elim (authority_of line.version headers line.authority) [
-  | Err fault ↦ Err fault
-  | Ok authority ↦ head_of limits.body (record {
+joined_head limits line headers = and_then (authority_of line.version headers line.authority) λ authority.
+    head_of limits.body (record {
       method = line.method;
       target = line.target;
       authority = authority;
@@ -77,7 +75,6 @@ joined_head limits line headers = elim (authority_of line.version headers line.a
       headers = headers;
       body = tt
     })
-]
 
 abbrev pub HeadRead : Type 0
 HeadRead = Read protocol-head-PartialHead protocol-framing-Head
