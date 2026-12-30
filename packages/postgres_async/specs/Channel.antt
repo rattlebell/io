@@ -4,13 +4,12 @@
 from Prim.Native.Nat use ℕ
 from Rattle.alloc.specs.Lists use concat
 from Rattle.rattlebell__postgres.specs use has_zero
-from Rattle.rattlebell__postgres_async.specs.Texts use with_first
 from Rattle.rattlebell__postgres_async.types use Empty, TooLong, ZeroByte, channel-Channel, error-ChannelError
 from Rattle.std.specs.Fmt use is_ok
 from RattleGenerated.Prelude use Err, Ok, Result, cond, eqb, leb, length
 from std.Bool use Bool, false, not
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use Option, none, some
+from std.Option use Option, map, none, some
 from text.TextBytes use bytes
 
 -- The most bytes of an identifier, `NAMEDATALEN` less one.
@@ -40,6 +39,9 @@ quoted name = quote ∷ doubled name ++ [ quote ]
 
 abbrev pub listen : (name : List ℕ) → List ℕ
 listen name = bytes "LISTEN " ++ quoted name
+
+abbrev pub with_first : (byte : ℕ) → Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ)
+with_first byte = map λ (name, rest). (byte ∷ name, rest)
 
 abbrev mutual
   -- The name behind an opening quote, and what follows the quote that ends it. Two quotes are one of the name.
