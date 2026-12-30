@@ -1,0 +1,13 @@
+-- Why the kernel fills no slice, after getrandom(2) and errno(3) of Linux.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.rattlebell__secure_random.specs.Answer use interrupted
+from Rattle.rattlebell__secure_random.types use Failed, NothingWritten, error-SourceError
+from RattleGenerated.Prelude use pos, ⊤, ◌≢◌
+from RattleIntegers.Integer use ℤ, negsuc
+
+-- An error number that Linux can answer, 1 to 4095, but never `EINTR`, or a call that wrote nothing.
+abbrev pub IsFault : error-SourceError → Type 0
+IsFault (Failed (pos error)) = (0 < error) × (error < 4096) × (error ≢ interrupted)
+IsFault (Failed (negsuc _)) = ⊥
+IsFault NothingWritten = ⊤

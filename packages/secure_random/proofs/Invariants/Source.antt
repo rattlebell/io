@@ -1,0 +1,10 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Source ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rattlebell__secure_random.crate.given use source-fill-given
+from RattleGenerated.Prelude use length, ◌≤◌
+
+abbrev pub source-fill {𝓁} : source-fill-given {𝓁, _}
+source-fill = record {
+  loop-filled = λ now. now.filled ≤ length now.bytes.old;
+}

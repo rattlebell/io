@@ -1,0 +1,6 @@
+-- What each loop keeps, one file for each module of `src/` that has any.
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+pub mod Source
+pub from Source use *

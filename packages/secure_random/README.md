@@ -9,7 +9,8 @@ secrecy, such as a simulation, a test, or a game: it gives the same numbers agai
 call, and is predictable by design, so it is never fit for a secret. This one gives no number twice on purpose, so a run
 with it cannot be repeated.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
+`bytes_written` is total. The other functions are partial, so a `#[total]` caller cannot call them. "What is proven"
+below says what the contracts state.
 
 ## Example
 
@@ -53,6 +54,25 @@ The errors, with `Display` and the lawful `Eq`, `Ord`, and `Hash`:
 - `RangeError`: `Empty { start, end }` and `Reversed { low, high }`. It is the type of `@rattlebell/rand`, the one thing
   this package takes from there: no number comes from its generator.
 - `TokenError`: `NoStrength`, for 0 bits, and `Source(SourceError)`.
+
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- `bytes_written` is total: it never panics and always ends. A positive answer gives `Ok` of that count, and -4
+  (`EINTR`) gives `Ok(0)`. An answer of 0 gives `NothingWritten`. Any other negative answer gives `Failed` with the
+  number behind its sign, or with the largest `i32` where that number is larger, which no error number of Linux is.
+- `fill` and `array` never panic. Where one gives an `Err`, it is `NothingWritten`, or `Failed` with an error number
+  from 1 to 4095 other than 4 (`EINTR`). This rests on what `std` states of the system call: Linux answers with a count
+  no larger than the slice or with an error number from 1 to 4095.
+
+Not proven:
+
+- That `fill` and `array` end. They ask again for as long as each call is interrupted.
+- That after an `Ok` each byte is one the kernel wrote. No contract states it yet; the tests check a slice of 100,000
+  bytes for a part left out.
+- That the bytes are random. No contract can state that, so it stays the word of the kernel.
+- Anything of `draw`, `base64url_token`, `hex_token`, and `Uniform`, which state no contract yet.
 
 ## How strong a token has to be
 

@@ -1,0 +1,5 @@
+-- What the contracts of this package say. The contracts of a module of `src/` cite the module here of the same name.
+pub mod Answer
+pub use Rattle.rattlebell__secure_random.specs.Answer as answer
+pub mod Source
+pub use Rattle.rattlebell__secure_random.specs.Source as source

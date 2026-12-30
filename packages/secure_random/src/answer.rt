@@ -9,7 +9,10 @@ const INTERRUPTED: isize = -4;
 ///
 /// A negated error number is `SourceError::Failed`, and an answer of 0 is `SourceError::NothingWritten`.
 // Public, since the tests are another crate and no kernel gives an interruption or a failure on demand.
-pub fn bytes_written(answer: isize) -> Result<usize, SourceError> {
+#[total]
+pub fn bytes_written(answer: isize) -> Result<usize, SourceError>
+    ensures { result ≡ specs.answer.meaning answer }
+{
     match answer {
         INTERRUPTED => Ok(0),
         // `fill` never asks for no bytes, so 0 is no progress, and counting it would leave `fill` in a loop.
