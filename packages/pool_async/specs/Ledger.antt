@@ -51,6 +51,10 @@ mod _ {C : Type 0} where
   abbrev pub offers : (free : ℕ) → List (ledger-Idle C) → List (Option (ledger-Aged C))
   offers free idle = map (λ it. some it.aged) (reverse idle) ++ replicate free none
 
+  -- The idle connections that stay where so many wait: those that came back last go first.
+  abbrev pub still_idle : (waiting : ℕ) → List (ledger-Idle C) → List (ledger-Idle C)
+  still_idle waiting idle = take (length idle - waiting) idle
+
 -- The place a ticket stands for: a lower number came first.
 abbrev pub number : ledger-Ticket → ℕ
 number ticket = ticket.field-0
@@ -95,14 +99,17 @@ mod _ {W C : Type 0} where
       (connections (ended ledger.limits now ledger.idle),
         record ledger { idle = alive ledger.limits now ledger.idle })
 
+  abbrev pub free_places : ledger-Ledger W C → ℕ
+  free_places ledger = ledger.limits.connections - ledger.taken
+
   -- The line is served from its front, for as long as there is an offer.
   abbrev pub served : ledger-Ledger W C → List (W × Option (ledger-Aged C)) × ledger-Ledger W C
   served ledger =
-      let free = ledger.limits.connections - ledger.taken in
+      let free = free_places ledger in
       (zip (waiters ledger.line) (offers free ledger.idle),
         record ledger {
           taken = ledger.taken + (min (length ledger.line) (length ledger.idle + free) - length ledger.idle);
-          idle = take (length ledger.idle - length ledger.line) ledger.idle;
+          idle = still_idle (length ledger.line) ledger.idle;
           line = drop (length ledger.idle + free) ledger.line;
         })
 
@@ -162,6 +169,9 @@ mod _ {W C : Type 0} where
         (cond (ltb 0 ledger.unplaced) (record ledger { unplaced = ledger.unplaced - 1 })
           (cond (is_any_lent ledger) (record ledger { taken = ledger.taken - 1 }) ledger))
 
+  abbrev pub closed : (now : ℕ) → ledger-Ledger W C → ledger-Moves W C × ledger-Ledger W C
+  closed now ledger = settled now (record ledger { is_closed = true })
+
   -- Each idle connection holds a place, and no more places are taken than there are.
   abbrev pub IsWithinLimit : ledger-Ledger W C → Type 0
   IsWithinLimit ledger = (length ledger.idle ≤ ledger.taken) × (ledger.taken ≤ ledger.limits.connections)
@@ -171,10 +181,10 @@ mod _ {W C : Type 0} where
   IsInOrder ledger = AreInOrder 0 ledger.line ledger.next_ticket
 
   -- The connections that the grants hand over.
-  abbrev pub lent : List (W × Option (ledger-Aged C)) → List C
-  lent [] = []
-  lent ((_, some aged) ∷ grants) = aged.connection ∷ lent grants
-  lent ((_, none) ∷ grants) = lent grants
+  abbrev pub handed_over : List (W × Option (ledger-Aged C)) → List C
+  handed_over [] = []
+  handed_over ((_, some aged) ∷ grants) = aged.connection ∷ handed_over grants
+  handed_over ((_, none) ∷ grants) = handed_over grants
 
   -- Nobody waits while a connection lies idle or a place is free, and no more connections lie idle than may.
   abbrev pub IsServed : ledger-Ledger W C → Type 0
@@ -195,5 +205,4 @@ pub data Reached (W C : Type 0) : ledger-Ledger W C → Type 0 where
       → Reached W C ledger → Reached W C (given_back aged is_good now ledger).1
   by_free_place : (now : ℕ) {ledger : ledger-Ledger W C} → Reached W C ledger → Reached W C (freed now ledger).1
   by_settle : (now : ℕ) {ledger : ledger-Ledger W C} → Reached W C ledger → Reached W C (settled now ledger).1
-  by_close : (now : ℕ) {ledger : ledger-Ledger W C} → Reached W C ledger
-      → Reached W C (settled now (record ledger { is_closed = true })).1
+  by_close : (now : ℕ) {ledger : ledger-Ledger W C} → Reached W C ledger → Reached W C (closed now ledger).1

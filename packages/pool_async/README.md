@@ -176,7 +176,7 @@ Five say what one `Ledger::settle` does, in which every call that changes a ledg
   (`none_lost`).
 - **What ended goes to nobody.** A connection past its life or its idle time has to be closed and is never granted
   (`ended_are_closed`), and every connection that still lies idle ends later than now, for a now before
-  `Duration::MAX` (`none_over`).
+  `Duration::MAX` (`none_ended`).
 - **Each place is owed once.** One more place is lent for each grant and for each connection to close, and for nothing
   else (`places_owed`).
 

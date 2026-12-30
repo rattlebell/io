@@ -10,8 +10,8 @@ from Rattle.core.specs.Sequences.Search use IsOrdered
 from Rattle.core.specs.Traits.Cmp use nat_cmp
 from Rattle.rattlebell__pool_async.specs.Ledger use
     AreInOrder, IsWithinLimit, IsInOrder, IsServed, Reached, alive, by_close, by_free_place, by_give_back, by_join,
-    by_leave, by_opening, by_settle, connections, earliest, ended, has_ended, is_any_lent, left, lent, never, number,
-    offers, served, settled, waiter_with, waiters, with_unplaced, without
+    by_leave, by_opening, by_settle, connections, earliest, ended, free_places, handed_over, has_ended, is_any_lent,
+    left, never, number, offers, served, settled, still_idle, waiter_with, waiters, with_unplaced, without
 from Rattle.rattlebell__pool_async.types use
     ledger-Aged, ledger-Idle, ledger-Ledger, ledger-Moves, ledger-Ticket, limits-Limits
 from Rattle.std.specs.Collections.Deque use FindsOne
@@ -36,6 +36,15 @@ mod _ {A : Type 0} where
         ⊎ ((it : A) × (get_elem? list (length list - 1) ≡ some it))
   last_or_none [] = inl (refl, refl)
   last_or_none (it ∷ list) = inr (has_some (it ∷ list) (length (it ∷ list) - 1) omega)
+
+-- What holds of the one where a test holds, and of the other where it does not, holds of what it chooses.
+chosen : {T : Type 0} (P : T → Type 0) (test : Bool) {one other : T}
+    → (test ≡ true → P one) → (test ≡ false → P other) → P (cond test one other)
+chosen P true holds _ = holds refl
+chosen P false _ holds = holds refl
+
+either : {T : Type 0} (P : T → Type 0) (test : Bool) {one other : T} → P one → P other → P (cond test one other)
+either P test one other = chosen P test (λ _. one) (λ _. other)
 
 mod _ {W : Type 0} where
   from_less : (line : List (ledger-Ticket × W)) {least less next : ℕ} → less ≤ least
@@ -153,7 +162,7 @@ mod _ {W C : Type 0} where
         × (zip (waiters (first ∷ line)) (offers free idle)
           ≡ (first.1, some last.aged) ∷ zip (waiters line) (offers free front))
         × (drop (length idle + free) (first ∷ line) ≡ drop (length front + free) line)
-        × (take (length idle - suc (length line)) idle ≡ take (length front - length line) front)
+        × (still_idle (suc (length line)) idle ≡ still_idle (length line) front)
   given_idle free idle first line {last = last} found =
       let front = take (length idle - 1) idle in
       let below = at_bound idle (length idle - 1) found in
@@ -187,7 +196,7 @@ mod _ {W C : Type 0} where
           line = drop 1 ledger.line;
         }) in served ledger ≡ ((first.1, some last.aged) ∷ next.0, next.1)
   serves_idle ledger {first = first} {last = last} at_front at_back =
-      let free = ledger.limits.connections - ledger.taken in
+      let free = free_places ledger in
       let idle = ledger.idle in
       let line = drop 1 ledger.line in
       let front = take (length idle - 1) idle in
@@ -200,7 +209,7 @@ mod _ {W C : Type 0} where
       λ i. ((ap (λ it. zip (waiters it) (offers free idle)) split ∙ grants) i,
         record ledger {
           taken = count i;
-          idle = (ap (λ it. take (length idle - length it) idle) split ∙ kept) i;
+          idle = (ap (λ it. still_idle (length it) idle) split ∙ kept) i;
           line = (ap (drop (length idle + free)) split ∙ behind) i;
         })
 
@@ -209,37 +218,40 @@ mod _ {W C : Type 0} where
       → let next = served (record ledger { taken = ledger.taken + 1; idle = []; line = drop 1 ledger.line }) in
         served ledger ≡ ((first.1, none) ∷ next.0, next.1)
   serves_place ledger {first = first} at_front no_idle some_free =
-      let free = ledger.limits.connections - ledger.taken in
-      let left = ledger.limits.connections - (ledger.taken + 1) in
+      let free = free_places ledger in
+      let fewer = ledger.limits.connections - (ledger.taken + 1) in
       let line = drop 1 ledger.line in
       let split = drop_at ledger.line 0 at_front in
       let (grants, behind) = given_place free first line (omega only some_free) in
-      let same : free - 1 ≡ left = omega only some_free in
+      let same : free - 1 ≡ fewer = omega only some_free in
       let empty : length ledger.idle ≡ 0 = ap length no_idle in
       let all_free : length ledger.idle + free ≡ free = omega only empty in
       let count : ledger.taken + (min (length ledger.line) (length ledger.idle + free) - length ledger.idle)
-          ≡ ledger.taken + 1 + (min (length line) (0 + left) - 0) =
+          ≡ ledger.taken + 1 + (min (length line) (0 + fewer) - 0) =
         let longer : length ledger.line ≡ suc (length line) = ap length split in
         omega only (longer, empty, some_free) in
       λ i. ((ap₂ (λ it idle. zip (waiters it) (offers free idle)) split no_idle ∙ grants
             ∙ ap (λ it. (first.1, none) ∷ zip (waiters line) (offers {C = C} it [])) same) i,
         record ledger {
           taken = count i;
-          idle = (ap (λ idle. take (length idle - length ledger.line) idle) no_idle
+          idle = (ap (still_idle (length ledger.line)) no_idle
             ∙ take-nil (0 - length ledger.line) ∙ sym (take-nil (0 - length line))) i;
           line = (ap₂ drop all_free split ∙ behind ∙ ap (λ it. drop it line)
-            (let none_idle : free - 1 ≡ 0 + left = omega only some_free in none_idle)) i;
+            (let none_idle : free - 1 ≡ 0 + fewer = omega only some_free in none_idle)) i;
         })
 
-  -- What was granted so far and what the rest of the line gets are together what the whole line gets.
-  pub granted_so_far : (grants : List (W × Option (ledger-Aged C))) {grant : W × Option (ledger-Aged C)}
-      (now next after all : List (W × Option (ledger-Aged C)) × ledger-Ledger W C)
-      → now ≡ (grant ∷ next.0, next.1) → after ≡ next → grants ++ now.0 ≡ all.0 → now.1 ≡ all.1
-      → ((grants ++ [ grant ]) ++ after.0 ≡ all.0) × (after.1 ≡ all.1)
-  granted_so_far grants {grant = grant} now next after all turn same given left =
-      (ap (λ it. (grants ++ [ grant ]) ++ it.0) same ∙ append_assoc grants [ grant ] next.0
-          ∙ ap (λ it. grants ++ it.0) (sym turn) ∙ given,
-        ap (λ it. it.1) same ∙ ap (λ it. it.1) (sym turn) ∙ left)
+  -- One more grant, and what the rest of the line gets then, are together still what the whole line gets.
+  pub granted_so_far : {grants more : List (W × Option (ledger-Aged C))} {waiter : W}
+      {answer grant : Option (ledger-Aged C)} (before next after : ledger-Ledger W C)
+      {all : List (W × Option (ledger-Aged C)) × ledger-Ledger W C}
+      → (grants ++ (served before).0 ≡ all.0) × ((served before).1 ≡ all.1)
+      → more ≡ grants ++ [ (waiter, answer) ] → answer ≡ grant → after ≡ next
+      → served before ≡ ((waiter, grant) ∷ (served next).0, (served next).1)
+      → (more ++ (served after).0 ≡ all.0) × ((served after).1 ≡ all.1)
+  granted_so_far {grants = grants} {waiter = waiter} {grant = grant} _ next _ (given, rest) pushed is same turn =
+      (ap₂ (λ grants after. grants ++ (served after).0) (pushed ∙ ap (λ it. grants ++ [ (waiter, it) ]) is) same
+          ∙ append_assoc grants [ (waiter, grant) ] (served next).0 ∙ ap (λ it. grants ++ it.0) (sym turn) ∙ given,
+        ap (λ it. (served it).1) same ∙ ap (λ it. it.1) (sym turn) ∙ rest)
 
   zipped_with_none : (names : List W) → zip names (offers {C = C} 0 []) ≡ []
   unfolding replicate
@@ -251,7 +263,7 @@ mod _ {W C : Type 0} where
       → served ledger ≡ ([], ledger)
   serves_none ledger (inl nobody) =
       let empty : length ledger.line ≡ 0 = ap length nobody in
-      let free = ledger.limits.connections - ledger.taken in
+      let free = free_places ledger in
       let count : ledger.taken + (min (length ledger.line) (length ledger.idle + free) - length ledger.idle)
           ≡ ledger.taken = omega only empty in
       λ i. (ap (λ it. zip (waiters it) (offers free ledger.idle)) nobody i,
@@ -263,7 +275,7 @@ mod _ {W C : Type 0} where
         })
   serves_none ledger (inr (no_idle, full)) =
       let empty : length ledger.idle ≡ 0 = ap length no_idle in
-      let free = ledger.limits.connections - ledger.taken in
+      let free = free_places ledger in
       let none_free : free ≡ 0 = omega only full in
       let count : ledger.taken + (min (length ledger.line) (length ledger.idle + free) - length ledger.idle)
           ≡ ledger.taken = omega only (empty, none_free) in
@@ -271,7 +283,7 @@ mod _ {W C : Type 0} where
             ∙ zipped_with_none (waiters ledger.line)) i,
         record ledger {
           taken = count i;
-          idle = (ap (λ idle. take (length idle - length ledger.line) idle) no_idle
+          idle = (ap (still_idle (length ledger.line)) no_idle
             ∙ take-nil (0 - length ledger.line) ∙ sym no_idle) i;
           line = ap (λ it. drop it ledger.line)
             (let none_given : length ledger.idle + free ≡ 0 = omega only (empty, none_free) in none_given) i;
@@ -297,10 +309,10 @@ mod _ {A : Type 0} where
     some_stay : leb count (length list) ≡ true
         → Perm list (take count (reverse list) ++ take (length list - count) list)
     some_stay few =
-        let left = length list - count in
-        let front = take left list in
-        let back = drop left list in
-        let whole : front ++ back ≡ list = take-append-drop left list in
+        let most = length list - count in
+        let front = take most list in
+        let back = drop most list in
+        let whole : front ++ back ≡ list = take-append-drop most list in
         let size : length (reverse back) ≡ count = grind only (lengths, few, length-reverse back) in
         let taken : take count (reverse list) ≡ reverse back =
           ap (λ it. take count (reverse it)) (sym whole) ∙ ap (take count) (reverse-append front back)
@@ -313,11 +325,11 @@ mod _ {A : Type 0} where
     all_go : leb count (length list) ≡ false
         → Perm list (take count (reverse list) ++ take (length list - count) list)
     all_go many =
-        let none_left : length list - count ≡ 0 = grind only many in
+        let none_stays : length list - count ≡ 0 = grind only many in
         let taken : take count (reverse list) ≡ reverse list =
           take_of_length-le (reverse list) {i = count} (grind only (length-reverse list, many)) in
         subst (λ it. Perm list it)
-          (sym (append-nil (reverse list)) ∙ ap₂ (λ taken left. taken ++ take left list) (sym taken) (sym none_left))
+          (sym (append-nil (reverse list)) ∙ ap₂ (λ taken most. taken ++ take most list) (sym taken) (sym none_stays))
           (Perm.symm (reverse_perm list))
 
 mod _ {C : Type 0} where
@@ -382,85 +394,80 @@ mod _ {C : Type 0} where
       by_bool (has_ended limits now it) (λ is. grind only (is, rest)) (λ is. grind only (is, rest))
 
 mod _ {W C : Type 0} where
-  lent_places : (names : List W) (free : ℕ) → lent {C = C} (zip names (replicate free none)) ≡ []
+  none_handed_over : (names : List W) (free : ℕ) → handed_over {C = C} (zip names (replicate free none)) ≡ []
   unfolding replicate
-  lent_places [] _ = refl
-  lent_places (_ ∷ _) zero = refl
-  lent_places (_ ∷ names) (suc free) = lent_places names free
+  none_handed_over [] _ = refl
+  none_handed_over (_ ∷ _) zero = refl
+  none_handed_over (_ ∷ names) (suc free) = none_handed_over names free
 
-  lent_front : (names : List W) (free : ℕ) (ready : List (ledger-Idle C))
-      → lent (zip names (map (λ it. some it.aged) ready ++ replicate free none))
+  front_handed_over : (names : List W) (free : ℕ) (ready : List (ledger-Idle C))
+      → handed_over (zip names (map (λ it. some it.aged) ready ++ replicate free none))
         ≡ connections (take (length names) ready)
-  lent_front names free [] = lent_places names free ∙ ap connections (sym (take-nil (length names)))
-  lent_front [] free (_ ∷ _) = refl
-  lent_front (_ ∷ names) free (it ∷ ready) = ap (λ rest. it.aged.connection ∷ rest) (lent_front names free ready)
-
-  -- What holds of the one where a test holds, and of the other where it does not, holds of what it chooses.
-  chosen : {A : Type 0} (P : A × ledger-Ledger W C → Type 0) (test : Bool) {one other : A × ledger-Ledger W C}
-      → (test ≡ true → P one) → (test ≡ false → P other) → P (cond test one other)
-  chosen P true holds _ = holds refl
-  chosen P false _ holds = holds refl
-
-  either : {A : Type 0} (P : A × ledger-Ledger W C → Type 0) (test : Bool) {one other : A × ledger-Ledger W C}
-      → P one → P other → P (cond test one other)
-  either P test one other = chosen P test (λ _. one) (λ _. other)
+  front_handed_over names free [] = none_handed_over names free ∙ ap connections (sym (take-nil (length names)))
+  front_handed_over [] free (_ ∷ _) = refl
+  front_handed_over (_ ∷ names) free (it ∷ ready) =
+      ap (λ rest. it.aged.connection ∷ rest) (front_handed_over names free ready)
 
   -- What the front of the line gets are the connections that came back last.
-  lent_are : (names : List W) (free : ℕ) (idle : List (ledger-Idle C))
+  are_handed_over : (names : List W) (free : ℕ) (idle : List (ledger-Idle C))
       → Perm (connections idle)
-        (lent (zip names (offers free idle)) ++ connections (take (length idle - length names) idle))
-  lent_are names free idle =
+        (handed_over (zip names (offers free idle)) ++ connections (still_idle (length names) idle))
+  are_handed_over names free idle =
       let count = length names in
-      let left = take (length idle - count) idle in
+      let resting = still_idle count idle in
       subst (Perm (connections idle))
-        (map-append (λ (it : ledger-Idle C). it.aged.connection) (take count (reverse idle)) left
-          ∙ ap (λ it. it ++ connections left) (sym (lent_front names free (reverse idle))))
+        (map-append (λ (it : ledger-Idle C). it.aged.connection) (take count (reverse idle)) resting
+          ∙ ap (λ it. it ++ connections resting) (sym (front_handed_over names free (reverse idle))))
         (Perm.map (λ (it : ledger-Idle C). it.aged.connection) (taken_from_end count idle))
 
   settled_is_within_limit : (now : ℕ) (ledger : ledger-Ledger W C)
       → IsWithinLimit ledger → IsWithinLimit (settled now ledger).1
   settled_is_within_limit now ledger (idle_fits, taken_fits) =
       let ready = alive ledger.limits now ledger.idle in
-      let left = take (length ready - length ledger.line) ready in
-      let surplus = length left - ledger.limits.idle in
+      let resting = still_idle (length ledger.line) ready in
+      let surplus = length resting - ledger.limits.idle in
       let parts = counted_parts ledger.limits now ledger.idle in
       let taken = length-take (length ready - length ledger.line) ready in
-      let kept = length-drop surplus left in
-      either (λ it. IsWithinLimit it.1) ledger.is_closed (omega, taken_fits)
+      let kept = length-drop surplus resting in
+      either (λ (it : ledger-Moves W C × ledger-Ledger W C). IsWithinLimit it.1) ledger.is_closed (omega, taken_fits)
         (omega only (idle_fits, parts, taken, kept), omega only (idle_fits, taken_fits, parts))
 
   settled_in_order : (now : ℕ) (ledger : ledger-Ledger W C) → IsInOrder ledger → IsInOrder (settled now ledger).1
   settled_in_order now ledger order =
       let ready = alive ledger.limits now ledger.idle in
-      either (λ it. IsInOrder it.1) ledger.is_closed omega
-        (dropped_in_order (length ready + (ledger.limits.connections - ledger.taken)) ledger.line order)
+      either (λ (it : ledger-Moves W C × ledger-Ledger W C). IsInOrder it.1) ledger.is_closed omega
+        (dropped_in_order (length ready + free_places ledger) ledger.line order)
 
   -- Nobody waits while a connection lies idle or a place is free, whatever the ledger was before.
   settled_is_served : (now : ℕ) (ledger : ledger-Ledger W C) → IsServed (settled now ledger).1
   settled_is_served now ledger =
       let ready = alive ledger.limits now ledger.idle in
-      let free = ledger.limits.connections - ledger.taken in
-      let left = take (length ready - length ledger.line) ready in
-      let surplus = length left - ledger.limits.idle in
-      either (λ it. IsServed it.1) ledger.is_closed ((λ waits. absurd (waits refl)), omega)
+      let free = free_places ledger in
+      let resting = still_idle (length ledger.line) ready in
+      let surplus = length resting - ledger.limits.idle in
+      either (λ (it : ledger-Moves W C × ledger-Ledger W C). IsServed it.1) ledger.is_closed
+        ((λ waits. absurd (waits refl)), omega)
         ((λ waits. by_bool (leb (length ledger.line) (length ready + free))
             (λ enough. absurd (waits (drop_of_length-le ledger.line {i = length ready + free} (grind only enough))))
             (λ short.
               let none_left : length ready - length ledger.line ≡ 0 = grind only short in
               (ap (λ it. drop surplus (take it ready)) none_left ∙ drop-nil surplus, grind only short))),
-          (let size = length-drop surplus left in omega only size))
+          (let size = length-drop surplus resting in omega only size))
 
   left_is_served : (ticket : ledger-Ticket) (ledger : ledger-Ledger W C)
       → IsServed ledger → IsServed (left ticket ledger).1
-  left_is_served ticket ledger (served, few) =
-      ((λ waits. served λ nobody. waits (ap (without (number ticket)) nobody)), few)
+  left_is_served ticket ledger (serves, few) =
+      ((λ waits. serves λ nobody. waits (ap (without (number ticket)) nobody)), few)
+
+  -- What `settled` needs of a ledger.
+  abbrev IsConsistent : ledger-Ledger W C → Type 0
+  IsConsistent ledger = IsWithinLimit ledger × IsInOrder ledger
 
   -- What every ledger that is reached is, and stays from one call to the next.
   abbrev IsSound : ledger-Ledger W C → Type 0
   IsSound ledger = IsWithinLimit ledger × IsInOrder ledger × IsServed ledger
 
-  settled_is_sound : (now : ℕ) (ledger : ledger-Ledger W C) → IsWithinLimit ledger × IsInOrder ledger
-      → IsSound (settled now ledger).1
+  settled_is_sound : (now : ℕ) (ledger : ledger-Ledger W C) → IsConsistent ledger → IsSound (settled now ledger).1
   settled_is_sound now ledger (fits, order) =
       (settled_is_within_limit now ledger fits, settled_in_order now ledger order, settled_is_served now ledger)
 
@@ -469,7 +476,8 @@ mod _ {W C : Type 0} where
   reached_is_sound (by_join waiter now {ledger = ledger} before) =
       let (fits, order, _) = reached_is_sound before in
       let ticket : ledger-Ticket = record { field-0 = ledger.next_ticket } in
-      either (λ it. IsSound it.1) (ltb (ledger.next_ticket + 1) (2 ^ 64))
+      either (λ (it : (ledger-Ticket × ledger-Moves W C) × ledger-Ledger W C). IsSound it.1)
+        (ltb (ledger.next_ticket + 1) (2 ^ 64))
         (settled_is_sound now (record ledger {
             line = ledger.line ++ [ (ticket, waiter) ];
             next_ticket = ledger.next_ticket + 1;
@@ -481,23 +489,20 @@ mod _ {W C : Type 0} where
   reached_is_sound (by_give_back aged is_good now {ledger = ledger} before) =
       let ((idle_fits, taken_fits), order, _) = reached_is_sound before in
       let returned : ledger-Idle C = record { aged = aged; since = now } in
-      chosen (λ it. IsSound it.1) (is_any_lent ledger && is_good)
+      chosen (λ (it : ledger-Moves W C × ledger-Ledger W C). IsSound it.1) (is_any_lent ledger && is_good)
         (λ is. settled_is_sound (nanos now) (record ledger { idle = ledger.idle ++ [ returned ] })
           ((grind only (is, length-append ledger.idle [ returned ]), taken_fits), order))
         (λ _. settled_is_sound (nanos now) (with_unplaced ledger)
-          (by_bool (is_any_lent ledger)
-            (λ is. (grind only (is, idle_fits, taken_fits), grind only (is, order)))
-            (λ is. (grind only (is, idle_fits, taken_fits), grind only (is, order)))))
+          (either IsConsistent (is_any_lent ledger) ((idle_fits, taken_fits), order) ((idle_fits, taken_fits), order)))
   reached_is_sound (by_free_place now {ledger = ledger} before) =
       let ((idle_fits, taken_fits), order, _) = reached_is_sound before in
       settled_is_sound now
         (cond (ltb 0 ledger.unplaced) (record ledger { unplaced = ledger.unplaced - 1 })
           (cond (is_any_lent ledger) (record ledger { taken = ledger.taken - 1 }) ledger))
-        (by_bool (ltb 0 ledger.unplaced)
-          (λ is. (grind only (is, idle_fits, taken_fits), grind only (is, order)))
-          (λ is. by_bool (is_any_lent ledger)
-            (λ lent. (grind only (is, lent, idle_fits, taken_fits), grind only (is, lent, order)))
-            (λ lent. (grind only (is, lent, idle_fits, taken_fits), grind only (is, lent, order)))))
+        (either IsConsistent (ltb 0 ledger.unplaced) ((idle_fits, taken_fits), order)
+          (chosen IsConsistent (is_any_lent ledger)
+            (λ is. ((grind only (is, idle_fits), omega only taken_fits), order))
+            (λ _. ((idle_fits, taken_fits), order))))
   reached_is_sound (by_settle now {ledger = ledger} before) =
       let (fits, order, _) = reached_is_sound before in settled_is_sound now ledger (fits, order)
   reached_is_sound (by_close now {ledger = ledger} before) =
@@ -523,7 +528,7 @@ mod _ {W C : Type 0} where
           ≡ waiters ledger.line
   first_come now ledger =
       let ready = alive ledger.limits now ledger.idle in
-      let free = ledger.limits.connections - ledger.taken in
+      let free = free_places ledger in
       let names = waiters ledger.line in
       let granted : ledger-Moves W C → List W = λ moves. map (λ (it : W × Option (ledger-Aged C)). it.0) moves.grants in
       either (λ (it : ledger-Moves W C × ledger-Ledger W C).
@@ -541,43 +546,43 @@ mod _ {W C : Type 0} where
         (surplus : List C)
         × Perm moves.closing (connections (ended ledger.limits now ledger.idle) ++ surplus)
         × Perm (connections (alive ledger.limits now ledger.idle))
-          (lent moves.grants ++ (surplus ++ connections after.idle))
+          (handed_over moves.grants ++ (surplus ++ connections after.idle))
   ended_are_closed now ledger =
       let over = connections (ended ledger.limits now ledger.idle) in
       let ready = alive ledger.limits now ledger.idle in
-      let free = ledger.limits.connections - ledger.taken in
+      let free = free_places ledger in
       let names = waiters ledger.line in
       let shares : (rest : List (ledger-Idle C)) (most : ℕ)
-          → Perm (connections ready) (lent (zip names (offers free ready)) ++ connections rest)
+          → Perm (connections ready) (handed_over (zip names (offers free ready)) ++ connections rest)
           → (surplus : List C) × Perm (over ++ connections (take most rest)) (over ++ surplus)
             × Perm (connections ready)
-              (lent (zip names (offers free ready)) ++ (surplus ++ connections (drop most rest))) =
+              (handed_over (zip names (offers free ready)) ++ (surplus ++ connections (drop most rest))) =
         λ rest most are.
           (connections (take most rest), Perm.refl (over ++ connections (take most rest)),
-            subst (λ it. Perm (connections ready) (lent (zip names (offers free ready)) ++ it))
+            subst (λ it. Perm (connections ready) (handed_over (zip names (offers free ready)) ++ it))
               (ap connections (sym (take-append-drop most rest))
                 ∙ map-append (λ (it : ledger-Idle C). it.aged.connection) (take most rest) (drop most rest)) are) in
       either (λ (it : ledger-Moves W C × ledger-Ledger W C). (surplus : List C)
           × Perm it.0.closing (over ++ surplus)
-          × Perm (connections ready) (lent it.0.grants ++ (surplus ++ connections it.1.idle))) ledger.is_closed
+          × Perm (connections ready) (handed_over it.0.grants ++ (surplus ++ connections it.1.idle))) ledger.is_closed
         (connections ready, two_parts ledger.limits now ledger.idle,
           subst (Perm (connections ready)) (sym (append-nil (connections ready))) (Perm.refl (connections ready)))
-        (let left = take (length ready - length ledger.line) ready in
-          shares left (length left - ledger.limits.idle)
+        (let resting = still_idle (length ledger.line) ready in
+          shares resting (length resting - ledger.limits.idle)
             (subst (λ count. Perm (connections ready)
-                (lent (zip names (offers free ready)) ++ connections (take (length ready - count) ready)))
-              (length-map ledger.line (λ it. it.1)) (lent_are names free ready)))
+                (handed_over (zip names (offers free ready)) ++ connections (still_idle count ready)))
+              (length-map ledger.line (λ it. it.1)) (are_handed_over names free ready)))
 
   -- No connection is lost or doubled.
   pub none_lost : (now : ℕ) (ledger : ledger-Ledger W C)
       → let (moves, after) = settled now ledger in
-        Perm (connections ledger.idle) (lent moves.grants ++ (moves.closing ++ connections after.idle))
+        Perm (connections ledger.idle) (handed_over moves.grants ++ (moves.closing ++ connections after.idle))
   none_lost now ledger =
       let moves = (settled now ledger).0 in
       let over = connections (ended ledger.limits now ledger.idle) in
       let ready = connections (alive ledger.limits now ledger.idle) in
       let (surplus, closed, shared) = ended_are_closed now ledger in
-      let given = lent moves.grants in
+      let given = handed_over moves.grants in
       let kept = connections (settled now ledger).1.idle in
       let given_first : Perm (over ++ (given ++ (surplus ++ kept))) (given ++ ((over ++ surplus) ++ kept)) =
         subst₂ Perm (append_assoc over given (surplus ++ kept))
@@ -588,14 +593,14 @@ mod _ {W C : Type 0} where
           (Perm.trans given_first (Perm.append_left given (Perm.append_right kept (Perm.symm closed)))))
 
   -- None of the ends that are left has come, so whoever sleeps until the next one sleeps.
-  pub none_over : (now : ℕ) (ledger : ledger-Ledger W C)
+  pub none_ended : (now : ℕ) (ledger : ledger-Ledger W C)
       → now < never → now < earliest ledger.limits (settled now ledger).1.idle
-  none_over now ledger early =
+  none_ended now ledger early =
       let limits = ledger.limits in
       let ready = alive limits now ledger.idle in
-      let left = take (length ready - length ledger.line) ready in
-      either (λ it. now < earliest limits it.1.idle) ledger.is_closed early
-        (later_drop limits now (length left - limits.idle) left early
+      let resting = still_idle (length ledger.line) ready in
+      either (λ (it : ledger-Moves W C × ledger-Ledger W C). now < earliest limits it.1.idle) ledger.is_closed early
+        (later_drop limits now (length resting - limits.idle) resting early
           (later_take limits now (length ready - length ledger.line) ready early
             (alive_later limits now ledger.idle early)))
 
@@ -608,22 +613,22 @@ mod _ {W C : Type 0} where
       let limits = ledger.limits in
       let over = ended limits now ledger.idle in
       let ready = alive limits now ledger.idle in
-      let free = limits.connections - ledger.taken in
-      let left = take (length ready - length ledger.line) ready in
-      let most = length left - limits.idle in
+      let free = free_places ledger in
+      let resting = still_idle (length ledger.line) ready in
+      let most = length resting - limits.idle in
       let connection : ledger-Idle C → C = λ it. it.aged.connection in
       let all = length-map ledger.idle connection in
       let grants = length_zip (waiters ledger.line) (offers free ready) in
       let offered = counted_offers free ready in
       let waiting = length-map ledger.line (λ it. it.1) in
-      let closing = length-append (connections over) (connections (take most left)) in
+      let closing = length-append (connections over) (connections (take most resting)) in
       let gone = length-map over connection in
-      let trimmed = length-map (take most left) connection in
+      let cut = length-map (take most resting) connection in
       let parts = counted_parts limits now ledger.idle in
-      let taken = length-take most left in
-      let kept = length-drop most left in
+      let taken = length-take most resting in
+      let kept = length-drop most resting in
       let rest = length-take (length ready - length ledger.line) ready in
       either (λ (it : ledger-Moves W C × ledger-Ledger W C). it.1.taken - length it.1.idle
           ≡ (ledger.taken - length ledger.idle) + length it.0.grants + length it.0.closing) ledger.is_closed
         (omega only (all, idle_fits))
-        (omega only (idle_fits, grants, offered, waiting, closing, gone, trimmed, parts, taken, kept, rest))
+        (omega only (idle_fits, grants, offered, waiting, closing, gone, cut, parts, taken, kept, rest))

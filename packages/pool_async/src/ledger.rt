@@ -41,8 +41,8 @@ pub struct Moves<W, C> {
 
 /// The places, the idle connections, and the line of a pool. `W` is what waits, and `C` what is pooled.
 ///
-/// Every change ends in one rule, `settle`, so between two changes nobody waits while a connection lies idle or a place
-/// is free.
+/// Every change but `leave`, which only shortens the line, ends in one rule, `settle`. So between two changes nobody
+/// waits while a connection lies idle or a place is free.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ledger<W, C> {
     limits: Limits,
@@ -168,10 +168,7 @@ impl<W, C> Ledger<W, C> {
     /// Closes the ledger for good. A connection that is lent out then is closed when it comes back.
     #[total]
     pub fn close(&mut self, now: Duration) -> Moves<W, C>
-        ensures {
-            (result, self.new)
-                ≡ specs.ledger.settled (specs.duration.nanos now) (record self.old { is_closed = true })
-        }
+        ensures { (result, self.new) ≡ specs.ledger.closed (specs.duration.nanos now) self.old }
     {
         self.is_closed = true;
         self.settle(now)
@@ -209,7 +206,7 @@ impl<W, C> Ledger<W, C> {
     /// Whether a place is taken by anything but an idle connection.
     #[total]
     fn is_any_lent(&self) -> bool
-        ensures { result ≡ ltb (length self.now.idle) self.now.taken }
+        ensures { result ≡ specs.ledger.is_any_lent self.now }
     {
         self.idle.len() < self.taken
     }
@@ -292,12 +289,12 @@ impl<W, C> Ledger<W, C> {
 }
 
 #[total]
-fn connections<C>(idle: VecDeque<Idle<C>>) -> Vec<C>
-    ensures { result ≡ specs.ledger.connections idle }
+fn connections<C>(queue: VecDeque<Idle<C>>) -> Vec<C>
+    ensures { result ≡ specs.ledger.connections queue }
 {
-    let mut connections = Vec::new();
-    for idle in idle {
-        connections.push(idle.aged.connection);
+    let mut taken_out = Vec::new();
+    for idle in queue {
+        taken_out.push(idle.aged.connection);
     }
-    connections
+    taken_out
 }
