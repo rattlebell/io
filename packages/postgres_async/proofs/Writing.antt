@@ -1,0 +1,9 @@
+-- The default tactic of this package. Most functions that build a text or a list add to its end: `append_assoc` is the
+-- step of one, and `append-nil` its end.
+from RattleGenerated.Prelude use ThisTarget
+mod Writing ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from std.List use append-nil, append_assoc
+
+pub ruleset writing = (auto, append_assoc, append-nil)
