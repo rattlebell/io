@@ -1,0 +1,145 @@
+-- What `min_by` finds among the numbered items of a list that pass a test.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Selecting where
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool, by_ordering, flipped, less_then_at_most
+from Rattle.core.specs.Lemmas.Traits.Iterator use count_from
+from Rattle.core.specs.Lemmas.Traits.Listing use Combined, Lists, lists_keep
+from Rattle.core.specs.Traits.Cmp use Greater, IsAtMost, IsTotalOrder, Ordering, is_le, is_lt
+from Rattle.core.specs.Traits.Iterator use Reduces, Steps, Turn
+from Rattle.core.specs.Traits.Iterator.Drained use kept as passing
+from Rattle.core.specs.Traits.Iterator.Results use lesser
+from RattleLanguage.Options use all, pair_up
+from native.List use length
+from std.Bool use Bool, not, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {B : Type 0} (cmp : B → B → Ordering) where
+  abbrev pub comes_before : (one other : B) → Bool
+  comes_before one other = is_lt (some (cmp one other))
+
+  abbrev pub is_no_later : (one other : B) → Bool
+  is_no_later one other = is_le (some (cmp one other))
+
+  -- `gone` is the first item of the list that none comes before.
+  abbrev pub IsFirst : (list front : List B) (gone : B) (behind : List B) → Type 0
+  IsFirst list front gone behind =
+      (list ≡ front ++ gone ∷ behind) × (all (comes_before gone) front ≡ true)
+        × (all (is_no_later gone) behind ≡ true)
+
+  mod _ (order : IsTotalOrder cmp) (gone next : B) (later : cmp gone next ≡ Greater) where
+    all_behind : (list : List B) → all (is_no_later gone) list ≡ true → all (comes_before next) list ≡ true
+    all_behind [] _ = refl
+    all_behind (first ∷ rest) every =
+        let no_later : IsAtMost cmp gone first = grind only every in
+        let before = less_then_at_most order next gone first (flipped order later) no_later in
+        grind only (before, every, all_behind rest)
+
+    all_before : (list : List B) → all (comes_before gone) list ≡ true → all (comes_before next) list ≡ true
+    all_before [] _ = refl
+    all_before (first ∷ rest) every =
+        let before = order.trans next gone first (flipped order later) (grind only every) in
+        grind only (before, every, all_before rest)
+
+  all_joined : (test : B → Bool) (one other : List B) → all test one ≡ true → all test other ≡ true
+      → all test (one ++ other) ≡ true
+  all_joined test [] other _ every = every
+  all_joined test (first ∷ rest) other passed every =
+      grind only (passed, all_joined test rest other (grind only passed) every)
+
+  pub selects {𝓁} : {S A F : Type 0} {steps : Steps {𝓁} S A} {view : A → B} {source : S} {list : List B}
+      {turn : Turn {𝓁} F A A} {function : F} {result : Option A}
+      → IsTotalOrder cmp
+      → Reduces steps turn source function result
+      → Lists steps view source list
+      → Combined turn function (λ gone x. lesser (cmp (view gone) (view x)) gone x)
+      → elim result [
+        | none ↦ list ≡ []
+        | some gone ↦ (front : List B) × (behind : List B) × IsFirst list front (view gone) behind
+      ]
+  selects {list = list} {result = none} order (after, ended) lists says =
+      lists.ends _ list after lists.starts ended
+  selects {view = view} {list = list} {turn = turn} {function = function} {result = some gone} order
+      (first, next, step, (rest, _, runs, after, ended)) lists says =
+      let (others, has, parts) = lists.gives _ list first next lists.starts step in
+      let (later, left, (_, front, behind, whole, before, no_later)) =
+        lists_keep lists
+          (λ left f kept. (f ≡ function) × (front : List B) × (behind : List B)
+            × (list ≡ (front ++ view kept ∷ behind) ++ left) × (all (comes_before (view kept)) front ≡ true)
+            × (all (is_no_later (view kept)) behind ≡ true))
+          has (refl, [], [], parts, refl, refl)
+          (λ x later f kept g next (same, front, behind, whole, before, no_later) turned.
+            let (stays, is_next) = says kept x next g (subst (λ f. turn f kept x next g) same turned) in
+            by_ordering (cmp (view kept) (view x))
+              (λ less. (stays, front, behind ++ [ view x ],
+                grind (whole, is_next, less, append_assoc), grind only (before, is_next, less),
+                all_joined _ behind [ view x ] (grind only (no_later, is_next, less)) (grind only (is_next, less))))
+              (λ equal. (stays, front, behind ++ [ view x ],
+                grind (whole, is_next, equal, append_assoc), grind only (before, is_next, equal),
+                all_joined _ behind [ view x ] (grind only (no_later, is_next, equal))
+                  (grind only (is_next, equal))))
+              λ greater.
+                let is_x : next ≡ x = grind only (is_next, greater) in
+                (stays, front ++ view kept ∷ behind, [], grind (whole, is_x, append_assoc),
+                  subst (λ it. all (comes_before (view it)) (front ++ view kept ∷ behind) ≡ true) (sym is_x)
+                    (all_joined _ front (view kept ∷ behind)
+                      (all_before order (view kept) (view x) greater front before)
+                      (all_behind order (view kept) (view x) greater (view kept ∷ behind)
+                        (grind only (no_later, order.antisymm (view kept) (view kept))))),
+                  refl))
+          runs in
+      (front, behind, (whole ∙ grind (append-nil, lists.ends rest later after left ended), before, no_later))
+
+abbrev pub numbered : {B : Type 0} (start : ℕ) (list : List B) → List (ℕ × B)
+numbered {B = B} start list = pair_up {C = ℕ × B} (λ index x. (index, x)) (count_from start (length list)) list
+
+mod _ {B : Type 0} (test : B → Bool) where
+  all_that_pass : (says : B → Bool) (start : ℕ) (list : List B)
+      → all (λ (it : ℕ × B). says it.1) (passing (λ (it : ℕ × B). test it.1) (numbered start list)) ≡ true
+      → all (λ it. not (test it) || says it) list ≡ true
+  all_that_pass says start [] _ = refl
+  all_that_pass says start (first ∷ rest) every = by_bool (test first)
+      (λ yes. grind only (yes, every, all_that_pass says (start + 1) rest))
+      λ no. grind only (no, every, all_that_pass says (start + 1) rest)
+
+  pub none_passes : (start : ℕ) (list : List B) → passing (λ (it : ℕ × B). test it.1) (numbered start list) ≡ []
+      → passing test list ≡ []
+  none_passes start [] _ = refl
+  none_passes start (first ∷ rest) is = by_bool (test first) (λ yes. absurd (grind only (yes, is)))
+      λ no. grind only (no, is, none_passes (start + 1) rest)
+
+  -- The first of the numbered items that pass, back in the list itself.
+  pub placed : (cmp : B → B → Ordering) (start : ℕ) (list : List B) (front : List (ℕ × B)) (index : ℕ) (gone : B)
+      (behind : List (ℕ × B))
+      → IsFirst (λ (one other : ℕ × B). cmp one.1 other.1)
+        (passing (λ (it : ℕ × B). test it.1) (numbered start list)) front (index, gone) behind
+      → (ahead : List B) × (after : List B) × (index ≡ start + length ahead) × (list ≡ ahead ++ gone ∷ after)
+        × (test gone ≡ true)
+        × (all (λ other. not (test other) || comes_before cmp gone other) ahead ≡ true)
+        × (all (λ other. not (test other) || is_no_later cmp gone other) after ≡ true)
+  placed cmp start [] [] index gone behind (whole, _, _) = absurd (grind only whole)
+  placed cmp start [] (_ ∷ _) index gone behind (whole, _, _) = absurd (grind only whole)
+  placed cmp start (first ∷ rest) [] index gone behind (whole, before, no_later) = by_bool (test first)
+      (λ passes.
+        let is_first : first ≡ gone = grind only (whole, passes) in
+        ([], rest, grind only (whole, passes), grind only is_first, grind only (passes, is_first), refl,
+          all_that_pass (is_no_later cmp gone) (start + 1) rest (grind only (whole, passes, no_later))))
+      λ fails.
+        let (ahead, after, is, parts, passes, sooner, later) =
+          placed cmp (start + 1) rest [] index gone behind (grind only (whole, fails), before, no_later) in
+        (first ∷ ahead, after, grind only is, grind only parts, passes, grind only (sooner, fails), later)
+  placed cmp start (first ∷ rest) (other ∷ more) index gone behind (whole, before, no_later) = by_bool (test first)
+      (λ passes.
+        let (ahead, after, is, parts, passes', sooner, later) =
+          placed cmp (start + 1) rest more index gone behind
+            (grind only (whole, passes), grind only before, no_later) in
+        (first ∷ ahead, after, grind only is, grind only parts, passes', grind only (sooner, before, whole, passes),
+          later))
+      λ fails.
+        let (ahead, after, is, parts, passes, sooner, later) =
+          placed cmp (start + 1) rest (other ∷ more) index gone behind (grind only (whole, fails), before, no_later) in
+        (first ∷ ahead, after, grind only is, grind only parts, passes, grind only (sooner, fails), later)

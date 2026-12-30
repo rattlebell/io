@@ -1,0 +1,584 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Jar ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.rattlebell__http_client_async.crate.closures use
+    cookies-jar-impl-CookieJar-drop_expired-closure-1-FnMut-call_mut-post
+use Rattle.rattlebell__http_client_async.crate.needs as needs
+from Rattle.alloc.specs.Vec use Retains
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Lemmas.Traits.Cmp use
+    backward, bool_total, by_bool, nat_total, then_total, total_on
+from Rattle.core.specs.Lemmas.Traits.Listing use
+    any_passes, collects, counts, enumerated, filtered, items, length-kept, mapped, place_from, places
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.core.specs.Sequences.Sort use Sorts
+from Rattle.core.specs.Traits.Clone use all_equal
+from Rattle.core.specs.Traits.Cmp use IsAtMost, IsTotalOrder, Ordering, text_eq
+from Rattle.core.specs.Traits.Iterator.Drained use kept as passing
+from Rattle.rattlebell__cookie.specs.Lemmas.Laws use sent
+from Rattle.rattlebell__datetime.specs.Instant use DateTime
+from Rattle.rattlebell__http_client_async.contracts use cookies-jar-Kept-impl-Clone-members
+from Rattle.rattlebell__http_client_async.crate.proofs.Marks use list_eq-eq
+from Rattle.rattlebell__http_client_async.crate.proofs.Selecting use IsFirst, none_passes, numbered, placed, selects
+from Rattle.rattlebell__http_client_async.specs.Domain use Place
+from Rattle.rattlebell__http_client_async.specs.Jar use
+    FirstLeaves, KeepsBounds, KeepsTo, Kept, MakesRoom, by_use, by_worth, going, goes_to, is_of, is_same_cookie,
+    Takes, jar, longest_path_first, named_values, next_use, overlays, place_of, seen, touched, used_at,
+    would_overlay
+from Rattle.rattlebell__http_client_async.specs.Reading use Cookie, is_expired
+from RattleOwnership.References use MutValue, RefValue
+from native.Bool use ltb
+from native.List use drop, get_elem?, length, length-append, length-map, length-set, set, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, map-map, ◌++◌, ◌∷◌
+use std.List.Perm
+from std.Logic use inl, inr
+from std.Option use Option, get, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+mod _ {A : Type 0} (test keep : A → Bool) where
+  fewer_pass : (list : List A) → length (passing test (passing keep list)) ≤ length (passing test list)
+  fewer_pass [] = omega
+  fewer_pass (first ∷ rest) = by_bool (keep first)
+      (λ yes. by_bool (test first) (λ passes. grind only (yes, passes, fewer_pass rest))
+        λ fails. grind only (yes, fails, fewer_pass rest))
+      λ no. by_bool (test first) (λ passes. grind only (no, passes, fewer_pass rest))
+        λ fails. grind only (no, fails, fewer_pass rest)
+
+still_bounded : (keep : Kept → Bool) (kept : List Kept) → KeepsBounds kept → KeepsBounds (passing keep kept)
+still_bounded keep kept (all, each) =
+    (omega only (all, (length-kept keep kept).1),
+      λ domain. omega only (each domain, fewer_pass (is_of domain) keep kept))
+
+pub cookies-jar-CookieJar-impl-Clone-clone-invariant_of-result {𝓁} :
+    needs.cookies-jar-CookieJar-impl-Clone-clone-invariant_of-result-goal {𝓁}
+cookies-jar-CookieJar-impl-Clone-clone-invariant_of-result known = record {
+  keeps_bounds =
+    let same : known.clone.result ≡ known.fields_of-value.kept =
+      all_equal (get (cookies-jar-Kept-impl-Clone-members {𝓁}).exact tt) _ _ known.clone.ensures.value in
+    subst KeepsBounds (sym same) known.invariant_of-value.keeps_bounds;
+}
+
+retained {𝓁} : {State A : Type 0} {gives : State → RefValue A → Bool → State → Type 𝓁} (test : A → Bool) (state : State)
+    (items left : List A)
+    → Retains gives state items left
+    → ((item : A) (answer : Bool) (next : State)
+      → gives state (record { now = item }) answer next → (next ≡ state) × (answer ≡ test item))
+    → left ≡ passing test items
+retained test state [] left retains _ = retains.lower
+retained {gives = gives} test state (item ∷ rest) left (is_kept, next, later, given, others, same) answers =
+    let (stays, answer) = answers item is_kept next given in
+    let behind = retained {gives = gives} test state rest later
+          (subst (λ it. Retains gives it rest later) stays others) answers in
+    grind only (same, answer, behind)
+
+abbrev lives : (now : DateTime) → Kept → Bool
+lives now held = not (is_expired now held.cookie)
+
+only_live {𝓁} : (now : DateTime) (old new : List Kept)
+    → Retains {𝓁} (cookies-jar-impl-CookieJar-drop_expired-closure-1-FnMut-call_mut-post (record {}))
+      (record { now = record { now = now } }) old new
+    → new ≡ passing (lives now) old
+only_live now old new retains =
+    retained {gives = cookies-jar-impl-CookieJar-drop_expired-closure-1-FnMut-call_mut-post (record {})} (lives now)
+      (record { now = record { now = now } }) old new retains grind
+
+pub cookies-jar-impl-CookieJar-drop_expired-invariant_of-self {𝓁} :
+    needs.cookies-jar-impl-CookieJar-drop_expired-invariant_of-self-goal {𝓁}
+cookies-jar-impl-CookieJar-drop_expired-invariant_of-self known = record {
+  keeps_bounds = subst KeepsBounds (sym (only_live known.args.now _ _ known.retain.ensures.value))
+    (still_bounded (lives known.args.now) _ known.invariant_of-self.keeps_bounds);
+}
+
+pub cookies-jar-impl-CookieJar-drop_expired-returns {𝓁} : needs.cookies-jar-impl-CookieJar-drop_expired-returns-goal {𝓁}
+cookies-jar-impl-CookieJar-drop_expired-returns known =
+    grind only (only_live known.args.now _ _ known.retain.ensures.value, known.end-self, known.fields_of-self.is)
+
+pub cookies-jar-is_same_cookie-returns {𝓁} : needs.cookies-jar-is_same_cookie-returns-goal {𝓁}
+cookies-jar-is_same_cookie-returns known =
+    let left = known.args.left.now in
+    let right = known.args.right.now in
+    grind only (known.after-if-eq, known.eq.ensures.value, known.fields_of-left.is, known.fields_of-right.is,
+      list_eq-eq left.path right.path, text_eq-eq left.path right.path)
+
+use_total : IsTotalOrder by_use
+use_total = total_on (λ (held : Kept). held.last_use) nat_total
+
+worth_total : IsTotalOrder by_worth
+worth_total = then_total (total_on (λ (held : Kept). held.cookie.is_secure) bool_total) use_total
+
+without_middle : {A : Type 0} (ahead : List A) (gone : A) (after : List A)
+    → take (length ahead) (ahead ++ gone ∷ after) ++ drop (length ahead + 1) (ahead ++ gone ∷ after) ≡ ahead ++ after
+without_middle [] _ _ = refl
+without_middle (first ∷ rest) gone after = grind only (without_middle rest gone after)
+
+all_pass : {A : Type 0} (list : List A) → passing (λ _. true) list ≡ list
+all_pass [] = refl
+all_pass (_ ∷ rest) = grind only (all_pass rest)
+
+-- What `min_by` says of these numbered cookies.
+abbrev Finds : (cmp : Kept → Kept → Ordering) (numbers : List (ℕ × Kept)) → Option (ℕ × RefValue Kept) → Type 0
+Finds cmp numbers found = elim found [
+  | none ↦ numbers ≡ []
+  | some it ↦ (front : List (ℕ × Kept)) × (behind : List (ℕ × Kept))
+      × IsFirst (λ (one other : ℕ × Kept). cmp one.1 other.1) numbers front (it.0, it.1.now) behind
+]
+
+mod _ (test : Kept → Bool) (cmp : Kept → Kept → Ordering) (old : List Kept) where
+  abbrev those : List (ℕ × Kept)
+  those = passing (λ (it : ℕ × Kept). test it.1) (numbered 0 old)
+
+  first_leaves : (found : Option (ℕ × RefValue Kept)) → Finds cmp those found → (first : ℕ × RefValue Kept)
+      → found ≡ some first
+      → first.0 < length old
+        × ((new : List Kept) → new ≡ take first.0 old ++ drop (first.0 + 1) old → FirstLeaves test cmp old new)
+  first_leaves none _ first is = absurd (grind only is)
+  first_leaves (some (index, gone)) (front, behind, found) first is =
+      let (ahead, after, at, parts, passes, sooner, later) = placed test cmp 0 old front index gone.now behind found in
+      let same : first.0 ≡ index = grind only is in
+      (grind (same, at, parts, length-append),
+        λ new left.
+          (ahead, gone.now, after, parts, grind (left, same, at, parts, without_middle ahead gone.now after), passes,
+            sooner, later))
+
+  one_is_found : (found : Option (ℕ × RefValue Kept)) → Finds cmp those found → 0 < length (passing test old)
+      → found ≡ none → ⊥
+  one_is_found none empty some_pass _ = grind (none_passes test 0 old empty, some_pass)
+  one_is_found (some _) _ _ is = grind only is
+
+-- What `KeepsTo` says once it is known whether the bound was passed.
+mod _ (test : Kept → Bool) (cmp : Kept → Kept → Ordering) {most : ℕ} {old new : List Kept} where
+  abbrev Leaves : (is_over : Bool) → Type 0
+  Leaves is_over = elim is_over [ | true ↦ FirstLeaves test cmp old new | false ↦ new ≡ old ]
+
+  to_keeps : {is_over : Bool} → ltb most (length (passing test old)) ≡ is_over → Leaves is_over
+      → KeepsTo most test cmp old new
+  to_keeps is so = subst Leaves (sym is) so
+
+  from_keeps : {is_over : Bool} → ltb most (length (passing test old)) ≡ is_over → KeepsTo most test cmp old new
+      → Leaves is_over
+  from_keeps is so = subst Leaves is so
+
+pub cookies-jar-hold_bounds-remove-allowed {𝓁} : needs.cookies-jar-hold_bounds-remove-allowed-goal {𝓁}
+cookies-jar-hold_bounds-remove-allowed known beyond =
+    let test = is_of known.args.domain.now in
+    let found =
+      selects (λ (one other : ℕ × Kept). by_worth one.1 other.1) (total_on (λ (it : ℕ × Kept). it.1) worth_total)
+        known.min_by-first.ensures.value
+        (filtered (λ (it : ℕ × Kept). test it.1) known.filter-then-count-gt180.ensures.value
+          (enumerated known.enumerate.ensures.value
+            (items (known.iter-then-count-gt180.ensures.value ∙ known.deref-then-count-gt180.ensures.value)) grind)
+          grind)
+        grind in
+    let (inside, _) = first_leaves test by_worth known.args.kept.old _ found _ known.in-Some.is in
+    absurd (grind only (inside, beyond))
+
+pub cookies-jar-hold_bounds-remove-in-Some-allowed {𝓁} : needs.cookies-jar-hold_bounds-remove-in-Some-allowed-goal {𝓁}
+cookies-jar-hold_bounds-remove-in-Some-allowed known beyond =
+    let old = known.if-count-gt180.kept in
+    let found =
+      selects (λ (one other : ℕ × Kept). by_use one.1 other.1) (total_on (λ (it : ℕ × Kept). it.1) use_total)
+        known.min_by-first-then-len-gt3000.ensures.value
+        (enumerated known.enumerate-then-len-gt3000.ensures.value
+          (items (known.iter-then-len-gt3000.ensures.value ∙ known.deref-then-len-gt3000.ensures.value)) grind)
+        grind in
+    let (inside, _) = first_leaves (λ _. true) by_use old _
+          (subst (λ numbers. Finds by_use numbers known.min_by-first-then-len-gt3000.result)
+            (sym (all_pass (numbered 0 old))) found) _ known.in-Some-first.is in
+    absurd (grind only (inside, beyond))
+
+pub cookies-jar-hold_bounds-returns {𝓁} : needs.cookies-jar-hold_bounds-returns-goal {𝓁}
+cookies-jar-hold_bounds-returns known =
+    let old = known.args.kept.old in
+    let between = known.if-count-gt180.kept in
+    let test = is_of known.args.domain.now in
+    let few : length (passing test old) ≤ length old = (length-kept test old).1 in
+    let count : known.count.result ≡ length (passing test old) =
+      counts known.count.ensures.value
+        (filtered test known.filter.ensures.value
+          (items (known.iter.ensures.value ∙ known.deref.ensures.value)) grind)
+        (grind (few)) in
+    let of_domain : KeepsTo 180 test by_worth old between = elim known.if-count-gt180.branch [
+      | inl way ↦
+          let over : ltb 180 (length (passing test old)) ≡ true = grind only (count, way.if-count-gt180.is) in
+          let found =
+            selects (λ (one other : ℕ × Kept). by_worth one.1 other.1) (total_on (λ (it : ℕ × Kept). it.1) worth_total)
+              way.min_by-first.ensures.value
+              (filtered (λ (it : ℕ × Kept). test it.1) way.filter-then-count-gt180.ensures.value
+                (enumerated way.enumerate.ensures.value
+                  (items (way.iter-then-count-gt180.ensures.value ∙ way.deref-then-count-gt180.ensures.value)) grind)
+                grind)
+              grind in
+          let leaves : FirstLeaves test by_worth old between = elim way.after-match-first.branch [
+            | inl one ↦
+                (first_leaves test by_worth old _ found _ one.in-Some.is).1 between
+                  (grind only (way.kept-is, one.kept-is, one.remove.ensures.rest))
+            | inr none_is ↦
+                absurd (one_is_found test by_worth old _ found (grind only (over)) none_is.in-None.is)
+          ] in
+          to_keeps test by_worth over leaves
+      | inr way ↦
+          let within : ltb 180 (length (passing test old)) ≡ false = grind only (count, way.if-count-gt180.is) in
+          to_keeps test by_worth within way.kept-is
+    ] in
+    let new = known.args.kept.new in
+    let of_all : KeepsTo 3000 (λ _. true) by_use between new = elim known.if-len-gt3000.branch [
+      | inl way ↦
+          let over : ltb 3000 (length (passing (λ _. true) between)) ≡ true =
+            grind only (all_pass between, known.len.ensures.value, way.if-len-gt3000.is) in
+          let found =
+            selects (λ (one other : ℕ × Kept). by_use one.1 other.1) (total_on (λ (it : ℕ × Kept). it.1) use_total)
+              way.min_by-first-then-len-gt3000.ensures.value
+              (enumerated way.enumerate-then-len-gt3000.ensures.value
+                (items (way.iter-then-len-gt3000.ensures.value ∙ way.deref-then-len-gt3000.ensures.value)) grind)
+              grind in
+          let found' = subst (λ numbers. Finds by_use numbers way.min_by-first-then-len-gt3000.result)
+                (sym (all_pass (numbered 0 between))) found in
+          let leaves : FirstLeaves (λ _. true) by_use between new = elim way.after-match-first-then-len-gt3000.branch [
+            | inl one ↦
+                (first_leaves (λ _. true) by_use between _ found' _ one.in-Some-first.is).1 new
+                  one.remove-in-Some.ensures.rest
+            | inr none_is ↦
+                absurd (one_is_found (λ _. true) by_use between _ found' (grind only (over)) none_is.in-None-first.is)
+          ] in
+          to_keeps (λ _. true) by_use over leaves
+      | inr way ↦
+          let within : ltb 3000 (length (passing (λ _. true) between)) ≡ false =
+            grind only (all_pass between, known.len.ensures.value, way.if-len-gt3000.is) in
+          to_keeps (λ _. true) by_use within way.end-kept
+    ] in
+    (between, of_domain, of_all)
+
+mod _ {A : Type 0} (keep : A → Bool) where
+  passing_joined : (one other : List A) → passing keep (one ++ other) ≡ passing keep one ++ passing keep other
+  passing_joined [] other = refl
+  passing_joined (first ∷ rest) other = by_bool (keep first) (λ yes. grind only (yes, passing_joined rest other))
+    λ no. grind only (no, passing_joined rest other)
+
+  without_one : (front : List A) (gone : A) (behind : List A)
+      → length (passing keep (front ++ gone ∷ behind))
+        ≡ length (passing keep (front ++ behind)) + cond (keep gone) 1 0
+  without_one [] gone behind = by_bool (keep gone) (λ yes. grind only (yes)) λ no. grind only (no)
+  without_one (first ∷ rest) gone behind = by_bool (keep first)
+    (λ yes. grind only (yes, without_one rest gone behind)) λ no. grind only (no, without_one rest gone behind)
+
+  fewer_left : (list : List A) (index : ℕ)
+      → length (passing keep (take index list ++ drop (index + 1) list)) ≤ length (passing keep list)
+  fewer_left [] index = grind
+  fewer_left (first ∷ rest) zero = by_bool (keep first) (λ yes. grind (yes)) λ no. grind (no)
+  fewer_left (first ∷ rest) (suc index) = by_bool (keep first) (λ yes. grind (yes, fewer_left rest index))
+    λ no. grind (no, fewer_left rest index)
+
+  as_many : (list : List A) (index : ℕ) (old new : A) → get_elem? list index ≡ some old → keep old ≡ keep new
+      → length (passing keep (set list index new)) ≡ length (passing keep list)
+  as_many [] index old new at _ = absurd (grind only at)
+  as_many (first ∷ rest) zero old new at same = by_bool (keep first) (λ yes. grind only (yes, at, same))
+    λ no. grind only (no, at, same)
+  as_many (first ∷ rest) (suc index) old new at same = by_bool (keep first)
+    (λ yes. grind only (yes, as_many rest index old new at same))
+    λ no. grind only (no, as_many rest index old new at same)
+
+found_there : {A : Type 0} (test : A → Bool) (from place : ℕ) (list : List A) → place_from from list test ≡ some place
+    → (index : ℕ) × (one : A) × (place ≡ from + index) × (get_elem? list index ≡ some one) × (test one ≡ true)
+found_there test from place [] is = absurd (grind only is)
+found_there test from place (first ∷ rest) is = by_bool (test first)
+    (λ yes. (0, first, grind only (yes, is), refl, yes))
+    λ no.
+      let (index, one, at, there, passes) = found_there test (from + 1) place rest (grind only (no, is)) in
+      (suc index, one, omega only at, there, passes)
+
+removed_bounded : (kept : List Kept) (index : ℕ) → KeepsBounds kept
+    → KeepsBounds (take index kept ++ drop (index + 1) kept)
+removed_bounded kept index (all, each) =
+    (let fewer = fewer_left (λ _. true) kept index in
+      omega only (all, fewer, ap length (all_pass kept),
+        ap length (all_pass (take index kept ++ drop (index + 1) kept))),
+      λ domain. omega only (each domain, fewer_left (is_of domain) kept index))
+
+replaced_bounded : (kept : List Kept) (cookie : Cookie) (index uses : ℕ)
+    → place_of cookie kept ≡ some index → KeepsBounds kept
+    → KeepsBounds (set kept index (used_at cookie uses))
+replaced_bounded kept cookie index uses found (all, each) =
+    let (at, one, is, there, same) = found_there (λ held. is_same_cookie held.cookie cookie) 0 index kept found in
+    let domains : one.cookie.domain ≡ cookie.domain =
+      (text_eq-eq one.cookie.domain cookie.domain).0 (grind only (same)) in
+    (grind (all, length-set),
+      λ domain.
+        let many = as_many (is_of domain) kept index one (used_at cookie uses) (grind only (is, there))
+              (ap (λ it. text_eq it domain) domains) in
+        omega only (each domain, many))
+
+leaves_one : (test : Kept → Bool) (cmp : Kept → Kept → Ordering) (old new : List Kept) → FirstLeaves test cmp old new
+    → (length old ≡ length new + 1) × (length (passing test old) ≡ length (passing test new) + 1)
+      × ((keep : Kept → Bool) → length (passing keep new) ≤ length (passing keep old))
+leaves_one test cmp old new (front, gone, behind, was, is, passes, _, _) =
+    (grind (was, is, length-append), grind only (was, is, passes, without_one test front gone behind),
+      λ keep. by_bool (keep gone) (λ yes. grind only (was, is, yes, without_one keep front gone behind))
+        λ no. grind only (was, is, no, without_one keep front gone behind))
+
+room_bounded : (kept : List Kept) (cookie : Cookie) (uses : ℕ) (new : List Kept) → KeepsBounds kept
+    → MakesRoom cookie.domain (kept ++ [ used_at cookie uses ]) new → KeepsBounds new
+room_bounded kept cookie uses new (all, each) (between, of_domain, of_all) =
+    let held = used_at cookie uses in
+    let longer : length (kept ++ [ held ]) ≡ length kept + 1 = grind (length-append) in
+    let own = is_of cookie.domain in
+    let more : (domain : List ℕ)
+          → length (passing (is_of domain) (kept ++ [ held ])) ≤ length (passing (is_of domain) kept) + 1 =
+      λ domain. by_bool (is_of domain held)
+        (λ yes. grind (yes, passing_joined (is_of domain) kept [ held ], length-append))
+        λ no. grind (no, passing_joined (is_of domain) kept [ held ], length-append) in
+    let others : (domain : List ℕ) → is_of domain held ≡ false
+          → length (passing (is_of domain) (kept ++ [ held ])) ≡ length (passing (is_of domain) kept) =
+      λ domain no. grind (no, passing_joined (is_of domain) kept [ held ], append-nil) in
+    let after : length between ≤ length kept + 1
+          × ((domain : List ℕ) → length (passing (is_of domain) between) ≤ 180) =
+      by_bool (ltb 180 (length (passing own (kept ++ [ held ]))))
+        (λ over.
+          let (one_less, own_less, fewer) =
+            leaves_one own by_worth (kept ++ [ held ]) between (from_keeps own by_worth over of_domain) in
+          (omega only (one_less, longer),
+            λ domain. by_bool (is_of domain held)
+              (λ yes.
+                let same : cookie.domain ≡ domain = (text_eq-eq cookie.domain domain).0 yes in
+                subst (λ it. length (passing (is_of it) between) ≤ 180) same
+                  (omega only (own_less, more cookie.domain, each cookie.domain)))
+              λ no. omega only (fewer (is_of domain), others domain no, each domain)))
+        λ within.
+          let same : between ≡ kept ++ [ held ] = from_keeps own by_worth within of_domain in
+          (grind only (same, longer),
+            λ domain. by_bool (is_of domain held)
+              (λ yes.
+                let of_it : cookie.domain ≡ domain = (text_eq-eq cookie.domain domain).0 yes in
+                subst (λ it. length (passing (is_of it) between) ≤ 180) of_it (grind only (same, within)))
+              λ no. grind only (same, others domain no, each domain)) in
+    by_bool (ltb 3000 (length (passing (λ _. true) between)))
+      (λ over.
+        let (one_less, _, fewer) =
+          leaves_one (λ _. true) by_use between new (from_keeps (λ _. true) by_use over of_all) in
+        (omega only (one_less, after.0, all), λ domain. omega only (fewer (is_of domain), after.1 domain)))
+      λ within.
+        let same : new ≡ between = from_keeps (λ _. true) by_use within of_all in
+        (grind only (same, within, all_pass between), λ domain. grind only (same, after.1 domain))
+
+pub cookies-jar-would_overlay-returns {𝓁} : needs.cookies-jar-would_overlay-returns-goal {𝓁}
+cookies-jar-would_overlay-returns known =
+    any_passes {test = λ held. overlays known.args.new.now held.cookie} known.any.ensures.value
+      (items known.iter.ensures.value) grind
+
+pub cookies-jar-place_of-returns {𝓁} : needs.cookies-jar-place_of-returns-goal {𝓁}
+cookies-jar-place_of-returns known =
+    places {test = λ held. is_same_cookie held.cookie known.args.new.now} known.position.ensures.value
+      (items known.iter.ensures.value) grind
+
+place_inside : (cookie : Cookie) (kept : List Kept) (index : ℕ) → place_of cookie kept ≡ some index
+    → index < length kept
+place_inside cookie kept index found =
+    let (at, _, is, there, _) = found_there (λ held. is_same_cookie held.cookie cookie) 0 index kept found in
+    omega only (is, at_bound kept at there)
+
+pub cookies-jar-impl-CookieJar-store-remove-allowed {𝓁} : needs.cookies-jar-impl-CookieJar-store-remove-allowed-goal {𝓁}
+cookies-jar-impl-CookieJar-store-remove-allowed known beyond =
+    let cookie = known.in-Some-read_cookie.field-0 in
+    absurd (grind (place_inside cookie known.fields_of-self.kept known.in-Some-same.field-0, beyond))
+
+pub cookies-jar-impl-CookieJar-store-check_bound-allowed {𝓁} :
+    needs.cookies-jar-impl-CookieJar-store-check_bound-allowed-goal {𝓁}
+cookies-jar-impl-CookieJar-store-check_bound-allowed known beyond =
+    let cookie = known.in-Some-read_cookie.field-0 in
+    absurd (grind (place_inside cookie known.fields_of-self.kept known.in-Some-same-2.field-0, beyond))
+
+pub cookies-jar-impl-CookieJar-store-invariant_of-self {𝓁} :
+    needs.cookies-jar-impl-CookieJar-store-invariant_of-self-goal {𝓁}
+cookies-jar-impl-CookieJar-store-invariant_of-self known = record {
+  keeps_bounds = elim known.after-match-same.branch [
+    | inl way ↦
+        subst KeepsBounds (sym (way.self-kept-is ∙ way.remove.ensures.rest))
+          (removed_bounded _ way.in-Some-same.field-0 known.invariant_of-self.keeps_bounds)
+    | inr way ↦ subst KeepsBounds (sym way.self-kept-is) known.invariant_of-self.keeps_bounds
+  ];
+}
+
+pub cookies-jar-impl-CookieJar-store-invariant_of-self-2 {𝓁} :
+    needs.cookies-jar-impl-CookieJar-store-invariant_of-self-2-goal {𝓁}
+cookies-jar-impl-CookieJar-store-invariant_of-self-2 known = record {
+  keeps_bounds =
+    let cookie = known.in-Some-read_cookie.field-0 in
+    let old = known.fields_of-self-2.kept in
+    let uses = known.next_use.result in
+    let same : known.place_of-same.result ≡ place_of cookie known.fields_of-self.kept =
+      grind only (known.place_of-same.ensures.value, known.deref-2.ensures.value) in
+    let stays : old ≡ known.fields_of-self.kept =
+      grind only (known.next_use.ensures.counts, known.fields_of-self.is, known.fields_of-self-2.is) in
+    elim known.match-same-2.branch [
+      | inl way ↦
+          subst KeepsBounds
+            (grind only (way.self-kept-is, way.end-value, way.deref_mut.ensures.before, way.deref_mut.ensures.after))
+            (replaced_bounded old cookie way.in-Some-same-2.field-0 uses
+              (grind only (same, stays, way.in-Some-same-2.is)) known.invariant_of-self-2.keeps_bounds)
+      | inr way ↦
+          room_bounded old cookie uses known.match-same-2.self-kept known.invariant_of-self-2.keeps_bounds
+            (grind only (way.self-kept-is, way.hold_bounds.ensures.value, way.push.ensures.value,
+              way.deref-in-None.ensures.value, way.clone-domain.ensures.value, way.fields_of-kept-cookie.is,
+              way.fields_of-kept.is))
+    ];
+}
+
+pub cookies-jar-impl-CookieJar-store-returns-then-is_expired {𝓁} :
+    needs.cookies-jar-impl-CookieJar-store-returns-then-is_expired-goal {𝓁}
+cookies-jar-impl-CookieJar-store-returns-then-is_expired known =
+    let cookie = known.in-Some-read_cookie.field-0 in
+    let from = known.in-Some.field-0 in
+    let kept = known.fields_of-self.kept in
+    let after = known.after-match-same.self-kept in
+    let same : known.place_of-same.result ≡ place_of cookie kept =
+      grind only (known.place_of-same.ensures.value, known.deref-2.ensures.value) in
+    let clear : not from.is_secure && would_overlay cookie kept ≡ false =
+      grind only (known.not-then-not-is_secure.branch, known.fields_of-place.is) in
+    let ends : is_expired known.args.now cookie ≡ true =
+      grind only (known.is_expired.ensures.value, known.if-is_expired.is) in
+    let taken : Takes from.is_secure known.args.now cookie (jar kept known.fields_of-self.uses) known.args.self.new =
+      elim known.after-match-same.branch [
+        | inl way ↦
+            grind only (clear, ends, same, way.in-Some-same.is, way.self-kept-is, way.remove.ensures.rest,
+              known.end-self)
+        | inr way ↦ grind only (clear, ends, same, way.in-None-same.is, way.self-kept-is, known.end-self)
+      ] in
+    grind only (taken, known.of_url-place.ensures.value, known.in-Some.is, known.read_cookie-cookie.ensures.value,
+      known.in-Some-read_cookie.is, known.drop_expired.ensures.value, known.fields_of-self.is)
+
+pub cookies-jar-impl-CookieJar-store-returns {𝓁} : needs.cookies-jar-impl-CookieJar-store-returns-goal {𝓁}
+cookies-jar-impl-CookieJar-store-returns known =
+    let cookie = known.in-Some-read_cookie.field-0 in
+    let from = known.in-Some.field-0 in
+    let kept = known.fields_of-self.kept in
+    let before = jar kept known.fields_of-self.uses in
+    let uses = known.next_use.result in
+    let same : known.place_of-same.result ≡ place_of cookie kept =
+      grind only (known.place_of-same.ensures.value, known.deref-2.ensures.value) in
+    let clear : not from.is_secure && would_overlay cookie kept ≡ false =
+      grind only (known.not-then-not-is_secure.branch, known.fields_of-place.is) in
+    let lives_on : is_expired known.args.now cookie ≡ false =
+      grind only (known.is_expired.ensures.value, known.if-is_expired.is) in
+    let stays : known.fields_of-self-2.kept ≡ kept =
+      grind only (known.next_use.ensures.counts, known.fields_of-self.is, known.fields_of-self-2.is) in
+    let counts_on : (known.fields_of-self-2.uses ≡ next_use known.fields_of-self.uses)
+          × (uses ≡ known.fields_of-self-2.uses) =
+      grind only (known.next_use.ensures.counts, known.next_use.ensures.gives, known.fields_of-self.is,
+        known.fields_of-self-2.is) in
+    let taken : Takes from.is_secure known.args.now cookie before known.args.self.new = elim known.match-same-2.branch [
+      | inl way ↦
+          grind only (clear, lives_on, same, stays, counts_on, way.in-Some-same-2.is, way.self-kept-is, way.end-value,
+            way.deref_mut.ensures.before, way.deref_mut.ensures.after, known.end-self)
+      | inr way ↦
+          let room : MakesRoom cookie.domain (kept ++ [ used_at cookie uses ]) known.match-same-2.self-kept =
+            grind only (stays, way.self-kept-is, way.hold_bounds.ensures.value, way.push.ensures.value,
+              way.deref-in-None.ensures.value, way.clone-domain.ensures.value, way.fields_of-kept-cookie.is,
+              way.fields_of-kept.is) in
+          grind only (clear, lives_on, same, counts_on, way.in-None-same-2.is, room, known.end-self)
+    ] in
+    grind only (taken, known.of_url-place.ensures.value, known.in-Some.is, known.read_cookie-cookie.ensures.value,
+      known.in-Some-read_cookie.is, known.drop_expired.ensures.value, known.fields_of-self.is)
+
+mod _ {A : Type 0} where
+  seen_at : (list : List (RefValue A)) (index : ℕ) (x : A) → HasAt (seen list) index x
+      → (it : RefValue A) × HasAt list index it × (it.now ≡ x)
+  seen_at [] index x at = absurd (grind only at)
+  seen_at (first ∷ rest) zero x at = (first, refl, grind only at)
+  seen_at (first ∷ rest) (suc index) x at = seen_at rest index x at
+
+  at_seen : (list : List (RefValue A)) (index : ℕ) (it : RefValue A) → HasAt list index it
+      → HasAt (seen list) index it.now
+  at_seen [] index it at = absurd (grind only at)
+  at_seen (first ∷ rest) zero it at = grind only at
+  at_seen (first ∷ rest) (suc index) it at = at_seen rest index it at
+
+  sorts_seen : (cmp : A → A → Ordering) (items : MutValue (List (RefValue A)))
+      → Sorts (λ one other. cmp one.now other.now) items
+      → Sorts cmp (record { old = seen items.old; new = seen items.new })
+  sorts_seen cmp items (sorted, (source, comes, stable)) =
+      (λ i j x y below at_i at_j.
+        let (one, is_one, same_one) = seen_at items.new i x at_i in
+        let (other, is_other, same_other) = seen_at items.new j y at_j in
+        subst (λ it. IsAtMost cmp it y) same_one
+          (subst (λ it. IsAtMost cmp one.now it) same_other (sorted i j one other below is_one is_other)),
+        (source,
+        λ i x at.
+          let (one, is_one, same_one) = seen_at items.new i x at in
+          subst (HasAt (seen items.old) (source i)) same_one (at_seen items.old (source i) one (comes i one is_one)),
+        λ i j x y below at_i at_j tie.
+          let (one, is_one, same_one) = seen_at items.new i x at_i in
+          let (other, is_other, same_other) = seen_at items.new j y at_j in
+          stable i j one other below is_one is_other
+            (ap (λ it. cmp it other.now) same_one ∙ ap (cmp x) same_other ∙ tie)))
+
+path_total : IsTotalOrder λ (one other : RefValue Cookie). longest_path_first one.now other.now
+path_total = backward (total_on (λ (it : RefValue Cookie). length it.now.path) nat_total)
+
+pub cookies-jar-going-returns {𝓁} : needs.cookies-jar-going-returns-goal {𝓁}
+cookies-jar-going-returns known =
+    let to = known.args.place.now in
+    let chosen : seen known.collect-going.result ≡ going to known.args.kept.now =
+      ap seen (collects known.collect-going.ensures.value
+        (mapped (λ held. record { now = held.cookie }) known.map.ensures.value
+          (filtered (λ held. goes_to to held.cookie) known.filter.ensures.value (items known.iter.ensures.value) grind)
+          grind))
+        ∙ map-map _ _ _ in
+    let sorts = known.sort_by.ensures.sorts (λ one other. longest_path_first one.now other.now)
+          (path_total, λ two result after gives. grind) in
+    let same = Perm.map (λ it. it.now) known.sort_by.ensures.permutes in
+    let ordered = sorts_seen longest_path_first _ sorts in
+    grind only (chosen, same, ordered, known.deref_mut.ensures.before, known.deref_mut.ensures.after)
+
+sent_more : (pair : List ℕ × List ℕ) (left : List (List ℕ × List ℕ)) → sent (pair ∷ left) ≡ elim left [
+  | [] ↦ sent [ pair ]
+  | (next ∷ more) ↦ sent [ pair ] ++ bytes "; " ++ sent (next ∷ more)
+]
+sent_more pair [] = refl
+sent_more pair (next ∷ more) = grind (append_assoc, append-nil)
+
+pub cookies-jar-header_of-loop-cookie-preserved {𝓁} : needs.cookies-jar-header_of-loop-cookie-preserved-goal {𝓁}
+cookies-jar-header_of-loop-cookie-preserved known =
+    let cookie = known.in-Some.field-0.now.now in
+    let pair : List ℕ × List ℕ = (cookie.name, cookie.value) in
+    let left = named_values (seen known.borrow-next.new) in
+    grind (append_assoc, append-nil, sent_more pair left)
+
+pub cookies-jar-header_of-returns {𝓁} : needs.cookies-jar-header_of-returns-goal {𝓁}
+cookies-jar-header_of-returns known = grind (append-nil)
+
+mod _ (to : Place) (count : ℕ) where
+  touched_goes : (kept : List Kept) → going to (touched to count kept) ≡ going to kept
+  touched_goes [] = refl
+  touched_goes (held ∷ rest) = by_bool (goes_to to held.cookie) (λ yes. grind only (yes, touched_goes rest))
+    λ no. grind only (no, touched_goes rest)
+
+  touched_of : (domain : List ℕ) (kept : List Kept)
+      → length (passing (is_of domain) (touched to count kept)) ≡ length (passing (is_of domain) kept)
+  touched_of domain [] = refl
+  touched_of domain (held ∷ rest) = by_bool (goes_to to held.cookie)
+    (λ yes. by_bool (is_of domain held) (λ is. grind only (yes, is, touched_of domain rest))
+      λ other. grind only (yes, other, touched_of domain rest))
+    λ no. grind only (no, touched_of domain rest)
+
+  touched_bounded : (kept : List Kept) → KeepsBounds kept → KeepsBounds (touched to count kept)
+  touched_bounded kept (all, each) =
+      (grind (length-map, all), λ domain. omega only (each domain, touched_of domain kept))
+
+pub cookies-jar-impl-CookieJar-header_for-invariant_of-self {𝓁} :
+    needs.cookies-jar-impl-CookieJar-header_for-invariant_of-self-goal {𝓁}
+cookies-jar-impl-CookieJar-header_for-invariant_of-self known = record {
+  keeps_bounds =
+    let is : known.borrow-deref_mut.new ≡ touched known.in_ok-place.field-0 known.next_use-last_use.result
+          known.fields_of-self.kept =
+      grind only (known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.touch.ensures.value) in
+    subst KeepsBounds (sym is) (touched_bounded _ _ _ known.invariant_of-self.keeps_bounds);
+}
+
+pub cookies-jar-impl-CookieJar-header_for-returns {𝓁} : needs.cookies-jar-impl-CookieJar-header_for-returns-goal {𝓁}
+cookies-jar-impl-CookieJar-header_for-returns known =
+    let to = known.in_ok-place.field-0 in
+    let same = touched_goes to known.next_use-last_use.result known.fields_of-self.kept in
+    grind (same)
