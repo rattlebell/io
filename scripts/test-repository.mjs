@@ -1,9 +1,16 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { devNull, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { text } from 'node:stream/consumers';
+
+export const checkoutFolder = join(import.meta.dirname, '..');
+
+export const readCheckoutFile = (path) =>
+{
+  return readFile(join(checkoutFolder, path), 'utf8');
+};
 
 // Git takes its repository from a variable such as GIT_DIR before the folder it runs in, so a test passes on none
 // of the git variables of its own process, and sets the identity of no person and no configuration of the machine.

@@ -3,16 +3,10 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { runGit, withTestRepository } from './test-repository.mjs';
+import { readCheckoutFile, runGit, withTestRepository } from './test-repository.mjs';
 
-const checkoutFolder = join(import.meta.dirname, '..');
-
-const readCheckoutFile = (path) =>
-{
-  return readFile(join(checkoutFolder, path), 'utf8');
-};
-
-// The file as a branch writes it that adds its own module after the example, with comments in words of its own.
+// The file as a branch writes it that adds its own module after the example. CONTRIBUTING.md allows no comment in it:
+// each branch would word one its own way, and the merge would then give the head twice. So one in the example fails.
 const buildAfterExample = (example, module) =>
 {
   return example.replaceAll('Source', module).replaceAll(/^--.*$/gmu, `-- About ${module}.`);

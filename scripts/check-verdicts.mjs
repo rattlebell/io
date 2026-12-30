@@ -2,18 +2,11 @@
 // proven. It needs the proof kit, which scripts/check.sh does without, so it is no *.test.mjs and has a step of its own
 // in the job verified-build: node --test scripts/check-verdicts.mjs.
 import assert from 'node:assert/strict';
-import { readFile, symlink } from 'node:fs/promises';
+import { symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
-import { runTestScript } from './test-repository.mjs';
-
-const checkoutFolder = join(import.meta.dirname, '..');
-
-const readCheckoutFile = (path) =>
-{
-  return readFile(join(checkoutFolder, path), 'utf8');
-};
+import { checkoutFolder, readCheckoutFile, runTestScript } from './test-repository.mjs';
 
 const { rattle } = JSON.parse(await readCheckoutFile('tests/rattlebell.json'));
 const lock = JSON.parse(await readCheckoutFile('tests/rattlebell.lock'));
