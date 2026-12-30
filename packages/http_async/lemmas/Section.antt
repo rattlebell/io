@@ -9,9 +9,10 @@ from Rattle.rattlebell__http_async.specs.Lemmas.Lists use place_within
 from Rattle.rattlebell__http_async.specs.Lemmas.Reading use
     Sound, grown, leaves_all, leaves_less, leaves_shorter, sound_behind
 from Rattle.rattlebell__http_async.specs.Lemmas.Text use trimmed_shorter
-from Rattle.rattlebell__http_async.specs.Lines use
-    HeadersFit, Read, SectionRead, after_field, after_line, fields_size, gives, next_line, read_lines, read_section,
-    refuses, waits, with_line
+from Rattle.rattlebell__http_async.specs.Lines use with_line
+from Rattle.rattlebell__http_async.specs.Reading use Read, gives, refuses, waits
+from Rattle.rattlebell__http_async.specs.Section use
+    HeadersFit, SectionRead, after_field, after_line, fields_size, next_line, read_lines, read_section
 from Rattle.rattlebell__http_async.specs.Syntax use is_byte, token_fault, trimmed, value_fault
 from Rattle.rattlebell__http_async.types use
     HeadersTooLarge, message-headers-Field, message-headers-Headers, protocol-fault-Fault, protocol-section-Section

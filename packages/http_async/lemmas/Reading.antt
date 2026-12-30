@@ -2,7 +2,7 @@
 -- more bytes change.
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
-from Rattle.rattlebell__http_async.specs.Lines use Read, after_read, gives, refuses, waits
+from Rattle.rattlebell__http_async.specs.Reading use Read, after_read, gives, refuses, waits
 from native.List use length, lengths
 from std.List use List, [], append_assoc, ◌++◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌

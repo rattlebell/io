@@ -1,5 +1,5 @@
 -- What the headers of a request say about its body and its connection, RFC 9112, sections 6 and 9, and RFC 9110,
--- sections 7.8 and 10.1.1. Only the contracts of private functions write these words, so they can change with them.
+-- sections 7.8 and 10.1.1.
 
 from Prim.Native.Nat use ℕ
 from Rattle.core.specs.Sequences.Slice.Nested use flattened

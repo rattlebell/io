@@ -11,8 +11,9 @@ from Rattle.rattlebell__http_async.specs.Lemmas.Lines use line_grows, line_sound
 from Rattle.rattlebell__http_async.specs.Lemmas.Reading use
     Sound, grown, grown_after, leaves_all, sound_after, sound_behind
 from Rattle.rattlebell__http_async.specs.Lemmas.Section use SectionFits, line_due, section_grows, section_sound
-from Rattle.rattlebell__http_async.specs.Lines use
-    HeadersFit, Read, after_read, data_of, gives, line_of, read_section, refuses, waits
+from Rattle.rattlebell__http_async.specs.Lines use line_of
+from Rattle.rattlebell__http_async.specs.Reading use Read, after_read, data_of, gives, refuses, waits
+from Rattle.rattlebell__http_async.specs.Section use HeadersFit, read_section
 from Rattle.rattlebell__http_async.types use
     BodyTooLarge, Chunk, End, SizeLine, Trailers, protocol-chunked-ChunkedBody, protocol-chunked-ChunkedPart,
     protocol-chunked-Phase, protocol-decoder-Event, protocol-decoder-State, protocol-fault-Fault, protocol-limits-Limits

@@ -2,7 +2,8 @@ from RattleGenerated.Prelude use ThisTarget
 mod Section ⦃this_target : ThisTarget⦄ where
 
 from Rattle.rattlebell__http_async.crate.given use protocol-section-impl-Section-read-given
-from Rattle.rattlebell__http_async.specs.Lines use read_section, unread
+from Rattle.rattlebell__http_async.specs.Reading use unread
+from Rattle.rattlebell__http_async.specs.Section use read_section
 from native.List use length
 from std.Path use ◌≡◌
 

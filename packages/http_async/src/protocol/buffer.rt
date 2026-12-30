@@ -26,21 +26,21 @@ impl fmt::Debug for Buffer {
 impl Buffer {
     #[total]
     pub(super) fn new() -> Buffer
-        ensures { specs.lines.unread result ≡ [] }
+        ensures { specs.reading.unread result ≡ [] }
     {
         Buffer { bytes: Vec::new(), start: 0, searched: 0 }
     }
 
     #[total]
     pub(super) fn is_empty(&self) -> bool
-        ensures { result ≡ specs.syntax.is_empty (specs.lines.unread self.now) }
+        ensures { result ≡ specs.syntax.is_empty (specs.reading.unread self.now) }
     {
         self.start == self.bytes.len()
     }
 
     #[total]
     pub(super) fn feed(&mut self, bytes: &[u8])
-        ensures { specs.lines.unread self.new ≡ specs.lines.unread self.old ++ bytes.now }
+        ensures { specs.reading.unread self.new ≡ specs.reading.unread self.old ++ bytes.now }
     {
         self.bytes.drain(..self.start);
         self.searched -= self.start;
@@ -52,8 +52,8 @@ impl Buffer {
     #[total]
     pub(super) fn take_data(&mut self, left: &mut u64) -> Option<Vec<u8>>
         ensures {
-            specs.lines.as_read (Ok result) left.new (specs.lines.unread self.new)
-              ≡ specs.lines.data_of left.old (specs.lines.unread self.old)
+            specs.reading.as_read (Ok result) left.new (specs.reading.unread self.new)
+              ≡ specs.reading.data_of left.old (specs.reading.unread self.old)
         }
     {
         let there = self.bytes.len() - self.start;
@@ -73,8 +73,8 @@ impl Buffer {
     #[total]
     pub(super) fn take_line(&mut self, most: usize, too_long: Fault) -> Result<Option<&[u8]>, Fault>
         ensures {
-            specs.lines.as_read (specs.message.in_ok specs.referent result) tt (specs.lines.unread self.new)
-              ≡ specs.lines.line_of most too_long (specs.lines.unread self.old)
+            specs.reading.as_read (specs.message.in_ok specs.referent result) tt (specs.reading.unread self.new)
+              ≡ specs.lines.line_of most too_long (specs.reading.unread self.old)
         }
     {
         let line_feed = self.bytes[self.searched..].iter().position(|byte| *byte == b'\n');
@@ -101,7 +101,7 @@ impl Buffer {
 
     #[total]
     pub(super) fn into_unread(mut self) -> Vec<u8>
-        ensures { result ≡ specs.lines.unread self }
+        ensures { result ≡ specs.reading.unread self }
     {
         self.bytes.drain(..self.start);
         self.bytes

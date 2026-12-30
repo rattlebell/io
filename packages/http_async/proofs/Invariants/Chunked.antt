@@ -4,7 +4,7 @@ mod Chunked ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
 from Rattle.rattlebell__http_async.crate.given use protocol-chunked-impl-ChunkedBody-read-given
 from Rattle.rattlebell__http_async.specs.Chunked use most_extensions, read_chunked
-from Rattle.rattlebell__http_async.specs.Lines use unread
+from Rattle.rattlebell__http_async.specs.Reading use unread
 from Rattle.rattlebell__http_async.types use SizeLine, Trailers, protocol-chunked-Phase
 from std.Path use ◌≡◌
 

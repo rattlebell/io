@@ -1,5 +1,4 @@
--- The target of a request, RFC 9112, section 3.2, and the host it is for, RFC 9110, section 7.2. Only the contracts of
--- private functions write these words, so they can change with them.
+-- The target of a request, RFC 9112, section 3.2, and the host it is for, RFC 9110, section 7.2.
 
 from Prim.Native.Nat use ℕ
 from Rattle.core.specs.Text.Char use is_ascii_graphic
@@ -12,11 +11,10 @@ from Rattle.rattlebell__http_async.types use
     Connect, Host, Options, Path, Server, Tunnel, message-headers-Headers, message-method-Method,
     message-request-Authority, message-request-Target, message-request-Version, protocol-fault-Fault
 from Rattle.rattlebell__url.specs.Parse use parsed
-from Rattle.rattlebell__url.specs.Results use is_some
 from Rattle.rattlebell__url.specs.Url use fragment, host_str, path, port, query, scheme, user_info
 from Rattle.rattlebell__url.types use url-Url
 from RattleGenerated.Prelude use Err, Ok, Result
-from RattleLanguage.Options use all
+from RattleLanguage.Options use all, is_some
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some

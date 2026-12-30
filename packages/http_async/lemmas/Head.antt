@@ -10,8 +10,9 @@ from Rattle.rattlebell__http_async.specs.Lemmas.Lines use line_grows, line_sound
 from Rattle.rattlebell__http_async.specs.Lemmas.Reading use
     Sound, grown, grown_after, leaves_all, sound_after, sound_behind
 from Rattle.rattlebell__http_async.specs.Lemmas.Section use SectionFits, line_due, section_grows, section_sound
-from Rattle.rattlebell__http_async.specs.Lines use
-    HeadersFit, after_read, gives, line_of, new_section, read_section, refuses
+from Rattle.rattlebell__http_async.specs.Lines use line_of
+from Rattle.rattlebell__http_async.specs.Reading use after_read, gives, refuses
+from Rattle.rattlebell__http_async.specs.Section use HeadersFit, new_section, read_section
 from Rattle.rattlebell__http_async.specs.Syntax use is_empty
 from Rattle.rattlebell__http_async.specs.Target use authority_of
 from Rattle.rattlebell__http_async.types use
