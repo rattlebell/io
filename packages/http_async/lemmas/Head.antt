@@ -1,0 +1,142 @@
+-- What `read_head` makes of a text: more bytes behind it change nothing that was read, the head it gives is within the
+-- limits, and its body has one length.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.rattlebell__http_async.specs.Head use
+    HeadRead, behind_first_line, behind_request_line, joined_head, read_fields, read_first_line, read_head,
+    read_request_line, request_line_of
+from Rattle.rattlebell__http_async.specs.Lemmas.Framing use HasOneLength, one_length
+from Rattle.rattlebell__http_async.specs.Lemmas.Lines use line_grows, line_sound
+from Rattle.rattlebell__http_async.specs.Lemmas.Reading use
+    Sound, grown, grown_after, grown_result, leaves_all, sound_after, sound_behind, sound_result
+from Rattle.rattlebell__http_async.specs.Lemmas.Section use SectionFits, line_due, section_grows, section_sound
+from Rattle.rattlebell__http_async.specs.Lines use line_of
+from Rattle.rattlebell__http_async.specs.Section use HeadersFit, new_section, read_section
+from Rattle.rattlebell__http_async.specs.Target use authority_of
+from Rattle.rattlebell__http_async.types use
+    Fields, RequestLineTooLong, message-headers-Headers, message-request-Authority, message-request-Request,
+    protocol-fault-Fault, protocol-framing-Head, protocol-head-PartialHead, protocol-head-RequestLine,
+    protocol-limits-Limits, protocol-section-Section
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option
+from std.Path use refl, subst, sym, ◌≡◌
+
+mod _ (limits : protocol-limits-Limits) where
+  -- ---- More bytes
+
+  fields_grow_on : (line : protocol-head-RequestLine) (section : protocol-section-Section) (text more : List ℕ)
+      → read_fields limits line section (text ++ more) ≡ grown (read_head limits) more (read_fields limits line section text)
+  fields_grow_on line section text more =
+      grown_after read_section (read_head limits) section text more (section_grows section text more) (λ _ _. refl)
+        (λ headers next rest _. grown_result (read_head limits) more rest (λ _. refl) (joined_head limits line headers))
+
+  behind_grows : (line rest more : List ℕ)
+      → behind_request_line limits line (rest ++ more)
+        ≡ grown (read_head limits) more (behind_request_line limits line rest)
+  behind_grows line rest more =
+      grown_result (read_head limits) more rest (λ line. fields_grow_on line (new_section limits) rest more)
+        (request_line_of line)
+
+  request_line_grows : (text more : List ℕ)
+      → read_request_line limits (text ++ more) ≡ grown (read_head limits) more (read_request_line limits text)
+  request_line_grows text more =
+      grown_after (λ _. line_of limits.request_line RequestLineTooLong) (read_head limits) tt text more
+        (line_grows limits.request_line RequestLineTooLong text more) (λ _ _. refl)
+        (λ line _ rest _. behind_grows line rest more)
+
+  behind_first_grows : (line rest more : List ℕ)
+      → behind_first_line limits line (rest ++ more)
+        ≡ grown (read_head limits) more (behind_first_line limits line rest)
+  behind_first_grows [] rest more = request_line_grows rest more
+  behind_first_grows (x ∷ line) rest more = behind_grows (x ∷ line) rest more
+
+  first_line_grows : (text more : List ℕ)
+      → read_first_line limits (text ++ more) ≡ grown (read_head limits) more (read_first_line limits text)
+  first_line_grows text more =
+      grown_after (λ _. line_of limits.request_line RequestLineTooLong) (read_head limits) tt text more
+        (line_grows limits.request_line RequestLineTooLong text more) (λ _ _. refl)
+        (λ line _ rest _. behind_first_grows line rest more)
+
+  pub head_grows : (partial : protocol-head-PartialHead) (text more : List ℕ)
+      → read_head limits partial (text ++ more) ≡ grown (read_head limits) more (read_head limits partial text)
+  head_grows (protocol-head-PartialHead.RequestLine true) text more = request_line_grows text more
+  head_grows (protocol-head-PartialHead.RequestLine false) text more = first_line_grows text more
+  head_grows (Fields line section) text more = fields_grow_on line section text more
+
+  -- ---- What a head keeps
+
+  abbrev pub PartialFits : protocol-head-PartialHead → Type 0
+  PartialFits (protocol-head-PartialHead.RequestLine _) = ⊤
+  PartialFits (Fields _ section) = SectionFits limits section
+
+  -- The longest line it takes, with the carriage return.
+  abbrev pub head_due : protocol-head-PartialHead → ℕ
+  head_due (protocol-head-PartialHead.RequestLine _) = limits.request_line + 1
+  head_due (Fields _ section) = line_due section
+
+  -- Its headers are within the limits, and they give its body one length.
+  abbrev pub HeadFits : protocol-framing-Head → Type 0
+  HeadFits head = HeadersFit limits head.request.headers
+      × HasOneLength limits.body head.request.version head.request.headers head.body
+
+  abbrev pub IsSoundHead : (Fits : Type 0) (least : ℕ) (text : List ℕ) → HeadRead → Type 0
+  IsSoundHead Fits least text = Sound Fits (λ _. least) text PartialFits head_due (λ head _. HeadFits head)
+
+  joined_fits : (line : protocol-head-RequestLine) (headers : message-headers-Headers) (head : protocol-framing-Head)
+      → joined_head limits line headers ≡ Ok head → HeadersFit limits headers → HeadFits head
+  joined_fits line headers head is fits = by_authority (authority_of line.version headers line.authority) refl
+    where
+    by_authority : (found : Result (Option message-request-Authority) protocol-fault-Fault)
+        → authority_of line.version headers line.authority ≡ found → HeadFits head
+    by_authority (Err fault) found = absurd (grind only (is, found))
+    by_authority (Ok authority) found =
+        let request : message-request-Request ⊤ = record {
+          method = line.method;
+          target = line.target;
+          authority = authority;
+          version = line.version;
+          headers = headers;
+          body = tt
+        } in
+        let (same, one) = one_length limits.body request head (grind only (is, found)) in
+        let Of : message-request-Request ⊤ → Type 0 = λ it. HeadersFit limits it.headers
+          × HasOneLength limits.body it.version it.headers head.body in
+        subst Of (sym same) (fits, one)
+
+  fields_sound : (line : protocol-head-RequestLine) (section : protocol-section-Section) (text : List ℕ)
+      → IsSoundHead (PartialFits (Fields line section)) 1 text (read_fields limits line section text)
+  fields_sound line section text =
+      sound_after (λ fits. fits) (λ next _ fits. (fits, omega))
+        (λ headers next rest _. sound_result (joined_head limits line headers) λ head is.
+          (leaves_all rest, λ (_, fits). joined_fits line headers head is fits))
+        (read_section section text) (section_sound limits section text)
+
+  behind_sound : {Fits : Type 0} (line rest : List ℕ) → IsSoundHead Fits 0 rest (behind_request_line limits line rest)
+  behind_sound line rest = sound_result (request_line_of line) λ line _.
+      let section = new_section limits in
+      sound_behind (leaves_all rest) (λ _. omega) (λ _. (grind, grind)) (read_fields limits line section rest)
+        (fields_sound line section rest)
+
+  request_line_sound : {Fits : Type 0} (text : List ℕ) → IsSoundHead Fits 1 text (read_request_line limits text)
+  request_line_sound text =
+      sound_after (λ _. tt) (λ _ _ _. (tt, omega)) (λ line _ rest _. behind_sound line rest)
+        (line_of limits.request_line RequestLineTooLong text) (line_sound limits.request_line RequestLineTooLong text)
+
+  behind_first_sound : {Fits : Type 0} (line rest : List ℕ)
+      → IsSoundHead Fits 0 rest (behind_first_line limits line rest)
+  behind_first_sound [] rest =
+      sound_behind (leaves_all rest) (λ _. omega) (λ it. it) (read_request_line limits rest) (request_line_sound rest)
+  behind_first_sound (x ∷ line) rest = behind_sound (x ∷ line) rest
+
+  first_line_sound : {Fits : Type 0} (text : List ℕ) → IsSoundHead Fits 1 text (read_first_line limits text)
+  first_line_sound text =
+      sound_after (λ _. tt) (λ _ _ _. (tt, omega)) (λ line _ rest _. behind_first_sound line rest)
+        (line_of limits.request_line RequestLineTooLong text) (line_sound limits.request_line RequestLineTooLong text)
+
+  pub head_sound : (partial : protocol-head-PartialHead) (text : List ℕ)
+      → IsSoundHead (PartialFits partial) 1 text (read_head limits partial text)
+  head_sound (protocol-head-PartialHead.RequestLine true) text = request_line_sound text
+  head_sound (protocol-head-PartialHead.RequestLine false) text = first_line_sound text
+  head_sound (Fields line section) text = fields_sound line section text

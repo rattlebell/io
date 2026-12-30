@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Head ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.rattlebell__http_async.crate.given use protocol-head-impl-PartialHead-read-given
+from Rattle.rattlebell__http_async.specs.Head use read_head
+from Rattle.rattlebell__http_async.specs.Reading use unread
+from Rattle.rattlebell__http_async.types use Fields, protocol-head-PartialHead
+from std.Bool use false, true
+from std.Path use ◌≡◌
+
+-- How many parts of a head stand before its fields: an empty line, and the request line.
+abbrev pub parts_before : protocol-head-PartialHead → ℕ
+parts_before (protocol-head-PartialHead.RequestLine false) = 2
+parts_before (protocol-head-PartialHead.RequestLine true) = 1
+parts_before (Fields _ _) = 0
+
+-- What is still to be read comes to what the whole text comes to.
+abbrev pub protocol-head-impl-PartialHead-read {𝓁} : protocol-head-impl-PartialHead-read-given {𝓁, _}
+protocol-head-impl-PartialHead-read = record {
+  loop-self = λ now.
+      read_head now.limits.now now.self.old (unread now.buffer.old)
+      ≡ read_head now.limits.now now.self-initial.old (unread now.buffer-initial.old);
+  loop-self-measure = λ now. parts_before now.self;
+}

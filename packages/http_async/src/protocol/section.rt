@@ -5,7 +5,7 @@ use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 use super::buffer::Buffer;
 use super::fault::Fault;
 use super::limits::Limits;
-use crate::message::Headers;
+use crate::message::{split_at_byte, to_text, Headers};
 
 /// The bytes of a carriage return and a line feed.
 const LINE_BREAK: usize = 2;
@@ -14,30 +14,42 @@ const LINE_BREAK: usize = 2;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Section {
     headers: Headers,
-    /// The bytes of the lines read so far, with their line breaks.
-    size: usize,
+    /// The bytes that the lines to come may still have, with their line breaks.
+    bytes_left: usize,
+    /// The headers that may still come.
+    fields_left: usize,
 }
 
 impl Section {
-    pub(super) fn new() -> Section {
-        Section { headers: Headers::new(), size: 0 }
+    #[total]
+    pub(super) fn new(limits: &Limits) -> Section
+        ensures { result ≡ specs.section.new_section limits.now }
+    {
+        Section { headers: Headers::new(), bytes_left: limits.headers, fields_left: limits.header_count }
     }
 
     /// Reads the lines that are there, and gives the headers once the empty line came.
-    pub(super) fn read(&mut self, buffer: &mut Buffer, limits: &Limits) -> Result<Option<Headers>, Fault> {
+    #[total]
+    pub(super) fn read(&mut self, buffer: &mut Buffer) -> Result<Option<Headers>, Fault>
+        ensures {
+            specs.reading.as_read result self.new (specs.reading.unread buffer.new)
+              ≡ specs.section.read_section self.old (specs.reading.unread buffer.old)
+        }
+    {
         loop {
-            let left = limits.headers.saturating_sub(self.size + LINE_BREAK);
-            let Some(line) = buffer.take_line(left, Fault::HeadersTooLarge)? else {
+            let most = self.bytes_left.saturating_sub(LINE_BREAK);
+            let Some(line) = buffer.take_line(most, Fault::HeadersTooLarge)? else {
                 return Ok(None);
             };
             if line.is_empty() {
                 return Ok(Some(std::mem::replace(&mut self.headers, Headers::new())));
             }
-            if self.headers.len() >= limits.header_count {
+            if self.fields_left == 0 {
                 return Err(Fault::HeadersTooLarge);
             }
-            self.size += line.len() + LINE_BREAK;
             append_line(&mut self.headers, line)?;
+            self.bytes_left -= line.len() + LINE_BREAK;
+            self.fields_left -= 1;
         }
     }
 }
@@ -47,7 +59,7 @@ impl Section {
 fn append_line(headers: &mut Headers, line: &[u8]) -> Result<(), Fault>
     ensures { specs.message.Changes (specs.lines.with_line headers.old line.now) headers.old result headers.new }
 {
-    let colon = line.iter().position(|byte| *byte == b':').ok_or(Fault::HeaderLine)?;
-    let name = std::str::from_utf8(&line[..colon]).map_err(|_| Fault::HeaderLine)?;
-    headers.append(name, &line[colon + 1..]).map_err(|_| Fault::HeaderLine)
+    let (name, value) = split_at_byte(line, b':').ok_or(Fault::HeaderLine)?;
+    let name = to_text(name).ok_or(Fault::HeaderLine)?;
+    headers.append(name, value).map_err(|_| Fault::HeaderLine)
 }

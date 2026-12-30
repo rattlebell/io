@@ -1,0 +1,48 @@
+-- What a reader makes of the bytes of a peer, whichever part of a message it reads.
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.rattlebell__http_async.types use protocol-buffer-Buffer, protocol-fault-Fault
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.List use drop, length, take
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- What a reader makes of a text: it waits for more, it gives a value, or it refuses the text. It goes on as the next
+-- reader, and leaves the rest of the text unread. After a refusal nobody reads on.
+pub data Read (Reader Value : Type 0) : Type 0 where
+  waits : (next : Reader) (rest : List ℕ) → Read Reader Value
+  gives : Value → (next : Reader) (rest : List ℕ) → Read Reader Value
+  refuses : protocol-fault-Fault → (rest : List ℕ) → Read Reader Value
+
+-- What a call made of its text, from its result, the reader after it, and what it left unread.
+abbrev pub as_read : {Reader Value : Type 0} → Result (Option Value) protocol-fault-Fault → (next : Reader)
+    (rest : List ℕ) → Read Reader Value
+as_read (Ok none) next rest = waits next rest
+as_read (Ok (some value)) next rest = gives value next rest
+as_read (Err fault) next rest = refuses fault rest
+
+-- What a reader makes of a text that hands it to a part of itself. `within` is the reader with the part as it goes on,
+-- and `on` says what follows a value of the part and the text behind it.
+abbrev pub after_read : {Part Item Reader Value : Type 0} → (within : Part → Reader)
+    (on : Item → (next : Part) (rest : List ℕ) → Read Reader Value) → Read Part Item → Read Reader Value
+after_read within on (waits next rest) = waits (within next) rest
+after_read within on (gives item next rest) = on item next rest
+after_read within on (refuses fault rest) = refuses fault rest
+
+-- What a reader makes of the `rest` behind a step that may fail. A fault refuses it, and `on` says what follows what
+-- the step made.
+abbrev pub after_result : {Made Reader Value : Type 0} → (on : Made → (rest : List ℕ) → Read Reader Value)
+    → Result Made protocol-fault-Fault → (rest : List ℕ) → Read Reader Value
+after_result on (Ok made) rest = on made rest
+after_result on (Err fault) rest = refuses fault rest
+
+-- The bytes that no request has taken yet.
+abbrev pub unread : protocol-buffer-Buffer → List ℕ
+unread buffer = drop buffer.start buffer.bytes
+
+-- The next bytes of a body of which `left` are to come, as many as are there. It gives no empty piece.
+abbrev pub data_of : (left : ℕ) (text : List ℕ) → Read ℕ (List ℕ)
+data_of left text = elim (take left text) [
+  | [] ↦ waits left text
+  | x ∷ piece ↦ gives (x ∷ piece) (left - length (x ∷ piece)) (drop (length (x ∷ piece)) text)
+]

@@ -18,4 +18,4 @@ pub use request::{Authority, Request, Target, Version};
 pub use response::Response;
 pub use status::Status;
 
-pub(crate) use syntax::{find_value_fault, is_same_name, trimmed};
+pub(crate) use syntax::{find_byte, find_value_fault, is_same_name, split_at_byte, to_text, trimmed};

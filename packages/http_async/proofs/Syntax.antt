@@ -2,11 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod Syntax ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌-◌
+from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
 from Rattle.core.specs.Lemmas.Traits.Listing use items, places
+from Rattle.core.specs.Text.Str use is_utf8
 use Rattle.rattlebell__http_async.crate.needs as needs
 from Rattle.rattlebell__http_async.specs.Lemmas.Text use case_ignored, end_dropped, last_stays
 from Rattle.rattlebell__http_async.specs.Syntax use
-    is_blank, is_token_byte, is_value_byte, without_blank_end, without_blank_start
+    is_blank, is_byte, is_token_byte, is_value_byte, without_blank_end, without_blank_start
 from native.List use length, take, take-append-drop
 from std.Bool use not, true
 from std.List use [], ◌++◌, ◌∷◌
@@ -28,6 +31,16 @@ message-syntax-find_value_fault-returns known =
     let found = places {test = λ byte. not (is_value_byte byte)} known.position.ensures.value
       (items known.iter.ensures.value) (grind) in
     grind (found)
+
+pub message-syntax-to_text-returns {𝓁} : needs.message-syntax-to_text-returns-goal {𝓁}
+message-syntax-to_text-returns known =
+    let text = known.args.bytes.now in
+    by_bool (is_utf8 text) (λ is. grind (is, test_out text is)) (λ is_not. grind (is_not, test_in {bytes = text}))
+
+pub message-syntax-find_byte-returns-clause-gives {𝓁} : needs.message-syntax-find_byte-returns-clause-gives-goal {𝓁}
+message-syntax-find_byte-returns-clause-gives known =
+    places {test = is_byte known.args.byte} known.position.ensures.value (items known.iter.ensures.value) (grind)
+      ∙ grind
 
 pub message-syntax-trimmed-loop-content-2-preserved {𝓁} : needs.message-syntax-trimmed-loop-content-2-preserved-goal {𝓁}
 message-syntax-trimmed-loop-content-2-preserved known =

@@ -1,0 +1,104 @@
+-- The target of a request, RFC 9112, section 3.2, and the host it is for, RFC 9110, section 7.2.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Text.Char use is_ascii_graphic
+from Rattle.core.specs.Text.Str use in_lowercase, is_utf8
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__http_async.specs.Framing use is_http11
+from Rattle.rattlebell__http_async.specs.Message use in_ok, values_of
+from Rattle.rattlebell__http_async.specs.Syntax use cut_at, is_byte, is_empty, same_name, starts_with
+from Rattle.rattlebell__http_async.types use
+    Connect, Host, Options, Path, Server, Tunnel, message-headers-Headers, message-method-Method,
+    message-request-Authority, message-request-Target, message-request-Version, protocol-fault-Fault
+from Rattle.rattlebell__url.specs.Parse use parsed
+from Rattle.rattlebell__url.specs.Url use fragment, host_str, path, port, query, scheme, user_info
+from Rattle.rattlebell__url.types use url-Url
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use all, is_some
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+
+-- ---- The authority of a URI, RFC 9110, sections 4.2 and 7.2
+
+-- A recipient refuses a user info, and a host that is empty.
+abbrev pub authority_in : url-Url → Option message-request-Authority
+authority_in url = elim (host_str url) [
+  | none ↦ none
+  | some host ↦
+      cond (is_empty host || is_some (user_info url)) none (some (record { host = in_lowercase host; port = port url }))
+]
+
+-- What a `Host` names. An empty one names nothing, since the target of the client has no authority.
+abbrev pub host_named : (value : List ℕ) → Result (Option message-request-Authority) protocol-fault-Fault
+host_named [] = Ok none
+host_named (x ∷ value) = cond (is_utf8 (x ∷ value)) (elim (parsed (bytes "//" ++ x ∷ value)) [
+    | Err _ ↦ Err Host
+    | Ok url ↦ cond (is_empty (path url) && not (is_some (query url)) && not (is_some (fragment url)))
+        (elim (authority_in url) [ none ↦ Err Host | some authority ↦ Ok (some authority) ]) (Err Host)
+  ]) (Err Host)
+
+-- That of the target wins, but the `Host` beside it has to be a valid one. HTTP/1.1 asks for exactly one.
+abbrev pub authority_of : message-request-Version → message-headers-Headers
+    → (of_target : Option message-request-Authority) → Result (Option message-request-Authority) protocol-fault-Fault
+authority_of version headers of_target = elim (values_of headers (bytes "host")) [
+  | [] ↦ cond (is_http11 version) (Err Host) (Ok of_target)
+  | value ∷ more ↦ cond (is_empty more)
+      (in_ok (λ of_host. elim of_target [ some authority ↦ some authority | none ↦ of_host ]) (host_named value))
+      (Err Host)
+]
+
+-- ---- The target, RFC 9112, section 3.2
+
+-- A target, and its authority where it is an absolute URI.
+abbrev pub Targeted : Type 0
+Targeted = message-request-Target × Option message-request-Authority
+
+abbrev pub is_connect : message-method-Method → Bool
+is_connect Connect = true
+is_connect _ = false
+
+abbrev pub is_options : message-method-Method → Bool
+is_options Options = true
+is_options _ = false
+
+-- A client leaves more bytes unescaped than RFC 3986 allows, such as `[` and `|`, and no reader takes them for another.
+abbrev pub is_target_byte : ℕ → Bool
+is_target_byte byte = is_ascii_graphic byte && not (is_byte 0x23 byte)
+
+abbrev pub is_origin_form : (text : List ℕ) → Bool
+is_origin_form text = starts_with 0x2f text && all is_target_byte text
+
+abbrev pub origin_target : (text : List ℕ) → message-request-Target
+origin_target text = elim (cut_at 0x3f text) [
+  | none ↦ Path text none
+  | some (path, query) ↦ Path path (some query)
+]
+
+abbrev pub is_http : url-Url → Bool
+is_http url = elim (scheme url) [
+  | none ↦ false
+  | some scheme ↦ same_name scheme (bytes "http") || same_name scheme (bytes "https")
+]
+
+-- An absolute URI without a path asks for the root, and with `OPTIONS` and no query for the server as a whole.
+abbrev pub absolute_target : (for_options : Bool) (path : List ℕ) (query : Option (List ℕ)) → message-request-Target
+absolute_target for_options (x ∷ path) query = Path (x ∷ path) query
+absolute_target for_options [] (some query) = Path (bytes "/") (some query)
+absolute_target for_options [] none = cond for_options Server (Path (bytes "/") none)
+
+abbrev pub absolute_form : (for_options : Bool) → url-Url → Result Targeted protocol-fault-Fault
+absolute_form for_options url = cond (is_http url && not (is_some (fragment url))) (elim (authority_in url) [
+    | none ↦ Err protocol-fault-Fault.Target
+    | some authority ↦ Ok (absolute_target for_options (path url) (query url), some authority)
+  ]) (Err protocol-fault-Fault.Target)
+
+abbrev pub target_of : message-method-Method → (text : List ℕ) → Result Targeted protocol-fault-Fault
+target_of method text =
+    cond (is_connect method) (Err Tunnel)
+      (cond (is_options method && text_eq text (bytes "*")) (Ok (Server, none))
+        (cond (is_origin_form text) (Ok (origin_target text, none)) (elim (parsed text) [
+            | Err _ ↦ Err protocol-fault-Fault.Target
+            | Ok url ↦ absolute_form (is_options method) url
+          ])))

@@ -45,49 +45,69 @@ enum State {
 
 impl Decoder {
     /// A decoder at the start of a connection.
-    pub fn new(limits: Limits) -> Decoder {
+    #[total]
+    pub fn new(limits: Limits) -> Decoder
+        ensures { specs.decoder.held result ≡ specs.decoder.new_held limits }
+    {
         Decoder { limits, buffer: Buffer::new(), state: State::Head(PartialHead::new()) }
     }
 
     /// Adds the next bytes of the peer.
-    pub fn feed(&mut self, bytes: &[u8]) {
+    #[total]
+    pub fn feed(&mut self, bytes: &[u8])
+        ensures { specs.decoder.held self.new ≡ specs.decoder.fed (specs.decoder.held self.old) bytes.now }
+    {
         self.buffer.feed(bytes);
     }
 
     /// The next event of the bytes so far.
     ///
     /// After an `Err` it gives the same one for good, since nothing tells where a next request would start.
-    pub fn next(&mut self) -> Result<Event, Fault> {
-        let event = self.read_event();
-        if let Err(fault) = &event {
-            self.state = State::Broken(*fault);
+    #[total]
+    pub fn next(&mut self) -> Result<Event, Fault>
+        ensures { (result, specs.decoder.held self.new) ≡ specs.decoder.next_of (specs.decoder.held self.old) }
+    {
+        match self.read_event() {
+            Ok(event) => Ok(event.unwrap_or(Event::NeedMore)),
+            Err(fault) => {
+                self.state = State::Broken(fault);
+                Err(fault)
+            }
         }
-        event
     }
 
-    fn read_event(&mut self) -> Result<Event, Fault> {
+    /// `None` where the bytes so far end in the middle. After an `Err` the state means nothing: `next` replaces it with
+    /// `State::Broken`.
+    #[total]
+    fn read_event(&mut self) -> Result<Option<Event>, Fault>
+        ensures reads {
+            specs.reading.as_read result self.new.state (specs.reading.unread self.new.buffer)
+              ≡ specs.decoder.read_event self.old.limits self.old.state (specs.reading.unread self.old.buffer)
+        }
+        ensures keeps { self.new.limits ≡ self.old.limits }
+    {
         match &mut self.state {
             State::Head(partial) => {
                 let Some(head) = partial.read(&mut self.buffer, &self.limits)? else {
-                    return Ok(Event::NeedMore);
+                    return Ok(None);
                 };
                 self.state = match head.body {
                     BodyLength::Sized(length) => State::Sized(length),
-                    BodyLength::Chunked => State::Chunked(ChunkedBody::new()),
+                    BodyLength::Chunked => State::Chunked(ChunkedBody::new(&self.limits)),
                 };
-                Ok(Event::Head(head))
+                Ok(Some(Event::Head(head)))
             }
             State::Sized(0) => {
                 self.state = State::Head(PartialHead::new());
-                Ok(Event::End(Headers::new()))
+                Ok(Some(Event::End(Headers::new())))
             }
-            State::Sized(left) => Ok(self.buffer.take_data(left).map_or(Event::NeedMore, Event::Data)),
-            State::Chunked(body) => match body.read(&mut self.buffer, &self.limits)? {
-                ChunkedPart::NeedMore => Ok(Event::NeedMore),
-                ChunkedPart::Data(data) => Ok(Event::Data(data)),
-                ChunkedPart::End(trailers) => {
+            State::Sized(left) => Ok(self.buffer.take_data(left).map(|data| Event::Data(data))),
+            State::Chunked(body) => match body.read(&mut self.buffer)? {
+                None => Ok(None),
+                Some(ChunkedPart::Data(data)) => Ok(Some(Event::Data(data))),
+                Some(ChunkedPart::End(trailers)) => {
                     self.state = State::Head(PartialHead::new());
-                    Ok(Event::End(trailers))
+                    Ok(Some(Event::End(trailers)))
                 }
             },
             State::Broken(fault) => Err(*fault),
@@ -95,17 +115,26 @@ impl Decoder {
     }
 
     /// Whether the decoder stands between two requests with no byte of the next one.
-    pub fn is_untouched(&self) -> bool {
+    #[total]
+    pub fn is_untouched(&self) -> bool
+        ensures { result ≡ specs.decoder.is_idle (specs.decoder.held self.now) }
+    {
         self.buffer.is_empty() && matches!(&self.state, State::Head(partial) if partial.is_untouched())
     }
 
     /// Whether the decoder holds bytes that no event has given yet.
-    pub fn has_unread(&self) -> bool {
+    #[total]
+    pub fn has_unread(&self) -> bool
+        ensures { result ≡ not (specs.syntax.is_empty (specs.decoder.held self.now).unread) }
+    {
         !self.buffer.is_empty()
     }
 
     /// The bytes that no request has taken, which belong to the next protocol after an upgrade.
-    pub fn into_unread(self) -> Vec<u8> {
+    #[total]
+    pub fn into_unread(self) -> Vec<u8>
+        ensures { result ≡ (specs.decoder.held self).unread }
+    {
         self.buffer.into_unread()
     }
 }

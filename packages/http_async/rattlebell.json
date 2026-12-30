@@ -12,6 +12,6 @@
       "path": "../net_async",
       "version": "^0.1.0"
     },
-    "rattlebell__url": "^0.1.0"
+    "rattlebell__url": "^0.1.1"
   }
 }

@@ -24,18 +24,20 @@ pub protocol-number-parse_number-returns-then-not-all {𝓁} : needs.protocol-nu
 protocol-number-parse_number-returns-then-not-all known =
     sym (no_number known.args.radix known.args.text.now (sym (digits_checked known.before) ∙ known.if-not-all.is))
 
-pub protocol-number-parse_number-returns-in_err-ok {𝓁} : needs.protocol-number-parse_number-returns-in_err-ok-goal {𝓁}
-protocol-number-parse_number-returns-in_err-ok known =
+pub protocol-number-parse_number-returns-in_err-to_text {𝓁} :
+    needs.protocol-number-parse_number-returns-in_err-to_text-goal {𝓁}
+protocol-number-parse_number-returns-in_err-to_text known =
     let digits = sym (digits_checked known.before.before.before) ∙ known.if-not-all.is in
     absurd (grind (digits_are_text known.args.radix known.requires known.args.text.now digits))
 
 pub protocol-number-parse_number-returns {𝓁} : needs.protocol-number-parse_number-returns-goal {𝓁}
 protocol-number-parse_number-returns known =
     let radix = known.args.radix in
-    let each = digits_checked known.before.before.before in
-    let heard = known.in_ok-ok.field-0.now in
-    let same : heard ≡ known.args.text.now = grind in
+    let digits = sym (digits_checked known.before.before.before) ∙ known.if-not-all.is in
+    let heard = known.in_ok-to_text.field-0.now in
+    let same : heard ≡ known.args.text.now =
+      grind (digits_are_text radix known.requires known.args.text.now digits) in
     let parsed =
-      number_parsed radix known.requires heard known.from_str_radix.result
-        (grind only (each, known.if-not-all.is, same)) known.from_str_radix.ensures.parses in
-    grind only (parsed, same, known.ok-2.ensures.value)
+      number_parsed radix known.requires heard known.from_str_radix.result (grind only (digits, same))
+        known.from_str_radix.ensures.parses in
+    grind only (parsed, same, known.ok.ensures.value)

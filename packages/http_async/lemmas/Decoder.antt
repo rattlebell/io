@@ -1,0 +1,193 @@
+-- What `read_event` makes of a text: more bytes behind it change nothing that was read, each event takes bytes of the
+-- text, and a decoder keeps within its limits.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.rattlebell__http_async.specs.Chunked use in_chunk, read_chunked
+from Rattle.rattlebell__http_async.specs.Decoder use
+    EventRead, body_state, headers_held, most_unread, of_chunks, of_head, of_sized_data, read_event
+from Rattle.rattlebell__http_async.specs.Head use HeadRead, read_head
+from Rattle.rattlebell__http_async.specs.Lemmas.Chunked use
+    ChunkFits, IsSoundChunk, by_one, chunk_due, chunk_grows, chunk_sound, data_sound, first_of_chunk, first_of_data,
+    in_each_phase, part_size, piece_size, read_one, with_more
+from Rattle.rattlebell__http_async.specs.Lemmas.Framing use HasOneLength
+from Rattle.rattlebell__http_async.specs.Lemmas.Head use
+    HeadFits, PartialFits, head_due, head_grows, head_sound
+from Rattle.rattlebell__http_async.specs.Lemmas.Reading use Sound, grown, leaves_all, sound_after
+from Rattle.rattlebell__http_async.specs.Reading use Read, data_of, gives, refuses, waits
+from Rattle.rattlebell__http_async.specs.Section use HeadersFit
+from Rattle.rattlebell__http_async.types use
+    Broken, NeedMore, SizeLine, Trailers, message-headers-Headers, message-request-Version,
+    protocol-chunked-ChunkedPart, protocol-chunked-ChunkedBody, protocol-chunked-Phase, protocol-decoder-Event,
+    protocol-decoder-State, protocol-framing-BodyLength, protocol-head-PartialHead, protocol-limits-Limits
+from RattleGenerated.Prelude use ⊤
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- More bytes
+
+-- Within the data of a body, so that the next byte is one of the data.
+abbrev pub IsWithinData : protocol-decoder-State → Type 0
+IsWithinData (protocol-decoder-State.Sized _) = ⊤
+IsWithinData (protocol-decoder-State.Chunked body) = (left : ℕ) × (body.phase ≡ protocol-chunked-Phase.Data left)
+IsWithinData _ = ⊥
+
+-- What a reader gives as an event: nothing where it waits for more, and no empty piece.
+abbrev pub IsGiven : protocol-decoder-Event → (next : protocol-decoder-State) → Type 0
+IsGiven NeedMore next = ⊥
+IsGiven (protocol-decoder-Event.Head _) next = ⊤
+IsGiven (protocol-decoder-Event.Data piece) next = (1 ≤ length piece) × IsWithinData next
+IsGiven (protocol-decoder-Event.End _) next = ⊤
+
+abbrev pub event_size : protocol-decoder-Event → ℕ
+event_size (protocol-decoder-Event.Data piece) = piece_size piece
+event_size _ = 1
+
+mod _ (limits : protocol-limits-Limits) where
+  first_of_sized : (left x : ℕ) (text : List ℕ)
+      → read_one limits (protocol-decoder-State.Sized (suc left)) (x ∷ text)
+        ≡ gives (protocol-decoder-Event.Data [ x ]) (protocol-decoder-State.Sized left) text
+  first_of_sized = first_of_data of_sized_data protocol-decoder-State.Sized (λ _ _ _. refl) (λ _ _. refl)
+
+  pub data_goes_on : (state : protocol-decoder-State) → IsWithinData state → (count x : ℕ) (text : List ℕ)
+      → read_one limits (with_more (suc count) state) (x ∷ text)
+        ≡ gives (protocol-decoder-Event.Data [ x ]) (with_more count state) text
+  data_goes_on (protocol-decoder-State.Sized left) _ count x text =
+      let next : left + suc count ≡ suc (left + count) = omega in
+      ap (λ left. read_one limits (protocol-decoder-State.Sized left) (x ∷ text)) next
+        ∙ first_of_sized (left + count) x text
+  data_goes_on (protocol-decoder-State.Chunked body) (left, is) count x text =
+      let next : left + suc count ≡ suc (left + count) = omega in
+      ap (λ phase. read_one limits (at phase (suc count)) (x ∷ text)) is
+        ∙ ap (λ left. read_one limits (protocol-decoder-State.Chunked (in_chunk body left)) (x ∷ text)) next
+        ∙ first_of_chunk (in_chunk body (suc (left + count))) (left + count) x text
+        ∙ ap (λ phase. gives (protocol-decoder-Event.Data [ x ]) (at phase count) text) (sym is)
+    where
+    at : protocol-chunked-Phase → (more : ℕ) → protocol-decoder-State
+    at phase more = protocol-decoder-State.Chunked (elim phase [
+        | protocol-chunked-Phase.Data left ↦ in_chunk body (left + more)
+        | SizeLine ↦ body
+        | Trailers ↦ body
+      ])
+
+  data_goes_on (protocol-decoder-State.Head _) never count x text = elim never [ ]
+  data_goes_on (Broken _) never count x text = elim never [ ]
+
+  pub no_more : (state : protocol-decoder-State) → IsWithinData state → with_more 0 state ≡ state
+  no_more (protocol-decoder-State.Sized left) _ = grind
+  no_more (protocol-decoder-State.Chunked body) (left, is) = grind only (is)
+  no_more (protocol-decoder-State.Head _) never = elim never [ ]
+  no_more (Broken _) never = elim never [ ]
+
+  pub one_grows : (state : protocol-decoder-State) (text more : List ℕ)
+      → read_one limits state (text ++ more) ≡ grown (read_one limits) more (read_one limits state text)
+  one_grows (protocol-decoder-State.Head partial) text more =
+      ap (λ read. by_one (of_head limits read)) (head_grows limits partial text more)
+        ∙ by_read (read_head limits partial text)
+    where
+    by_read : (read : HeadRead) → by_one (of_head limits (grown (read_head limits) more read))
+        ≡ grown (read_one limits) more (by_one (of_head limits read))
+    by_read (waits _ _) = refl
+    by_read (gives _ _ _) = refl
+    by_read (refuses _ _) = refl
+  one_grows (protocol-decoder-State.Sized zero) text more = refl
+  one_grows (protocol-decoder-State.Sized (suc left)) [] more = refl
+  one_grows (protocol-decoder-State.Sized (suc left)) (x ∷ text) more =
+      first_of_sized left x (text ++ more) ∙ sym (ap (grown (read_one limits) more) (first_of_sized left x text))
+  one_grows (protocol-decoder-State.Chunked body) text more = chunk_grows limits more body text
+  one_grows (Broken fault) text more = refl
+
+  -- ---- What a decoder takes and keeps
+
+  -- The bytes an event takes at least. The end of a body of known length takes none.
+  abbrev pub least_taken : protocol-decoder-State → protocol-decoder-Event → ℕ
+  least_taken (protocol-decoder-State.Sized zero) _ = 0
+  least_taken _ event = event_size event
+
+  -- A decoder within its limits, where at most `room` bytes of the body may come yet.
+  abbrev pub StateFits : (room : ℕ) → protocol-decoder-State → Type 0
+  StateFits room (protocol-decoder-State.Head partial) = PartialFits limits partial
+  StateFits room (protocol-decoder-State.Sized left) = left ≤ room
+  StateFits room (protocol-decoder-State.Chunked body) = ChunkFits limits room body
+  StateFits room (Broken _) = ⊤
+
+  -- How many bytes of the body may come yet behind an event, where at most `room` might come before it.
+  abbrev pub room_after : (room : ℕ) → protocol-decoder-Event → ℕ
+  room_after room NeedMore = room
+  room_after room (protocol-decoder-Event.Head _) = limits.body
+  room_after room (protocol-decoder-Event.Data piece) = room - length piece
+  room_after room (protocol-decoder-Event.End _) = 0
+
+  -- An event within the limits: a head has headers within them and gives its body one length, a piece fits into the
+  -- room of the body, and the trailers are within the limits of the headers.
+  abbrev pub EventWithin : (room : ℕ) → protocol-decoder-Event → Type 0
+  EventWithin room NeedMore = ⊤
+  EventWithin room (protocol-decoder-Event.Head head) = HeadFits limits head
+  EventWithin room (protocol-decoder-Event.Data piece) = length piece ≤ room
+  EventWithin room (protocol-decoder-Event.End trailers) = HeadersFit limits trailers
+
+  -- What a reader gives is within the limits, and so is the decoder behind it.
+  abbrev pub EventFits : (room : ℕ) → protocol-decoder-Event → protocol-decoder-State → Type 0
+  EventFits room event next = IsGiven event next × EventWithin room event × StateFits (room_after room event) next
+
+  -- The longest line a decoder takes, with the carriage return. Data waits for no other byte.
+  abbrev pub event_due : protocol-decoder-State → ℕ
+  event_due (protocol-decoder-State.Head partial) = head_due limits partial
+  event_due (protocol-decoder-State.Sized _) = 0
+  event_due (protocol-decoder-State.Chunked body) = chunk_due body
+  event_due (Broken _) = 0
+
+  abbrev pub IsSoundEvent : (room : ℕ) (state : protocol-decoder-State) (text : List ℕ) → EventRead → Type 0
+  IsSoundEvent room state text =
+      Sound (StateFits room state) (least_taken state) text (StateFits room) event_due (EventFits room)
+
+  body_fits : (version : message-request-Version) (headers : message-headers-Headers)
+      (body : protocol-framing-BodyLength) → HasOneLength limits.body version headers body
+      → StateFits limits.body (body_state limits body)
+  body_fits version headers (protocol-framing-BodyLength.Sized length) (_, fits, _) = fits
+  body_fits version headers protocol-framing-BodyLength.Chunked _ = ((grind, grind), omega, omega)
+
+  pub event_sound : (room : ℕ) (state : protocol-decoder-State) (text : List ℕ)
+      → IsSoundEvent room state text (read_event limits state text)
+  event_sound room (protocol-decoder-State.Head partial) text =
+      sound_after (λ fits. fits) (λ _ _ fits. (fits, omega))
+        (λ head _ rest _.
+          (leaves_all rest, λ (_, fits).
+            (tt, fits, body_fits head.request.version head.request.headers head.body fits.1)))
+        (read_head limits partial text) (head_sound limits partial text)
+  event_sound room (protocol-decoder-State.Sized zero) text = (leaves_all text, λ _. (tt, (omega, omega), tt))
+  event_sound room (protocol-decoder-State.Sized (suc left)) text =
+      sound_after (λ _. tt) (λ next fits is. (omega only (fits, is), omega))
+        (λ piece next rest _.
+          (([], refl, omega), λ (fits, (some, sum)). ((some, tt), omega only (fits, sum), omega only (fits, sum))))
+        (data_of (suc left) text) (data_sound left text)
+  event_sound room (protocol-decoder-State.Chunked body) text =
+      by_read (read_chunked body text) (chunk_sound limits room body text)
+    where
+    by_read : (read : Read protocol-chunked-ChunkedBody protocol-chunked-ChunkedPart)
+        → IsSoundChunk limits room (ChunkFits limits room body) part_size text read
+        → IsSoundEvent room (protocol-decoder-State.Chunked body) text (of_chunks read)
+    by_read (waits _ _) sound = sound
+    by_read (gives (protocol-chunked-ChunkedPart.Data _) _ _) sound = sound
+    by_read (gives (protocol-chunked-ChunkedPart.End _) _ _) (left, fits) = (left, λ it. (tt, fits it, tt))
+    by_read (refuses _ _) left = left
+  event_sound room (Broken fault) text = leaves_all text
+
+  pub held_within : (room : ℕ) (state : protocol-decoder-State) → StateFits room state
+      → HeadersFit limits (headers_held state)
+  held_within room (protocol-decoder-State.Head (protocol-head-PartialHead.RequestLine _)) _ = (omega, omega)
+  held_within room (protocol-decoder-State.Head (protocol-head-PartialHead.Fields _ _)) (bytes, fields) =
+      (omega only bytes, omega only fields)
+  held_within room (protocol-decoder-State.Sized _) _ = (omega, omega)
+  held_within room (protocol-decoder-State.Chunked _) ((bytes, fields), _, _) = (omega only bytes, omega only fields)
+  held_within room (Broken _) _ = (omega, omega)
+
+  -- Whatever it reads, the line it waits for is no longer than the figure of all.
+  pub due_within : (room : ℕ) (state : protocol-decoder-State) → StateFits room state → event_due state ≤ most_unread limits
+  due_within room (protocol-decoder-State.Head (protocol-head-PartialHead.RequestLine _)) _ = grind
+  due_within room (protocol-decoder-State.Head (protocol-head-PartialHead.Fields _ _)) fits = grind (fits)
+  due_within room (protocol-decoder-State.Sized _) _ = omega
+  due_within room (protocol-decoder-State.Chunked body) (trailers, _, extensions) =
+      in_each_phase (λ body. chunk_due body ≤ most_unread limits) body (grind (extensions)) grind (λ _. grind)
+        (grind (trailers))
+  due_within room (Broken _) _ = omega

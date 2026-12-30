@@ -1,0 +1,119 @@
+-- What holds of any reader that hands its text to a part of itself: what it takes of the text, what it keeps, and what
+-- more bytes change.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.rattlebell__http_async.specs.Reading use Read, after_read, after_result, gives, refuses, waits
+from Rattle.rattlebell__http_async.types use protocol-fault-Fault
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.List use length, lengths
+from std.List use List, [], append_assoc, ◌++◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- What a read leaves unread
+
+-- `rest` is the text without the bytes a reader took from its front, `least` of them or more.
+abbrev pub Leaves : (least : ℕ) (text rest : List ℕ) → Type 0
+Leaves least text rest = (taken : List ℕ) × (text ≡ taken ++ rest) × (least ≤ length taken)
+
+pub leaves_all : (text : List ℕ) → Leaves 0 text text
+leaves_all text = ([], refl, omega)
+
+pub leaves_on : {front behind least : ℕ} {text middle rest : List ℕ} → Leaves front text middle
+    → Leaves behind middle rest → least ≤ front + behind → Leaves least text rest
+leaves_on {rest = rest} (taken, is, enough) (next, is', enough') sum =
+    (taken ++ next, is ∙ ap (λ it. taken ++ it) is' ∙ sym (append_assoc taken next rest),
+      grind (enough, enough', sum, lengths))
+
+pub leaves_shorter : {least : ℕ} {text rest : List ℕ} → Leaves least text rest → least + length rest ≤ length text
+leaves_shorter (taken, is, enough) = grind (is, enough, lengths)
+
+-- ---- What holds of each outcome
+
+-- A read of `text`: it leaves the text without what it took, which is `least` bytes or more where it gives a value. Under
+-- `Fits`, the next reader fits too, it waits with at most `most` bytes unread, and the value is a good one.
+abbrev pub Sound : {Reader Value : Type 0} → (Fits : Type 0) (least : Value → ℕ) (text : List ℕ)
+    (NextFits : Reader → Type 0) (most : Reader → ℕ) (IsGood : Value → Reader → Type 0) → Read Reader Value → Type 0
+Sound Fits least text NextFits most IsGood (waits next rest) =
+    Leaves 0 text rest × (Fits → NextFits next × (length rest ≤ most next))
+Sound Fits least text NextFits most IsGood (gives value next rest) =
+    Leaves (least value) text rest × (Fits → IsGood value next)
+Sound Fits least text NextFits most IsGood (refuses _ rest) = Leaves 0 text rest
+
+-- A read of the text behind `front` bytes or more that are taken already.
+pub sound_behind : {Reader Value : Type 0} {Fits Later : Type 0} {front : ℕ} {least behind : Value → ℕ}
+    {text middle : List ℕ} {NextFits : Reader → Type 0} {most : Reader → ℕ} {IsGood : Value → Reader → Type 0}
+    → Leaves front text middle → ((value : Value) → least value ≤ front + behind value) → (Fits → Later)
+    → (read : Read Reader Value) → Sound Later behind middle NextFits most IsGood read
+    → Sound Fits least text NextFits most IsGood read
+sound_behind left sum fits (waits next rest) (left', holds) = (leaves_on left left' omega, λ it. holds (fits it))
+sound_behind left sum fits (gives value next rest) (left', holds) =
+    (leaves_on left left' (sum value), λ it. holds (fits it))
+sound_behind left sum fits (refuses _ rest) left' = leaves_on left left' omega
+
+-- A reader is sound whose part is, where the part takes `front` bytes at least for a value and the reader goes on
+-- soundly behind it.
+pub sound_after : {Part Item Reader Value : Type 0} {Fits PartFits : Type 0} {front : Item → ℕ} {least : Value → ℕ}
+    {text : List ℕ} {NextFits : Part → Type 0} {most : Part → ℕ} {IsGood : Item → Part → Type 0}
+    {NextFits' : Reader → Type 0} {most' : Reader → ℕ} {IsGood' : Value → Reader → Type 0}
+    {within : Part → Reader} {on : Item → Part → List ℕ → Read Reader Value}
+    → (Fits → PartFits)
+    → ((next : Part) → Fits → NextFits next → NextFits' (within next) × (most next ≤ most' (within next)))
+    → ((item : Item) (next : Part) (rest : List ℕ) → Leaves (front item) text rest
+      → Sound (Fits × IsGood item next) (λ value. least value - front item) rest NextFits' most' IsGood'
+        (on item next rest))
+    → (read : Read Part Item) → Sound PartFits front text NextFits most IsGood read
+    → Sound Fits least text NextFits' most' IsGood' (after_read within on read)
+sound_after fits next_fits on_sound (waits next rest) (left, holds) =
+    (left, λ it.
+      let (next_is, bound) = holds (fits it) in
+      let (fits', more) = next_fits next it next_is in
+      (fits', omega only (bound, more)))
+sound_after {on = on} fits next_fits on_sound (gives item next rest) (left, holds) =
+    sound_behind left (λ _. omega) (λ it. (it, holds (fits it))) (on item next rest) (on_sound item next rest left)
+sound_after fits next_fits on_sound (refuses _ rest) left = left
+
+-- Behind a step that may fail, a reader is sound that goes on soundly with whatever the step makes.
+pub sound_result : {Made Reader Value : Type 0} {Fits : Type 0} {least : Value → ℕ} {rest : List ℕ}
+    {NextFits : Reader → Type 0} {most : Reader → ℕ} {IsGood : Value → Reader → Type 0}
+    {on : Made → List ℕ → Read Reader Value} (step : Result Made protocol-fault-Fault)
+    → ((made : Made) → step ≡ Ok made → Sound Fits least rest NextFits most IsGood (on made rest))
+    → Sound Fits least rest NextFits most IsGood (after_result on step rest)
+sound_result (Ok made) on_sound = on_sound made refl
+sound_result {rest = rest} (Err _) _ = leaves_all rest
+
+-- ---- More bytes
+
+-- What a reader makes of a text with more bytes behind it: nothing it gave or refused changes, and where it waited, it
+-- reads on.
+abbrev pub grown : {Reader Value : Type 0} → (read : Reader → List ℕ → Read Reader Value) → (more : List ℕ)
+    → Read Reader Value → Read Reader Value
+grown read more (waits next rest) = read next (rest ++ more)
+grown read more (gives value next rest) = gives value next (rest ++ more)
+grown read more (refuses fault rest) = refuses fault (rest ++ more)
+
+-- The same of a reader whose part grows so, and which grows so behind each value that the part gave.
+pub grown_after : {Part Item Reader Value : Type 0} {within : Part → Reader}
+    {on : Item → Part → List ℕ → Read Reader Value} (part : Part → List ℕ → Read Part Item)
+    (reader : Reader → List ℕ → Read Reader Value) (start : Part) (text more : List ℕ)
+    → part start (text ++ more) ≡ grown part more (part start text)
+    → ((next : Part) (text : List ℕ) → after_read within on (part next text) ≡ reader (within next) text)
+    → ((item : Item) (next : Part) (rest : List ℕ) → part start text ≡ gives item next rest
+      → on item next (rest ++ more) ≡ grown reader more (on item next rest))
+    → after_read within on (part start (text ++ more)) ≡ grown reader more (after_read within on (part start text))
+grown_after {Part} {Item} {within = within} {on = on} part reader start text more grows waits_so gives_so =
+    ap (after_read within on) grows ∙ by_read (part start text) refl
+  where
+  by_read : (read : Read Part Item) → part start text ≡ read
+      → after_read within on (grown part more read) ≡ grown reader more (after_read within on read)
+  by_read (waits next rest) _ = waits_so next (rest ++ more)
+  by_read (gives item next rest) is = gives_so item next rest is
+  by_read (refuses _ rest) _ = refl
+
+-- The same of a reader behind a step that may fail, which grows so behind whatever the step makes.
+pub grown_result : {Made Reader Value : Type 0} {on : Made → List ℕ → Read Reader Value}
+    (reader : Reader → List ℕ → Read Reader Value) (more rest : List ℕ)
+    → ((made : Made) → on made (rest ++ more) ≡ grown reader more (on made rest))
+    → (step : Result Made protocol-fault-Fault)
+    → after_result on step (rest ++ more) ≡ grown reader more (after_result on step rest)
+grown_result reader more rest made_so (Ok made) = made_so made
+grown_result reader more rest made_so (Err _) = refl

@@ -1,0 +1,26 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Chunked ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Rattle.rattlebell__http_async.crate.given use protocol-chunked-impl-ChunkedBody-read-given
+from Rattle.rattlebell__http_async.specs.Chunked use most_extensions, read_chunked
+from Rattle.rattlebell__http_async.specs.Reading use unread
+from Rattle.rattlebell__http_async.types use SizeLine, Trailers, protocol-chunked-Phase
+from std.Path use ◌≡◌
+
+-- How many phases a call can still pass: the end of a chunk, the line of a size, and what that line announces.
+abbrev pub phases_left : protocol-chunked-Phase → ℕ
+phases_left (protocol-chunked-Phase.Data zero) = 2
+phases_left SizeLine = 1
+phases_left (protocol-chunked-Phase.Data (suc _)) = 0
+phases_left Trailers = 0
+
+-- What is still to be read comes to what the whole text comes to.
+abbrev pub protocol-chunked-impl-ChunkedBody-read {𝓁} : protocol-chunked-impl-ChunkedBody-read-given {𝓁, _}
+protocol-chunked-impl-ChunkedBody-read = record {
+  loop-self = λ now.
+      (now.self.old.extensions_left ≤ most_extensions)
+      × (read_chunked now.self.old (unread now.buffer.old)
+        ≡ read_chunked now.self-initial.old (unread now.buffer-initial.old));
+  loop-self-measure = λ now. phases_left now.self.phase;
+}

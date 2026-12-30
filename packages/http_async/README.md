@@ -235,11 +235,33 @@ are total: none panics and each ends.
 - **A peer gets no longer than its settings.** Each method of `Pace` and of `HeadWait`, and each function of `pace`,
   gives exactly the time or the size that `specs/Pace.antt` states, for every `Duration` and with no overflow.
   `Pace::left` never gives more than the grace.
+- **The decoder reads what the specs state.** Each method of `Decoder` answers and leaves behind exactly what
+  `specs/Decoder.antt` gives for the bytes so far: the request line and its target, the headers, the length of the
+  body, the chunks, and the trailers, by RFC 9110 and RFC 9112, and the `Fault` of whatever it refuses.
 - `is_offered` answers exactly whether the protocol is among the offers. `Fault::status` gives the status that the
   tables above name for each `Fault`.
 
 `lemmas/Laws.antt` holds what follows for the proofs of a caller, who imports it from
-`Rattle.rattlebell__http_async.specs.Lemmas.Laws`:
+`Rattle.rattlebell__http_async.specs.Lemmas.Laws`. Of a `Decoder`, over any calls of `feed` and `next` in any order:
+
+- **One message, one length.** The body of each request has the one length that RFC 9112, section 6.3, gives its head: a
+  `Content-Length` alone, in digits and within the limit; a `Transfer-Encoding` alone, in HTTP/1.1, whose one coding is
+  `chunked`; or neither, and no body (`each_has_one_length`). It is stricter than the RFC, which lets a server take
+  equal lengths as one. A body of known length that is there whole is given whole, and the bytes behind it are the start
+  of the next request (`sized_body_ends`).
+- **No byte is lost and none is read twice.** The bytes fed are those that each `next` took, in order, and those unread
+  (`no_byte_lost`).
+- **Any cut.** Two decoders that began with the same `Limits` and were fed the same bytes gave the same events, the data
+  of a body taken byte by byte, and hold the same, a `Fault` among it, once `next` changes neither any more. Where the
+  bytes were cut, and when `next` ran between them, makes no difference (`cut_anywhere`).
+- **Limits.** The headers of each request, its body, and its trailers stay within `Limits`, whatever a peer sends. So do
+  the headers and the trailers read so far, also where the peer never ends them. Where `next` asks for more bytes, at
+  most one line and its carriage return are unread. Such a line is no longer than the largest of `request_line`,
+  `headers`, and 16400 bytes, the most of a chunk size with its extensions, which no setting holds (`stays_within`).
+- **A loop on `next` ends.** After two calls for each unread byte and two more, another one changes nothing, so `next`
+  asks for more bytes or gives its `Fault` (`comes_to_rest`).
+
+Of the message and of the deadlines:
 
 - No name and no value of any `Headers` holds a carriage return, a line feed, or a NUL (`no_line_break`).
 - The text of a method is the one it was read from (`method_reads_back`).
@@ -249,22 +271,16 @@ are total: none panics and each ends.
   request they take at most `idle` until the first byte, and at most `head` from then on (`head_ends`,
   `next_head_ends`).
 
-Two more hold of inner functions, whose callers have no contract yet, so no caller of this package can use them:
+One more holds of an inner function, whose callers have no contract yet, so no caller of this package can use it: the
+lines the encoder writes for `Headers` read back as the same `Headers`, but for `Content-Length`, `Transfer-Encoding`,
+and `Connection`, which it leaves out to write its own (`lines_read_back` in `lemmas/Lines.antt`).
 
-- **One message, one length.** The length of a body is the one function of the head that `specs/Framing.antt` states
-  after RFC 9112, section 6.3, and what the table above says of `Content-Length`, `Transfer-Encoding`, and `Expect` is
-  refused with its `Fault` (`one_length` in `lemmas/Framing.antt`). It is stricter than the RFC, which lets a server
-  take equal lengths as one.
-- The lines the encoder writes for `Headers` read back as the same `Headers`, but for `Content-Length`,
-  `Transfer-Encoding`, and `Connection`, which it leaves out to write its own (`lines_read_back` in
-  `lemmas/Lines.antt`).
-
-Not proven: that `specs/` says what the RFCs ask, which a reader has to compare; that `Decoder` cuts the lines, the
-chunks, and the bodies out of the bytes as it should, wherever a read ends, refuses every other head of the table, and
-stays within `Limits`; what `Encoder` writes beside the lines of the headers; `Request::with_body`, `Status::reason`,
-`decide_next`, and `format_http_date`; anything about `serve`, its tasks, and its sockets, such as that it asks `Pace`
-before each wait; the text that `Display` and `Debug` write, so that `Debug` hides a credential is tested; and how much
-memory it takes.
+Not proven: that `specs/` says what the RFCs ask, which a reader has to compare; that the target of a request, which the
+decoder keeps beside its headers, is no longer than the line of at most `request_line` bytes it came from; what
+`Encoder` writes beside the lines of the headers; `Request::with_body`, `Status::reason`, `decide_next`, and
+`format_http_date`; anything about `serve`, its tasks, and its sockets, such as that it asks `Pace` before each wait, or
+that it feeds the decoder only once `next` asks for more; the text that `Display` and `Debug` write, so that `Debug`
+hides a credential is tested; and how much memory it takes.
 
 ## Limits
 
@@ -272,7 +288,7 @@ memory it takes.
   header and answers what it likes.
 - A path and a query arrive as the client sent them, with their dot segments and percent escapes, and where the client
   broke the grammar of a URI, with a broken escape or a character no URI holds. Parse them before you look for a file.
-- Chunk extensions are dropped unread.
+- Chunk extensions are dropped unread. No setting holds them: beside `Limits` stands a fixed 16 KiB for one body.
 - A `Request` does not name the address of its peer, which behind a proxy is that of the proxy.
 - The server writes no log. A handler knows what it answered; a request refused before it reaches one leaves no trace.
 
