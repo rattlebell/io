@@ -17,7 +17,10 @@ const WAIT_UNTIL_SEEDED: u32 = 0;
 /// A call that is interrupted or fills a part goes on until all is filled. After an `Err` the bytes hold no secret:
 /// some of them may still be what they were.
 #[unconfined]
-pub fn fill(bytes: &mut [u8]) -> Result<(), SourceError> {
+#[never_panics]
+pub fn fill(bytes: &mut [u8]) -> Result<(), SourceError>
+    ensures { specs.source.Fills (length bytes.old) (λ _. bytes.new) result }
+{
     let mut filled = 0;
     while filled < bytes.len() {
         filled += bytes_written(linux::getrandom(&mut bytes[filled..], WAIT_UNTIL_SEEDED))?;
@@ -27,7 +30,10 @@ pub fn fill(bytes: &mut [u8]) -> Result<(), SourceError> {
 
 /// `N` random bytes of the kernel, such as a key: `let key: [u8; 32] = array()?`.
 #[unconfined]
-pub fn array<const N: usize>() -> Result<[u8; N], SourceError> {
+#[never_panics]
+pub fn array<const N: usize>() -> Result<[u8; N], SourceError>
+    ensures { specs.source.Fills N (λ bytes. bytes) result }
+{
     let mut bytes = [0; N];
     fill(&mut bytes)?;
     Ok(bytes)

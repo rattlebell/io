@@ -1,0 +1,65 @@
+-- The loop of `fill`: each call takes the written start of the slice further, until it is the whole slice.
+from RattleGenerated.Prelude use ThisTarget
+mod Source ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.rattlebell__secure_random.crate.needs as needs
+from Rattle.rattlebell__secure_random.specs.Answer use meaning
+from Rattle.rattlebell__secure_random.specs.Source use IsWritten, further, not_yet
+from Rattle.std.specs.System.Linux use Made, request
+from RattleGenerated.Prelude use Ok, pos
+from RattleIntegers.Integer use ℤ, negsuc
+from RattleLinuxSignatures.Signatures use named
+from RattleSpecs.SystemCalls use IsAnswer
+from native.List use
+    drop, length, length-drop, length-take_of_le, take, take-append, take-take, take_of_length-le
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- Where `rest` follows the first `filled` bytes of a slice, `count` bytes more are the first `count` bytes of `rest`.
+take_past_filled : (filled count : ℕ) (slice rest : List ℕ)
+    → filled ≤ length slice
+    → take (filled + count) (take filled slice ++ rest) ≡ take filled slice ++ take count rest
+take_past_filled filled count slice rest fits =
+    grind (take-append (filled + count) (take filled slice) rest, take-take (filled + count) filled slice,
+      length-take_of_le filled slice fits)
+
+-- A call for the bytes behind the first `filled` ones, which changed them from `before` to `after`.
+one_call : (filled count : ℕ) (slice before after : List ℕ) (answer : ℤ)
+    → filled ≤ length slice
+    → IsWritten (length slice) (take filled slice)
+    → before ≡ drop filled slice
+    → Made (request "getrandom" [ length before, 0 ] []) [ (before, after) ] answer
+    → meaning answer ≡ Ok count
+    → IsWritten (length slice) (take (filled + count) (take filled slice ++ after))
+one_call filled count slice before after (pos zero) fits written is_rest made is = absurd grind
+one_call filled count slice before after (pos (suc more)) fits written is_rest (call, asked, gave) is =
+    let left : length before ≡ length slice - length (take filled slice) =
+          grind (is_rest, length-drop filled slice, length-take_of_le filled slice fits) in
+    let received = subst (IsAnswer (named "getrandom") call) (sym gave.0) asked.1 in
+    let starts = gave.1.0.1 in
+    further (take filled slice) call (suc more) written
+      (asked.0 ∙ ap (λ size. request "getrandom" [ size, 0 ] []) left, asked.1)
+      (sym gave.0)
+      (grind (is, take_past_filled filled (suc more) slice after fits, take-take (suc more) _ after, received.0,
+        starts))
+one_call filled count slice before after (negsuc error) fits written is_rest made is =
+    grind (take_past_filled filled count slice after fits, append-nil)
+
+pub source-fill-loop-filled-init {𝓁} : needs.source-fill-loop-filled-init-goal {𝓁}
+source-fill-loop-filled-init known = (grind, not_yet)
+
+pub source-fill-loop-filled-preserved {𝓁} : needs.source-fill-loop-filled-preserved-goal {𝓁}
+source-fill-loop-filled-preserved known =
+    let now = known.loop-filled in
+    let (is_rest, whole) = known.checked_subslice.ensures.picks in
+    let is = sym known.bytes_written.ensures.value ∙ known.in_ok-bytes_written.is in
+    let written = one_call now.filled _ now.bytes _ known.borrow.new _ now.invariant.0 now.invariant.1 is_rest
+          known.getrandom.ensures.value is in
+    (grind (auto), grind (written, whole, known.filled.is, known.borrow-checked_subslice.length))
+
+pub source-fill-returns {𝓁} : needs.source-fill-returns-goal {𝓁}
+source-fill-returns known =
+    let now = known.loop-filled in
+    grind (now.invariant, take_of_length-le now.bytes {i = now.filled} grind)
