@@ -26,7 +26,10 @@ pub struct TransactionOptions {
 
 impl TransactionOptions {
     /// The statement that begins such a transaction.
-    pub fn begin_statement(&self) -> String {
+    #[total]
+    pub fn begin_statement(&self) -> String
+        ensures { result ≡ specs.transaction_options.begin self.now }
+    {
         let isolation = match self.isolation {
             None => "",
             Some(IsolationLevel::ReadCommitted) => " ISOLATION LEVEL READ COMMITTED",

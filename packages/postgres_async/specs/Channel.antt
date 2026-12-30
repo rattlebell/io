@@ -1,0 +1,69 @@
+-- The name of a channel and the statement LISTEN, after the sections "Identifiers and Key Words" and "LISTEN" of the
+-- PostgreSQL manual.
+
+from Prim.Native.Nat use ℕ
+from Rattle.alloc.specs.Lists use concat
+from Rattle.rattlebell__postgres_async.types use Empty, TooLong, ZeroByte, channel-Channel, error-ChannelError
+from RattleGenerated.Prelude use Err, Ok, Result, cond, eqb, leb, length
+from RattleLanguage.Options use any
+from std.Bool use Bool, false, not, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, map, none, some
+from text.TextBytes use bytes
+
+-- The most bytes of an identifier, `NAMEDATALEN` less one.
+abbrev pub longest : ℕ
+longest = 63
+
+abbrev pub has_zero : (text : List ℕ) → Bool
+has_zero = any λ byte. eqb byte 0
+
+abbrev pub is_name : (name : List ℕ) → Bool
+is_name name = leb 1 (length name) && leb (length name) longest && not (has_zero name)
+
+-- The name a text gives, or why it is none.
+abbrev pub named : (text : List ℕ) → Result channel-Channel error-ChannelError
+named text =
+    cond (eqb (length text) 0) (Err Empty) (
+      cond (not (leb (length text) longest)) (Err TooLong) (
+        cond (has_zero text) (Err ZeroByte) (Ok (record { name = text }))))
+
+-- ---- A name in a statement
+
+-- The byte that begins and ends a quoted identifier.
+abbrev pub quote : ℕ
+quote = 34
+
+abbrev pub doubled : (name : List ℕ) → List ℕ
+doubled = concat λ byte. cond (eqb byte quote) [ quote, quote ] [ byte ]
+
+-- A name within quotes, each quote of its own written twice.
+abbrev pub quoted : (name : List ℕ) → List ℕ
+quoted name = quote ∷ doubled name ++ [ quote ]
+
+abbrev pub listen : (name : List ℕ) → List ℕ
+listen name = bytes "LISTEN " ++ quoted name
+
+-- ---- How the server reads it back
+
+abbrev pub with_first : (byte : ℕ) → Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ)
+with_first byte = map λ (name, rest). (byte ∷ name, rest)
+
+abbrev mutual
+  -- The name behind an opening quote, and what follows the quote that ends it. Two quotes are one of the name.
+  pub up_to_quote : (text : List ℕ) → Option (List ℕ × List ℕ)
+  up_to_quote [] = none
+  up_to_quote (byte ∷ rest) = cond (eqb byte quote) (behind_quote rest) (with_first byte (up_to_quote rest))
+
+  pub behind_quote : (text : List ℕ) → Option (List ℕ × List ℕ)
+  behind_quote [] = some ([], [])
+  behind_quote (byte ∷ rest) = cond (eqb byte quote) (with_first quote (up_to_quote rest)) (some ([], byte ∷ rest))
+
+-- The quoted identifier that `text` begins with, and what follows it.
+abbrev pub identifier : (text : List ℕ) → Option (List ℕ × List ℕ)
+identifier [] = none
+identifier (byte ∷ rest) = cond (eqb byte quote) (up_to_quote rest) none
+
+abbrev pub begins_with_quote : (text : List ℕ) → Bool
+begins_with_quote [] = false
+begins_with_quote (byte ∷ _) = eqb byte quote
