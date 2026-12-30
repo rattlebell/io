@@ -1,13 +1,33 @@
--- Why the kernel fills no slice, after getrandom(2) and errno(3) of Linux.
+-- What asking getrandom(2) of Linux for bytes gives, and why it fails, with the error numbers of errno(3).
 
-from Prim.Native.Nat use ℕ, ◌<◌
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌
 from Rattle.rattlebell__secure_random.specs.Answer use interrupted
 from Rattle.rattlebell__secure_random.types use Failed, NothingWritten, error-SourceError
-from RattleGenerated.Prelude use pos, ⊤, ◌≢◌
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use IsCall, request
+from RattleGenerated.Prelude use Err, Ok, Result, length, pos, take, ⊤, ◌++◌, ◌≡◌, ◌≢◌
 from RattleIntegers.Integer use ℤ, negsuc
+from native.List use get_or
+from std.List use List, [], ◌∷◌
 
 -- An error number that Linux can answer, 1 to 4095, but never `EINTR`, or a call that wrote nothing.
 abbrev pub IsFault : error-SourceError → Type 0
 IsFault (Failed (pos error)) = (0 < error) × (error < 4096) × (error ≢ interrupted)
 IsFault (Failed (negsuc _)) = ⊥
 IsFault NothingWritten = ⊤
+
+-- The start of a buffer of `size` bytes, as calls of the kernel wrote it, one behind the other. Each call asked for
+-- all that was left, with no flag, and wrote as many bytes as it answered.
+pub data IsWritten (size : ℕ) : List ℕ → Type 0 where
+  not_yet : IsWritten size []
+  further : {bytes : List ℕ} (before : List ℕ) (call : Exchange) (count : ℕ)
+      → IsWritten size before
+      → IsCall (request "getrandom" [ size - length before, 0 ] []) call
+      → call.result ≡ pos count
+      → bytes ≡ before ++ take count (get_or call.received 0 [])
+      → IsWritten size bytes
+
+-- The whole buffer of `size` bytes is written, or a fault came. `bytes_of` finds the buffer behind an `Ok`.
+abbrev pub Fills : {A : Type 0} → (size : ℕ) → (bytes_of : A → List ℕ) → Result A error-SourceError → Type 0
+Fills size bytes_of (Ok value) = IsWritten size (bytes_of value)
+Fills _ _ (Err error) = IsFault error

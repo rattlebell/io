@@ -9,9 +9,6 @@ secrecy, such as a simulation, a test, or a game: it gives the same numbers agai
 call, and is predictable by design, so it is never fit for a secret. This one gives no number twice on purpose, so a run
 with it cannot be repeated.
 
-`bytes_written` is total. The other functions are partial, so a `#[total]` caller cannot call them. "What is proven"
-below says what the contracts state.
-
 ## Example
 
 ```rust
@@ -62,15 +59,19 @@ The errors, with `Display` and the lawful `Eq`, `Ord`, and `Hash`:
 - `bytes_written` is total: it never panics and always ends. A positive answer gives `Ok` of that count, and -4
   (`EINTR`) gives `Ok(0)`. An answer of 0 gives `NothingWritten`. Any other negative answer gives `Failed` with the
   number behind its sign, or with the largest `i32` where that number is larger, which no error number of Linux is.
+  Every other function is partial, so a `#[total]` caller cannot call it.
+- After an `Ok` of `fill` or `array`, the kernel wrote every byte: calls of `getrandom`, each for all that was left,
+  gave them one behind the other.
 - `fill` and `array` never panic. Where one gives an `Err`, it is `NothingWritten`, or `Failed` with an error number
-  from 1 to 4095 other than 4 (`EINTR`). This rests on what `std` states of the system call: Linux answers with a count
-  no larger than the slice or with an error number from 1 to 4095.
+  from 1 to 4095 other than 4 (`EINTR`).
+
+What is said of `fill` and `array` rests on what `std` states of the system call: Linux answers with an error number
+from 1 to 4095, or with a count no larger than the slice, and has then written that many bytes at its start.
 
 Not proven:
 
 - That `fill` and `array` end. They ask again for as long as each call is interrupted.
-- That after an `Ok` each byte is one the kernel wrote. No contract states it yet; the tests check a slice of 100,000
-  bytes for a part left out.
+- What `fill` leaves in the slice after an `Err`, which holds no secret.
 - That the bytes are random. No contract can state that, so it stays the word of the kernel.
 - Anything of `draw`, `base64url_token`, `hex_token`, and `Uniform`, which state no contract yet.
 

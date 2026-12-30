@@ -10,12 +10,10 @@ from RattleIntegers.Integer use ℤ, negsuc
 abbrev pub interrupted : ℕ
 interrupted = 4
 
--- The error number, or the largest `i32` for a number above that, since the error holds an `i32`.
-abbrev pub failed : (error : ℕ) → Result ℕ error-SourceError
-failed error = Err (Failed (pos (min error (2 ^ 31 - 1))))
-
 -- The count of the bytes written, or a negated error number. A count of 0 is an error, since each call asks for a byte.
+-- An error number above the largest `i32` is that one, since the error holds an `i32`.
 abbrev pub meaning : (answer : ℤ) → Result ℕ error-SourceError
 meaning (pos zero) = Err NothingWritten
 meaning (pos (suc more)) = Ok (suc more)
-meaning (negsuc before) = cond (eqb (suc before) interrupted) (Ok 0) (failed (suc before))
+meaning (negsuc before) =
+    cond (eqb (suc before) interrupted) (Ok 0) (Err (Failed (pos (min (suc before) (2 ^ 31 - 1)))))

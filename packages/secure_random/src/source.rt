@@ -19,7 +19,7 @@ const WAIT_UNTIL_SEEDED: u32 = 0;
 #[unconfined]
 #[never_panics]
 pub fn fill(bytes: &mut [u8]) -> Result<(), SourceError>
-    ensures { (error : _) → result ≡ Err error → specs.source.IsFault error }
+    ensures { specs.source.Fills (length bytes.old) (λ _. bytes.new) result }
 {
     let mut filled = 0;
     while filled < bytes.len() {
@@ -32,7 +32,7 @@ pub fn fill(bytes: &mut [u8]) -> Result<(), SourceError>
 #[unconfined]
 #[never_panics]
 pub fn array<const N: usize>() -> Result<[u8; N], SourceError>
-    ensures { (error : _) → result ≡ Err error → specs.source.IsFault error }
+    ensures { specs.source.Fills N (λ bytes. bytes) result }
 {
     let mut bytes = [0; N];
     fill(&mut bytes)?;
