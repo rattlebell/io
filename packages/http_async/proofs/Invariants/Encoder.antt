@@ -1,5 +1,5 @@
 from RattleGenerated.Prelude use ThisTarget
-mod Lines ⦃this_target : ThisTarget⦄ where
+mod Encoder ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Traits.Iterator use Drains, Lifted, Maps, YieldsFirstBy
 from Rattle.rattlebell__http_async.contracts use message-headers-impl-Headers-iter-closure-1-FnMut-members

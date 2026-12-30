@@ -6,7 +6,7 @@
 /// header or a method. An empty text is refused at 0.
 #[total]
 pub(super) fn find_token_fault(text: &str) -> Option<usize>
-    ensures { result ≡ specs.token_fault text.now }
+    ensures { result ≡ specs.syntax.token_fault text.now }
 {
     if text.is_empty() {
         return Some(0);
@@ -16,7 +16,7 @@ pub(super) fn find_token_fault(text: &str) -> Option<usize>
 
 #[total]
 fn is_token_byte(byte: u8) -> bool
-    ensures { result ≡ specs.is_token_byte byte }
+    ensures { result ≡ specs.syntax.is_token_byte byte }
 {
     byte.is_ascii_alphanumeric()
         || matches!(
@@ -29,7 +29,7 @@ fn is_token_byte(byte: u8) -> bool
 /// hold a tab, but no other control byte.
 #[total]
 pub(crate) fn find_value_fault(text: &[u8]) -> Option<usize>
-    ensures { result ≡ specs.value_fault text.now }
+    ensures { result ≡ specs.syntax.value_fault text.now }
 {
     text.iter().position(|byte| byte.is_ascii_control() && *byte != b'\t')
 }
@@ -37,7 +37,7 @@ pub(crate) fn find_value_fault(text: &[u8]) -> Option<usize>
 /// Whether two names are one, whose case says nothing.
 #[total]
 pub(crate) fn is_same_name(one: &[u8], other: &[u8]) -> bool
-    ensures { result ≡ specs.same_name one.now other.now }
+    ensures { result ≡ specs.syntax.same_name one.now other.now }
 {
     one.eq_ignore_ascii_case(other)
 }
@@ -45,7 +45,7 @@ pub(crate) fn is_same_name(one: &[u8], other: &[u8]) -> bool
 /// `text` without the spaces and tabs at its start and its end, the `OWS` of section 5.6.3.
 #[total]
 pub(crate) fn trimmed(text: &[u8]) -> &[u8]
-    ensures { result.now ≡ specs.trimmed text.now }
+    ensures { result.now ≡ specs.syntax.trimmed text.now }
 {
     let mut content = text;
     while let [b' ' | b'\t', rest @ ..] = content {

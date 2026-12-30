@@ -1,0 +1,26 @@
+-- The status of a refusal, RFC 9110, sections 15.5 and 15.6, and RFC 6585, section 5.
+
+from Prim.Native.Nat use ℕ
+from Rattle.rattlebell__http_async.types use
+    BareLineFeed, BodyTooLarge, Chunk, ContentLength, Expectation, HeaderLine, HeadersTooLarge, Host,
+    LengthBesideCoding, RequestLine, RequestLineTooLong, SlowHead, TransferCoding, Tunnel, UnknownTransferCoding,
+    protocol-fault-Fault
+
+abbrev pub refusal_code : protocol-fault-Fault → ℕ
+refusal_code RequestLine = 400
+refusal_code protocol-fault-Fault.Target = 400
+refusal_code Host = 400
+refusal_code BareLineFeed = 400
+refusal_code HeaderLine = 400
+refusal_code ContentLength = 400
+refusal_code LengthBesideCoding = 400
+refusal_code TransferCoding = 400
+refusal_code Chunk = 400
+refusal_code SlowHead = 408
+refusal_code BodyTooLarge = 413
+refusal_code RequestLineTooLong = 414
+refusal_code Expectation = 417
+refusal_code HeadersTooLarge = 431
+refusal_code Tunnel = 501
+refusal_code UnknownTransferCoding = 501
+refusal_code protocol-fault-Fault.Version = 505

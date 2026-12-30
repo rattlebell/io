@@ -13,7 +13,7 @@ use super::syntax::{find_token_fault, find_value_fault, is_same_name, trimmed};
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Headers {
     fields: Vec<Field>,
-    ghost are_fields: { specs.AreFields fields },
+    ghost are_fields: { specs.message.AreFields fields },
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -35,7 +35,7 @@ impl Headers {
     /// No headers.
     #[total]
     pub fn new() -> Headers
-        ensures { result ≡ specs.no_headers }
+        ensures { result ≡ specs.message.no_headers }
     {
         Headers { fields: Vec::new() }
     }
@@ -45,7 +45,7 @@ impl Headers {
     pub fn append<V: AsRef<[u8]>>(&mut self, name: &str, value: V) -> Result<(), MessageError>
         ensures {
             (text : List ℕ) × V-AsSlice.as_ref_gives value text
-            × specs.Changes (specs.appended self.old name.now text) self.old result self.new
+            × specs.message.Changes (specs.message.appended self.old name.now text) self.old result self.new
         }
     {
         let field = parse_field(name, value.as_ref())?;
@@ -58,7 +58,8 @@ impl Headers {
     pub fn set<V: AsRef<[u8]>>(&mut self, name: &str, value: V) -> Result<(), MessageError>
         ensures {
             (text : List ℕ) × V-AsSlice.as_ref_gives value text
-            × specs.Changes (specs.appended (specs.without self.old name.now) name.now text) self.old result self.new
+            × specs.message.Changes (specs.message.appended (specs.message.without self.old name.now) name.now text)
+                self.old result self.new
         }
     {
         let field = parse_field(name, value.as_ref())?;
@@ -70,7 +71,7 @@ impl Headers {
     /// Removes every header of the name.
     #[total]
     pub fn remove(&mut self, name: &str)
-        ensures { self.new ≡ specs.without self.old name.now }
+        ensures { self.new ≡ specs.message.without self.old name.now }
     {
         self.fields.retain(|field| !is_same_name(field.name.as_bytes(), name.as_bytes()));
     }
@@ -78,8 +79,8 @@ impl Headers {
     /// The value of the first header of the name, as its bytes, which need not be UTF-8.
     #[total]
     pub fn get(&self, name: &str) -> Option<&[u8]>
-        ensures gives { specs.referent result ≡ specs.first (specs.values_of self.now name.now) }
-        ensures holds { specs.AreFields self.now.fields }
+        ensures gives { specs.referent result ≡ specs.first (specs.message.values_of self.now name.now) }
+        ensures holds { specs.message.AreFields self.now.fields }
     {
         for field in &self.fields {
             if is_same_name(field.name.as_bytes(), name.as_bytes()) {
@@ -92,8 +93,10 @@ impl Headers {
     /// The value of the first header of the name as text, or `None` too where it is no UTF-8.
     #[total]
     pub fn text(&self, name: &str) -> Option<&str>
-        ensures gives { specs.referent result ≡ specs.as_text (specs.first (specs.values_of self.now name.now)) }
-        ensures holds { specs.AreFields self.now.fields }
+        ensures gives {
+            specs.referent result ≡ specs.message.as_text (specs.first (specs.message.values_of self.now name.now))
+        }
+        ensures holds { specs.message.AreFields self.now.fields }
     {
         std::str::from_utf8(self.get(name)?).ok()
     }
@@ -101,8 +104,8 @@ impl Headers {
     /// The value of each header of the name, in their order.
     #[total]
     pub fn all(&self, name: &str) -> Vec<&[u8]>
-        ensures gives { specs.shown result ≡ specs.values_of self.now name.now }
-        ensures holds { specs.AreFields self.now.fields }
+        ensures gives { specs.syntax.shown result ≡ specs.message.values_of self.now name.now }
+        ensures holds { specs.message.AreFields self.now.fields }
     {
         let mut values = Vec::new();
         for field in &self.fields {
@@ -118,10 +121,10 @@ impl Headers {
     pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])>
         ensures gives {
             (items : List _) → specs.iter.Drains result-Iterator.next_gives result items
-            → specs.pairs_shown items ≡ specs.pairs_of self.now
+            → specs.message.pairs_shown items ≡ specs.message.pairs_of self.now
         }
         ensures ends { specs.ending.RunsOut result-Iterator.remaining (result-Iterator.next-total_if this-call) result }
-        ensures holds { specs.AreFields self.now.fields }
+        ensures holds { specs.message.AreFields self.now.fields }
     {
         self.fields.iter().map(|field|
             ensures { (result.0.now ≡ field.now.name) × (result.1.now ≡ field.now.value) }
@@ -133,7 +136,7 @@ impl Headers {
     /// The count of headers, each of one name counted.
     #[total]
     pub fn len(&self) -> usize
-        ensures { result ≡ length (specs.pairs_of self.now) }
+        ensures { result ≡ length (specs.message.pairs_of self.now) }
     {
         self.fields.len()
     }
@@ -141,7 +144,7 @@ impl Headers {
     /// Whether there is no header.
     #[total]
     pub fn is_empty(&self) -> bool
-        ensures { result ≡ specs.is_empty (specs.pairs_of self.now) }
+        ensures { result ≡ specs.syntax.is_empty (specs.message.pairs_of self.now) }
     {
         self.fields.is_empty()
     }
@@ -149,7 +152,7 @@ impl Headers {
 
 #[total]
 fn parse_field(name: &str, value: &[u8]) -> Result<Field, MessageError>
-    ensures { result ≡ specs.read_field name.now value.now }
+    ensures { result ≡ specs.message.read_field name.now value.now }
 {
     if let Some(offset) = find_token_fault(name) {
         return Err(MessageError::InvalidName { offset });

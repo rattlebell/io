@@ -36,7 +36,7 @@ pub struct Head {
 
 #[total]
 pub(super) fn read_framing(request: Request<()>, limits: &Limits) -> Result<Head, Fault>
-    ensures { result ≡ specs.head_of limits.now.body request }
+    ensures { result ≡ specs.framing.head_of limits.now.body request }
 {
     let headers = &request.headers;
     let is_http11 = matches!(request.version, Version::Http11);
@@ -56,7 +56,7 @@ pub(super) fn read_framing(request: Request<()>, limits: &Limits) -> Result<Head
 /// The length of a body, of at most `most` bytes.
 #[total]
 fn read_body_length(headers: &Headers, is_http11: bool, most: u64) -> Result<BodyLength, Fault>
-    ensures { result ≡ specs.body_length most is_http11 headers.now }
+    ensures { result ≡ specs.framing.body_length most is_http11 headers.now }
 {
     let lengths = headers.all("content-length");
     let codings = headers.all("transfer-encoding");
@@ -87,7 +87,7 @@ fn read_body_length(headers: &Headers, is_http11: bool, most: u64) -> Result<Bod
 /// end of the body is then unknown. An empty item is refused with it, since two readers may take such a list two ways.
 #[total]
 fn validate_transfer_codings(values: &[&[u8]]) -> Result<(), Fault>
-    ensures { result ≡ specs.codings_checked (specs.items_among (specs.shown values.now)) }
+    ensures { result ≡ specs.framing.codings_checked (specs.framing.items_among (specs.syntax.shown values.now)) }
 {
     let codings = split_items(values);
     let [others @ .., last] = codings.as_slice() else {
@@ -104,14 +104,14 @@ fn validate_transfer_codings(values: &[&[u8]]) -> Result<(), Fault>
 
 #[total]
 fn is_chunked(coding: &[u8]) -> bool
-    ensures { result ≡ specs.is_chunked coding.now }
+    ensures { result ≡ specs.framing.is_chunked coding.now }
 {
     is_same_name(coding, b"chunked")
 }
 
 #[total]
 fn read_expectation(headers: &Headers) -> Result<bool, Fault>
-    ensures { result ≡ specs.expectation headers.now }
+    ensures { result ≡ specs.framing.expectation headers.now }
 {
     let expectations = split_list(headers, "expect");
     if expectations.iter().any(|expectation| !is_same_name(expectation, b"100-continue")) {
@@ -123,7 +123,7 @@ fn read_expectation(headers: &Headers) -> Result<bool, Fault>
 /// The protocols of `Upgrade`. Each is a token (RFC 9110, section 7.8), so an offer that is no text names none.
 #[total]
 fn read_offers(headers: &Headers) -> Vec<String>
-    ensures { result ≡ specs.offers headers.now }
+    ensures { result ≡ specs.framing.offers headers.now }
 {
     let mut offers = Vec::new();
     for offer in split_list(headers, "upgrade") {
@@ -137,7 +137,7 @@ fn read_offers(headers: &Headers) -> Vec<String>
 /// Whether one of the items is the name, in any case.
 #[total]
 fn has_item(items: &[&[u8]], name: &str) -> bool
-    ensures { result ≡ specs.has_item (specs.shown items.now) name.now }
+    ensures { result ≡ specs.syntax.has_item (specs.syntax.shown items.now) name.now }
 {
     items.iter().any(|item| is_same_name(item, name.as_bytes()))
 }
@@ -145,7 +145,7 @@ fn has_item(items: &[&[u8]], name: &str) -> bool
 /// The items of a list over every header of the name (RFC 9110, section 5.6.1), without the empty ones.
 #[total]
 fn split_list<'a>(headers: &'a Headers, name: &str) -> Vec<&'a [u8]>
-    ensures { specs.shown result ≡ specs.items_of headers.now name.now }
+    ensures { specs.syntax.shown result ≡ specs.framing.items_of headers.now name.now }
 {
     let mut items = split_items(&headers.all(name));
     items.retain(|item| !item.is_empty());
@@ -155,7 +155,7 @@ fn split_list<'a>(headers: &'a Headers, name: &str) -> Vec<&'a [u8]>
 /// The items of the lists, one behind the other, the empty ones among them.
 #[total]
 fn split_items<'a>(values: &[&'a [u8]]) -> Vec<&'a [u8]>
-    ensures { specs.shown result ≡ specs.items_among (specs.shown values.now) }
+    ensures { specs.syntax.shown result ≡ specs.framing.items_among (specs.syntax.shown values.now) }
 {
     let mut items = Vec::new();
     for value in values {
@@ -166,7 +166,7 @@ fn split_items<'a>(values: &[&'a [u8]]) -> Vec<&'a [u8]>
 
 #[total]
 fn push_items<'a>(items: &mut Vec<&'a [u8]>, list: &'a [u8])
-    ensures { specs.shown items.new ≡ specs.shown items.old ++ specs.list_items list.now }
+    ensures { specs.syntax.shown items.new ≡ specs.syntax.shown items.old ++ specs.syntax.list_items list.now }
 {
     let mut start = 0;
     for (index, byte) in list.iter().enumerate() {

@@ -1,4 +1,3 @@
--- What follows from the words of this package. `Laws` is for a caller; the proofs cite the rest, which can change.
 pub mod Framing
 pub mod Laws
 pub mod Lines

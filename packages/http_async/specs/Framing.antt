@@ -1,5 +1,5 @@
 -- What the headers of a request say about its body and its connection, RFC 9112, sections 6 and 9, and RFC 9110,
--- sections 7.8 and 10.1.1.
+-- sections 7.8 and 10.1.1. Only the contracts of private functions write these words, so they can change with them.
 
 from Prim.Native.Nat use ℕ
 from Rattle.core.specs.Sequences.Slice.Nested use flattened
@@ -8,8 +8,7 @@ from Rattle.core.specs.Traits.Iterator.Drained use kept
 from Rattle.rattlebell__http_async.specs.Message use values_of
 from Rattle.rattlebell__http_async.specs.Syntax use has_item, is_empty, list_items, number, same_name
 from Rattle.rattlebell__http_async.types use
-    BareLineFeed, BodyTooLarge, Chunk, Chunked, ContentLength, Expectation, HeaderLine, HeadersTooLarge, Host, Http10,
-    Http11, LengthBesideCoding, RequestLine, RequestLineTooLong, Sized, SlowHead, TransferCoding, Tunnel,
+    BodyTooLarge, Chunked, ContentLength, Expectation, Http10, Http11, LengthBesideCoding, Sized, TransferCoding,
     UnknownTransferCoding, message-headers-Headers, message-request-Request, message-request-Version,
     protocol-fault-Fault, protocol-framing-BodyLength, protocol-framing-Head
 from RattleGenerated.Prelude use Err, Ok, Result, ⊤
@@ -112,24 +111,3 @@ head_of most request =
           })
       ]
     ]
-
--- ---- The status of a refusal, RFC 9110, sections 15.5 and 15.6, and RFC 6585, section 5
-
-abbrev pub refusal_code : protocol-fault-Fault → ℕ
-refusal_code RequestLine = 400
-refusal_code protocol-fault-Fault.Target = 400
-refusal_code Host = 400
-refusal_code BareLineFeed = 400
-refusal_code HeaderLine = 400
-refusal_code ContentLength = 400
-refusal_code LengthBesideCoding = 400
-refusal_code TransferCoding = 400
-refusal_code Chunk = 400
-refusal_code SlowHead = 408
-refusal_code BodyTooLarge = 413
-refusal_code RequestLineTooLong = 414
-refusal_code Expectation = 417
-refusal_code HeadersTooLarge = 431
-refusal_code Tunnel = 501
-refusal_code UnknownTransferCoding = 501
-refusal_code protocol-fault-Fault.Version = 505

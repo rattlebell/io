@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Syntax ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rattlebell__http_async.crate.given use message-syntax-trimmed-given
+from Rattle.rattlebell__http_async.specs.Syntax use without_blank_end, without_blank_start
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub message-syntax-trimmed {𝓁} : message-syntax-trimmed-given {𝓁, _}
+message-syntax-trimmed = record {
+  loop-content = λ now. without_blank_start now.text.now ≡ without_blank_start now.content.now;
+  loop-content-measure = λ now. length now.content;
+  loop-content-2 = λ now. without_blank_end now.content-initial.now ≡ without_blank_end now.content.now;
+  loop-content-2-measure = λ now. length now.content;
+}

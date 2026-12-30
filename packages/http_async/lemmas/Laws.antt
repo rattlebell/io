@@ -1,8 +1,5 @@
--- The laws a caller can rely on, with the words that only they are stated in. The README says each in words.
-
--- What `no_line_break` asks of the headers, the clause `holds` of `Headers::iter` and of each other reader gives.
 pub from Rattle.rattlebell__http_async.specs.Lemmas.Message use method_reads_back, no_line_break
 pub from Rattle.rattlebell__http_async.specs.Lemmas.Pace use head_ends, next_head_ends, waits_are_paid
-pub from Rattle.rattlebell__http_async.specs.Pace use
-    KeepHeadWait, KeepPace, Wait, all_earned, all_waited, time_since_begun, time_until_begun, whole_time
+pub from Rattle.rattlebell__http_async.specs.Pace use KeepHeadWait, KeepPace, Wait, all_earned, all_waited
+pub from Rattle.rattlebell__http_async.specs.Pace use time_since_begun, time_until_begun, whole_time
 pub from Rattle.rattlebell__http_async.specs.Syntax use is_unbroken

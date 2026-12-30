@@ -3,56 +3,21 @@ mod Framing ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌+◌
 from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out
-from Rattle.core.specs.Lemmas.Traits.Listing use all_pass, any_passes, items, reaches_after
+from Rattle.core.specs.Lemmas.Traits.Listing use any_passes, items
 use Rattle.rattlebell__http_async.crate.needs as needs
 from Rattle.rattlebell__http_async.crate.closures use protocol-framing-split_list-closure-1-FnMut-call_mut-post
 from Rattle.rattlebell__http_async.specs.Framing use is_doubtful, is_unknown_expectation
 from Rattle.rattlebell__http_async.specs.Lemmas.Framing use codings_end
 from Rattle.rattlebell__http_async.specs.Lemmas.Lists use all_joined, any_mapped, kept_mapped, mapped_empty, retained_by
-from Rattle.rattlebell__http_async.specs.Lemmas.Text use
-    cut_at_comma, digits_are_text, has_no_comma, no_number, number_parsed, one_piece, piece_before
-from Rattle.rattlebell__http_async.specs.Syntax use is_digit, is_empty, list_items, same_name, shown, trimmed
-from RattleGenerated.Prelude use ⊤
-from RattleLanguage.Options use all, any
+from Rattle.rattlebell__http_async.specs.Lemmas.Text use cut_at_comma, has_no_comma, one_piece, piece_before
+from Rattle.rattlebell__http_async.specs.Syntax use is_empty, list_items, same_name, shown, trimmed
+from RattleLanguage.Options use any
 from RattleOwnership.References use RefValue
 from native.List use drop, lengths
 from std.Bool use not, true
 from std.List use List, [], append-nil, append_assoc, map, map-append, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
-
--- ---- A number
-
-pub protocol-number-parse_number-all-requires-is_digit-allowed {𝓁} :
-    needs.protocol-number-parse_number-all-requires-is_digit-allowed-goal {𝓁}
-protocol-number-parse_number-all-requires-is_digit-allowed known state item reached =
-    let reaches = reaches_after (λ _. ⊤) reached (items known.iter.ensures.value) (grind) in
-    grind (reaches.0)
-
-digits_checked {𝓁} : (known : needs.protocol-number-parse_number-known-2 {𝓁})
-    → known.all.result ≡ all (is_digit known.args.radix) known.args.text.now
-digits_checked known =
-    all_pass {test = is_digit known.args.radix} known.all.ensures.value (items known.iter.ensures.value) (grind) ∙ grind
-
-pub protocol-number-parse_number-returns-then-not-all {𝓁} : needs.protocol-number-parse_number-returns-then-not-all-goal {𝓁}
-protocol-number-parse_number-returns-then-not-all known =
-    sym (no_number known.args.radix known.args.text.now (sym (digits_checked known.before) ∙ known.if-not-all.is))
-
-pub protocol-number-parse_number-returns-in_err-ok {𝓁} : needs.protocol-number-parse_number-returns-in_err-ok-goal {𝓁}
-protocol-number-parse_number-returns-in_err-ok known =
-    let digits = sym (digits_checked known.before.before.before) ∙ known.if-not-all.is in
-    absurd (grind (digits_are_text known.args.radix known.requires known.args.text.now digits))
-
-pub protocol-number-parse_number-returns {𝓁} : needs.protocol-number-parse_number-returns-goal {𝓁}
-protocol-number-parse_number-returns known =
-    let radix = known.args.radix in
-    let each = digits_checked known.before.before.before in
-    let heard = known.in_ok-ok.field-0.now in
-    let same : heard ≡ known.args.text.now = grind in
-    let parsed =
-      number_parsed radix known.requires heard known.from_str_radix.result
-        (grind only (each, known.if-not-all.is, same)) known.from_str_radix.ensures.parses in
-    grind only (parsed, same, known.ok-2.ensures.value)
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- ---- The items of a list
 
@@ -102,11 +67,6 @@ protocol-framing-has_item-returns known =
     let name = known.args.name.now in
     any_passes {test = λ item. same_name item.now name} known.any.ensures.value (items known.iter.ensures.value) (grind)
       ∙ any_mapped (λ item. item.now) (λ item. same_name item name) known.args.items.now
-
-pub protocol-course-is_offered-returns {𝓁} : needs.protocol-course-is_offered-returns-goal {𝓁}
-protocol-course-is_offered-returns known =
-    any_passes {test = λ item. same_name item known.args.protocol.now} known.any.ensures.value
-      (items known.iter.ensures.value) (grind)
 
 pub protocol-framing-read_offers-loop-offer-preserved {𝓁} : needs.protocol-framing-read_offers-loop-offer-preserved-goal {𝓁}
 protocol-framing-read_offers-loop-offer-preserved known =

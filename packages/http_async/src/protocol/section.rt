@@ -45,7 +45,7 @@ impl Section {
 /// A folded line starts with a blank, and a blank before the colon ends the name, so `Headers` refuses both as a name.
 #[total]
 fn append_line(headers: &mut Headers, line: &[u8]) -> Result<(), Fault>
-    ensures { specs.Changes (specs.with_line headers.old line.now) headers.old result headers.new }
+    ensures { specs.message.Changes (specs.lines.with_line headers.old line.now) headers.old result headers.new }
 {
     let colon = line.iter().position(|byte| *byte == b':').ok_or(Fault::HeaderLine)?;
     let name = std::str::from_utf8(&line[..colon]).map_err(|_| Fault::HeaderLine)?;

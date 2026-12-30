@@ -198,7 +198,9 @@ fn write_head(status: Status, headers: &Headers, now: SystemTime) -> Vec<u8> {
 /// Writes the headers but for those the encoder writes its own of, so that a handler can not change the framing.
 #[total]
 fn write_headers(bytes: &mut Vec<u8>, headers: &Headers)
-    ensures { bytes.new ≡ bytes.old ++ specs.header_lines (specs.sent_pairs (specs.pairs_of headers.now)) }
+    ensures {
+        bytes.new ≡ bytes.old ++ specs.lines.header_lines (specs.lines.sent_pairs (specs.message.pairs_of headers.now))
+    }
 {
     for (name, value) in headers.iter() {
         if !matches!(name, "content-length" | "transfer-encoding" | "connection") {
@@ -209,7 +211,7 @@ fn write_headers(bytes: &mut Vec<u8>, headers: &Headers)
 
 #[total]
 fn write_line(bytes: &mut Vec<u8>, name: &str, value: &[u8])
-    ensures { bytes.new ≡ bytes.old ++ specs.header_line name.now value.now }
+    ensures { bytes.new ≡ bytes.old ++ specs.lines.header_line name.now value.now }
 {
     bytes.extend_from_slice(name.as_bytes());
     bytes.extend_from_slice(b": ");

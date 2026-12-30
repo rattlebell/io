@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Course ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Traits.Listing use any_passes, items
+use Rattle.rattlebell__http_async.crate.needs as needs
+from Rattle.rattlebell__http_async.specs.Syntax use same_name
+
+pub protocol-course-is_offered-returns {𝓁} : needs.protocol-course-is_offered-returns-goal {𝓁}
+protocol-course-is_offered-returns known =
+    any_passes {test = λ item. same_name item known.args.protocol.now} known.any.ensures.value
+      (items known.iter.ensures.value) (grind)

@@ -39,7 +39,7 @@ impl Method {
     /// The method of the name, or `MessageError::InvalidMethod` for a text that is no token.
     #[total]
     pub fn parse(name: &str) -> Result<Method, MessageError>
-        ensures { result ≡ specs.method_of name.now }
+        ensures { result ≡ specs.message.method_of name.now }
     {
         let method = match name {
             "GET" => Method::Get,
@@ -62,7 +62,7 @@ impl Method {
     /// The name of the method, such as `GET`.
     #[total]
     pub fn as_str(&self) -> &str
-        ensures { result.now ≡ specs.method_text self.now }
+        ensures { result.now ≡ specs.message.method_text self.now }
     {
         match self {
             Method::Get => "GET",
