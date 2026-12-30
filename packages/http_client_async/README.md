@@ -11,8 +11,6 @@ Before you use it:
 - **A body has no bound of its own.** `bytes`, `text`, and `json` take the most bytes you want to hold in memory.
 - **A URL from a user needs `Reach::Public`.** Without it such a URL reaches your own machine and your private network.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
-
 ## Example
 
 ```rust
@@ -222,6 +220,36 @@ Your own `with_header("x-api-key", ..)` is no credential to the client: take `wi
   heard. When the head comes before the upload has ended, the rest goes out as you read the body.
 - The client sends no `accept-encoding` and no `user-agent`, and takes a body as it comes. Some servers want a
   `user-agent`: set it by `with_header`.
+
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`:
+
+- `address::is_public` is total: it never panics and always ends. It judges `::ffff:a.b.c.d` and `64:ff9b::a.b.c.d` as
+  `a.b.c.d`. Every other address is public, but for those in a block that the special-purpose registries of IANA do not
+  mark as globally reachable, multicast, and all of IPv6 outside `2000::/3`. A block counts whole: `192.0.0.0/24` and
+  `2001::/23` are refused, though the registries mark a few addresses in them as reachable, such as `192.0.0.9`,
+  `2001:1::1`, and `2001:20::/28`. These serve protocols and no web server.
+- What the guard says of a host before any lookup is total too. It refuses `localhost` and each name below it, in any
+  case and also with a dot at the end, and a host that is itself an address which is not public.
+- `RetryPolicy::pauses` is total. It gives `None` once `max_retries` are spent and where the server asks for more than
+  `max_pause`. Else the longest pause is `first_pause`, doubled once for each retry before, up to `max_pause`. The least
+  is half of it, and neither is shorter than what the server asks for.
+- The client decides for another try only where the body is empty or whole, and where the request did not go out or its
+  method is idempotent. It counts as one that did not go out only where no connection stood, no tunnel, or no handshake.
+  One whose connection the server closed as idle counts as one that may have arrived.
+- The next hop of a redirect is what `RedirectPolicy::next_request` gives, or its error. Once a streamed body is gone,
+  only a 303 whose next request has no body leads on, and any other is `Error::BodyGone`.
+- The client keeps connections to `origins` origins at most, and the one asked longest ago leaves.
+
+Every other public function is partial, so a `#[total]` caller cannot call it.
+
+Not proven:
+
+- That the client asks these functions at the right moment, such as the guard for each address it connects to. What
+  does IO states no contract yet.
+- Which pause is drawn between the least and the longest.
+- Anything of `CookieJar`, `Deadlines`, `Proxy`, and `Fake`, which state no contract yet.
 
 ## Decisions later packages rest on
 

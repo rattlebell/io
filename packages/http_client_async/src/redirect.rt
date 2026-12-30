@@ -11,18 +11,24 @@ use crate::retry::is_repeatable;
 ///
 /// The body of a request that is not repeatable is gone by now. So only a 303, which asks for the next request without
 /// one, leads on from there.
+#[total]
 pub(crate) fn next_hop(
     policy: Option<&RedirectPolicy>,
     request: &Request,
     head: &Response,
     redirects: u32,
-) -> Result<Option<Request>, Error> {
+) -> Result<Option<Request>, Error>
+    ensures { result ≡ specs.redirect.next_hop (specs.map (λ it. it.now) policy) request.now head.now redirects }
+{
     let Some(policy) = policy else {
         return Ok(None);
     };
-    match policy.next_request(request, head, redirects).map_err(Error::Redirect)? {
-        None => Ok(None),
-        Some(next) if is_repeatable(request) || (head.status() == 303 && *next.body() == Body::Empty) => Ok(Some(next)),
-        Some(_) => Err(Error::BodyGone),
+    match policy.next_request(request, head, redirects) {
+        Err(error) => Err(Error::Redirect(error)),
+        Ok(None) => Ok(None),
+        Ok(Some(next)) if is_repeatable(request) || (head.status() == 303 && matches!(next.body(), Body::Empty)) => {
+            Ok(Some(next))
+        }
+        Ok(Some(_)) => Err(Error::BodyGone),
     }
 }

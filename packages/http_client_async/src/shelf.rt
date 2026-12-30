@@ -1,10 +1,14 @@
 #![dialect(Rust)]
 
+use std::lang::rust::native::PartialEq;
+
 /// A bounded map that keeps the entries asked for last.
 pub(crate) struct Shelf<K, V> {
     most: usize,
     /// The one asked for last stands at the end.
     entries: Vec<(K, V)>,
+    ghost has_room: { 0 < most },
+    ghost is_bounded: { length entries ≤ most },
 }
 
 /// What `Shelf::get_or_make` gives.
@@ -16,13 +20,25 @@ pub(crate) struct Gotten<V> {
 
 impl<K: Clone + PartialEq, V: Clone> Shelf<K, V> {
     /// A shelf of `most` entries, and of one where that is 0.
-    pub(crate) fn new(most: usize) -> Shelf<K, V> {
+    #[total]
+    pub(crate) fn new(most: usize) -> Shelf<K, V>
+        ensures { (result.entries ≡ []) × (result.most ≡ max most 1) }
+    {
         Shelf { most: most.max(1), entries: Vec::new() }
     }
 
     /// The value of `key`, which `make` makes where there is none.
-    pub(crate) fn get_or_make(&mut self, key: &K, make: impl FnOnce() -> V) -> Gotten<V> {
-        if let Some(index) = self.entries.iter().position(|(held, _)| held == key) {
+    pub(crate) fn get_or_make<F: FnOnce() -> V>(&mut self, key: &K, make: F) -> Gotten<V>
+        ensures bound { self.new.most ≡ self.old.most }
+        ensures makes {
+            specs.shelf.parted K-PartialEq.eq key.now self.old.entries ≡ None → F-FnOnce.post make tt result.value
+        }
+        ensures gives {
+            specs.shelf.Gives K-PartialEq.eq K-Clone.is_clone V-Clone.is_clone self.old.most key.now
+              self.old.entries self.new.entries result.value result.evicted
+        }
+    {
+        if let Some(index) = self.entries.iter().position(|(held, _)| held.eq(key)) {
             let entry = self.entries.remove(index);
             let value = entry.1.clone();
             self.entries.push(entry);
