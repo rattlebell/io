@@ -5,16 +5,21 @@ mod Reading {𝓁} ⦃this_target : ThisTarget⦄ where
 
 use Rattle.rattlebell__http_client_async.crate.given {𝓁} as given
 from Rattle.rattlebell__cookie.specs.Header use pieces
-from Rattle.rattlebell__http_client_async.specs.Reading use with_attribute
+from Rattle.rattlebell__http_client_async.specs.Reading use names_life, with_attribute
+from RattleLanguage.Options use any
 from native.List use length
+from std.Bool use false
 from std.List use foldl
 from std.Path use ◌≡◌
 
--- What the attributes that are left add to those that were read is what the header names.
+-- What the attributes that are left add to those that were read is what the header names. As long as none names a life,
+-- none was read.
 abbrev pub cookies-reading-read_cookie : given.cookies-reading-read_cookie-given
 cookies-reading-read_cookie = record {
   loop-rest = λ now.
-    foldl with_attribute now.attributes (pieces now.rest.now)
-      ≡ foldl with_attribute now.attributes-initial (pieces now.rest-initial.now);
+    (foldl with_attribute now.attributes.named (pieces now.rest.now)
+      ≡ foldl with_attribute now.attributes-initial.named (pieces now.rest-initial.now))
+      × (any names_life (pieces now.rest-initial.now) ≡ false
+        → (any names_life (pieces now.rest.now) ≡ false) × (now.attributes.expiry ≡ now.attributes-initial.expiry));
   loop-rest-measure = λ now. length now.rest;
 }

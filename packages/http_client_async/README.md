@@ -251,7 +251,7 @@ Your own `with_header("x-api-key", ..)` is no credential to the client: take `wi
 - Such a cookie has the first pair of the header. Of `Domain`, `Path`, and `Secure` each, the last one counts whose
   value has at most 1024 bytes. Without a `Domain`, or with an empty one, the cookie goes to its host alone, and so does
   each one of a host of a single label, such as `localhost`. It ends no later than 400 days from now, or it lives as
-  long as the jar.
+  long as the jar, as each one does whose header has neither a `Max-Age` nor an `Expires`.
 - A host and a path match those of a cookie as sections 5.1.3 and 5.1.4 of rfc6265bis say.
 
 Every other public function is partial, so a `#[total]` caller cannot call it.
