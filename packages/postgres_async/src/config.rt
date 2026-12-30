@@ -96,7 +96,7 @@ pub struct Deadlines {
 }
 
 impl Default for Deadlines {
-    ghost is_default = { λ it. it ≡ specs.config.deadlines };
+    ghost is_default = { λ it. it ≡ specs.config.default_deadlines };
 
     #[total]
     fn default() -> Deadlines {
@@ -120,7 +120,7 @@ pub struct ResponseLimits {
 }
 
 impl Default for ResponseLimits {
-    ghost is_default = { λ it. it ≡ specs.config.limits };
+    ghost is_default = { λ it. it ≡ specs.config.default_limits };
 
     #[total]
     fn default() -> ResponseLimits {
@@ -141,7 +141,7 @@ pub enum RootsSource {
 
 // Written out, since a derived `default` promises nothing.
 impl Default for RootsSource {
-    ghost is_default = { λ it. it ≡ specs.config.roots };
+    ghost is_default = { λ it. it ≡ specs.config.default_roots };
 
     #[total]
     fn default() -> RootsSource {
@@ -167,7 +167,7 @@ pub enum TlsMode {
 
 // Written out, since a derived `default` promises nothing.
 impl Default for TlsMode {
-    ghost is_default = { λ it. it ≡ specs.config.mode };
+    ghost is_default = { λ it. it ≡ specs.config.default_mode };
 
     #[total]
     fn default() -> TlsMode {
