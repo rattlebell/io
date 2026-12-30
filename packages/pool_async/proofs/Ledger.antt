@@ -1,0 +1,20 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Ledger ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use min
+from Rattle.core.specs.Numbers.Int.Duration use nanos
+use Rattle.rattlebell__pool_async.crate.needs as needs
+from Rattle.rattlebell__pool_async.specs.Ledger use earliest
+from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden as Hidden
+from std.List use []
+from std.Path use subst, ◌≡◌
+
+pub ledger-impl-Ledger-W-C-next_end-returns {𝓁} : ⦃hidden : Hidden {𝓁}⦄
+    → needs.ledger-impl-Ledger-W-C-next_end-returns-goal {𝓁}
+ledger-impl-Ledger-W-C-next_end-returns _ known =
+    let first = earliest known.args.self.now.limits in
+    let (in_range, next) = known.loop-idle.invariant in
+    let none_left : known.loop-idle.idle-iterator ≡ [] = grind only (known.next.ensures.value, known.in-None.is) in
+    let all = subst (λ it. min (nanos known.loop-idle.next) (first it) ≡ first known.args.self.now.idle) none_left
+        next in
+    omega only (all, in_range)

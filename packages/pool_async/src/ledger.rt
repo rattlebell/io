@@ -61,7 +61,10 @@ struct Idle<C> {
 
 impl<W, C> Ledger<W, C> {
     /// The ledger of a pool that has no connection yet.
-    pub fn new(limits: Limits) -> Ledger<W, C> {
+    #[total]
+    pub fn new(limits: Limits) -> Ledger<W, C>
+        ensures { result ≡ specs.ledger.opened limits }
+    {
         Ledger {
             limits,
             taken: 0,
@@ -145,22 +148,38 @@ impl<W, C> Ledger<W, C> {
     }
 
     /// Whether `close` was called.
-    pub fn is_closed(&self) -> bool {
+    #[total]
+    pub fn is_closed(&self) -> bool
+        ensures { result ≡ self.now.is_closed }
+    {
         self.is_closed
     }
 
     /// Whether the ledger is closed and the last connection gone.
-    pub fn is_over(&self) -> bool {
+    #[total]
+    pub fn is_over(&self) -> bool
+        ensures { result ≡ self.now.is_closed && eqb self.now.taken 0 }
+    {
         self.is_closed && self.taken == 0
     }
 
     /// When the next idle connection is to be closed, so when to call `settle` at the latest, or `Duration::MAX` for
     /// never.
-    pub fn next_end(&self) -> Duration {
-        self.idle.iter().map(|idle| self.ends_at(idle)).min().unwrap_or(Duration::MAX)
+    #[total]
+    pub fn next_end(&self) -> Duration
+        ensures { specs.duration.nanos result ≡ specs.ledger.earliest self.now.limits self.now.idle }
+    {
+        let mut next = Duration::MAX;
+        for idle in &self.idle {
+            next = next.min(self.ends_at(idle));
+        }
+        next
     }
 
-    fn ends_at(&self, idle: &Idle<C>) -> Duration {
+    #[total]
+    fn ends_at(&self, idle: &Idle<C>) -> Duration
+        ensures { specs.duration.nanos result ≡ specs.ledger.end_of self.now.limits idle.now }
+    {
         let end_of_life = idle.aged.opened_at.saturating_add(self.limits.life);
         idle.since.saturating_add(self.limits.idle_time).min(end_of_life)
     }

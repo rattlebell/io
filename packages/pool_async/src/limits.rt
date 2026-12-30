@@ -25,6 +25,7 @@ pub struct Limits {
 
 impl Default for Limits {
     /// 10 connections, all of which may lie idle, 30 seconds of waiting, a life of 30 minutes, and 10 minutes idle.
+    #[total]
     fn default() -> Limits {
         Limits {
             connections: 10,

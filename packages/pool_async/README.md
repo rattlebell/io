@@ -6,8 +6,6 @@ more of them than its limit, and retires those that are too old or idle for too 
 
 You need this package to write a client that keeps its connections, such as one for HTTP or for a database.
 
-Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
-
 ## Example
 
 ```rust
@@ -145,6 +143,23 @@ types in them do. `Pool` and `Pooled` stand for connections, so they have none.
   pool stays closed after it. Dropping the last `Pool` instead drops the idle connections without
   `ConnectionLifecycle::close`, since a drop cannot wait. A `Pooled` may outlive the pool, and its connection is closed
   when it drops.
+
+## What is proven
+
+`bell check` proves these claims, which the contracts in `src/` state in the words of `specs/`. The functions they name
+are total, which means that they never panic and always end, and so is `Limits::default`. Every other function is
+partial, so a `#[total]` caller cannot call it.
+
+- `Ledger::new` gives an open ledger with no place taken and nobody waiting.
+- `Ledger::is_closed` answers whether the ledger is closed, and `Ledger::is_over` whether it is closed and no place is
+  taken.
+- `Ledger::next_end` is the earliest end of an idle connection: the end of its life or of its idle time, whichever comes
+  first. Where nothing lies idle, or every end lies past the longest `Duration`, it is `Duration::MAX`.
+
+Not proven:
+
+- Which connection a caller gets, and that the limit holds: the functions that change a ledger state no contract yet.
+- Anything of `Pool` and `Pooled`, whose contracts could not speak of what they share behind a lock.
 
 ## Limits
 
