@@ -33,7 +33,7 @@ pub(crate) async fn ask_for_tls(socket: &Dialed) -> Result<TlsAnswer, OpenError>
     }
 }
 
-/// Logs in over a socket that is ready for it, which leads to `address`. It is one within TLS where the mode of `config`
+/// Logs in over a socket that is ready for it, which leads to `address`. It is within TLS where the mode of `config`
 /// requires that, so a login never goes plain then.
 #[unconfined]
 pub(crate) async fn log_in(

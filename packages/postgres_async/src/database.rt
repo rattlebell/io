@@ -157,11 +157,12 @@ impl Database {
         self.hand_in(request, self.enter(way, socket, false).await?).await
     }
 
-    /// Writes `request`, which holds the key of its session, over a socket that goes the way the request asks for.
+    /// Writes `request`, which holds the key of its session, over a socket that goes the way of such a request.
     #[unconfined]
     async fn hand_in(&self, request: &CancelRequest, socket: MaybeTls<Dialed>) -> Result<(), OpenError>
         requires {
-            specs.connecting.Goes (specs.config.cancel_way self.now.inner.config.tls_mode request.now.is_encrypted) socket
+            let mode = self.now.inner.config.tls_mode in
+            specs.connecting.Goes (specs.config.cancel_way mode request.now.is_encrypted) socket
         }
     {
         write_all(&socket, &request.message).await.map_err(OpenError::Socket)?;
