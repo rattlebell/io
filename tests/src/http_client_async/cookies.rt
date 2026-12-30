@@ -392,6 +392,15 @@ fn prefixes() {
         assert_eq!(jar_of("https://a.test/", &[set_cookie]).len() == 1, is_taken, "{}", set_cookie);
     }
     assert!(jar_of("http://a.test/", &["__Secure-a=1; Secure", "__Host-a=1; Secure; Path=/"]).is_empty());
+    // An address may name itself, and is then no more a host alone than a name is.
+    for host in ["127.0.0.1", "[::1]"] {
+        let from = format!("https://{}/", host);
+        let named = format!("__Host-a=1; Secure; Path=/; Domain={}", host);
+        assert!(jar_of(&from, &[named.as_str()]).is_empty(), "{}", named);
+        assert_eq!(jar_of(&from, &["__Host-a=1; Secure; Path=/"]).len(), 1, "{}", host);
+        let mut jar = jar_of(&from, &["a=1", format!("a=2; Domain={}", host).as_str()]);
+        assert_eq!(sent(&mut jar, &from).as_deref(), Some("a=1; a=2"), "{}", host);
+    }
 }
 
 fn byte_bounds() {

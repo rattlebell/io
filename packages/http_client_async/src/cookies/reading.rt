@@ -152,15 +152,13 @@ fn after(now: DateTime, seconds: i64) -> DateTime {
 fn domain_of(place: &Place<'_>, attribute: Option<&[u8]>) -> Option<(String, bool)> {
     let named = attribute.unwrap_or(b"");
     let domain = std::str::from_utf8(named.strip_prefix(b".").unwrap_or(named)).ok()?.to_ascii_lowercase();
-    if domain.is_empty() {
+    // A name such as `localhost` may set a cookie for itself, and none for all below it.
+    let is_top = is_single_label(&domain) && !is_address(&domain);
+    if domain.is_empty() || (is_top && domain == place.host) {
         return Some((place.host.clone(), true));
     }
-    if !domain_matches(&place.host, &domain) {
+    if is_top || !domain_matches(&place.host, &domain) {
         return None;
-    }
-    // An address has nothing below it, and `domain_matches` gives it no domain but itself.
-    if is_single_label(&domain) || is_address(&domain) {
-        return if domain == place.host { Some((domain, true)) } else { None };
     }
     Some((domain, false))
 }
