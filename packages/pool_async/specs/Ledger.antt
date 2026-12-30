@@ -2,7 +2,7 @@
 -- the start the caller chose.
 --
 -- The contracts say with these words exactly what a call answers and leaves. How a word is put together from steps and
--- from fields may change with the ledger.
+-- from fields may change with the ledger. What stays for a caller are the laws of `lemmas/Laws.antt`.
 
 from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from Rattle.core.specs.Lemmas.Traits.Iterator use zip
@@ -12,9 +12,10 @@ from Rattle.core.types use time-Duration as Duration
 from Rattle.rattlebell__pool_async.types use
     ledger-Aged, ledger-Idle, ledger-Ledger, ledger-Moves, ledger-Ticket, limits-Limits
 from RattleGenerated.Prelude use
-    Bool, List, Option, [], cond, drop, eqb, false, leb, length, ltb, min, not, take, ◌&&◌, ◌++◌, ◌∷◌, ◌≤◌
+    Bool, List, Option, [], cond, drop, eqb, false, leb, length, ltb, min, not, take, true, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use replicate
 from std.List use map, reverse
+from std.Logic use ◌≢◌
 from std.Option use none, some
 
 -- The longest time a `Duration` holds, which stands for never.
@@ -161,6 +162,38 @@ mod _ {W C : Type 0} where
         (cond (ltb 0 ledger.unplaced) (record ledger { unplaced = ledger.unplaced - 1 })
           (cond (is_any_lent ledger) (record ledger { taken = ledger.taken - 1 }) ledger))
 
+  -- Each idle connection holds a place, and no more places are taken than there are.
+  abbrev pub IsWithinLimit : ledger-Ledger W C → Type 0
+  IsWithinLimit ledger = (length ledger.idle ≤ ledger.taken) × (ledger.taken ≤ ledger.limits.connections)
+
   -- The line stands in the order its waiters came, and whoever comes next stands behind them.
   abbrev pub IsInOrder : ledger-Ledger W C → Type 0
   IsInOrder ledger = AreInOrder 0 ledger.line ledger.next_ticket
+
+  -- The connections that the grants hand over.
+  abbrev pub lent : List (W × Option (ledger-Aged C)) → List C
+  lent [] = []
+  lent ((_, some aged) ∷ grants) = aged.connection ∷ lent grants
+  lent ((_, none) ∷ grants) = lent grants
+
+  -- Nobody waits while a connection lies idle or a place is free, and no more connections lie idle than may.
+  abbrev pub IsServed : ledger-Ledger W C → Type 0
+  IsServed ledger =
+      (ledger.line ≢ [] → (ledger.idle ≡ []) × (ledger.limits.connections ≤ ledger.taken))
+      × (length ledger.idle ≤ ledger.limits.idle)
+
+-- The ways to come to a ledger, one for each public function that makes or changes one. The laws about reached ledgers
+-- rest on this list being whole, which nothing checks, so a new function of that kind gets its line here. A clone is
+-- left out, since its waiters are what their type makes of a clone.
+pub data Reached (W C : Type 0) : ledger-Ledger W C → Type 0 where
+  by_opening : (limits : limits-Limits) → Reached W C (opened limits)
+  by_join : (waiter : W) (now : ℕ) {ledger : ledger-Ledger W C} → Reached W C ledger
+      → Reached W C (joined waiter now ledger).1
+  by_leave : (ticket : ledger-Ticket) {ledger : ledger-Ledger W C} → Reached W C ledger
+      → Reached W C (left ticket ledger).1
+  by_give_back : (aged : ledger-Aged C) (is_good : Bool) (now : Duration) {ledger : ledger-Ledger W C}
+      → Reached W C ledger → Reached W C (given_back aged is_good now ledger).1
+  by_free_place : (now : ℕ) {ledger : ledger-Ledger W C} → Reached W C ledger → Reached W C (freed now ledger).1
+  by_settle : (now : ℕ) {ledger : ledger-Ledger W C} → Reached W C ledger → Reached W C (settled now ledger).1
+  by_close : (now : ℕ) {ledger : ledger-Ledger W C} → Reached W C ledger
+      → Reached W C (settled now (record ledger { is_closed = true })).1
