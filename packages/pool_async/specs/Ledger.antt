@@ -149,8 +149,8 @@ mod _ {W C : Type 0} where
   abbrev pub is_any_lent : ledger-Ledger W C → Bool
   is_any_lent ledger = ltb (length ledger.idle) ledger.taken
 
-  -- A connection that comes back while none is lent holds no place. It is closed, and counted until its place would
-  -- be freed. The count stops at the largest `u64`.
+  -- A connection that comes back while none is lent holds no place. It is closed and counted, so that the call that
+  -- would free its place frees none. The count stops at the largest `u64`.
   abbrev pub with_unplaced : ledger-Ledger W C → ledger-Ledger W C
   with_unplaced ledger =
       cond (is_any_lent ledger) ledger (record ledger { unplaced = min (ledger.unplaced + 1) (2 ^ 64 - 1) })

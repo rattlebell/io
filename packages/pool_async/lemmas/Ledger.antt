@@ -539,8 +539,8 @@ mod _ {W C : Type 0} where
             (map-drop (λ (it : ledger-Ticket × W). it.1) (length ready + free) ledger.line)
           ∙ take-append-drop (length ready + free) names)
 
-  -- A connection whose time ended is closed, and one with time left is granted, closed as one too many,
-  -- or still idle.
+  -- A connection whose time ended is closed, and one with time left is granted, closed, or still idle. An open ledger
+  -- closes it as one too many, and a closed one closes each of them.
   pub ended_are_closed : (now : ℕ) (ledger : ledger-Ledger W C)
       → let (moves, after) = settled now ledger in
         (surplus : List C)
