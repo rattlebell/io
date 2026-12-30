@@ -5,7 +5,7 @@ from Rattle.core.specs.Text.Char use is_ascii_graphic
 from Rattle.core.specs.Text.Str use in_lowercase, is_utf8
 from Rattle.core.specs.Traits.Cmp use text_eq
 from Rattle.rattlebell__http_async.specs.Framing use is_http11
-from Rattle.rattlebell__http_async.specs.Message use values_of
+from Rattle.rattlebell__http_async.specs.Message use in_ok, values_of
 from Rattle.rattlebell__http_async.specs.Syntax use cut_at, is_byte, is_empty, same_name, starts_with
 from Rattle.rattlebell__http_async.types use
     Connect, Host, Options, Path, Server, Tunnel, message-headers-Headers, message-method-Method,
@@ -44,10 +44,9 @@ abbrev pub authority_of : message-request-Version → message-headers-Headers
     → (of_target : Option message-request-Authority) → Result (Option message-request-Authority) protocol-fault-Fault
 authority_of version headers of_target = elim (values_of headers (bytes "host")) [
   | [] ↦ cond (is_http11 version) (Err Host) (Ok of_target)
-  | value ∷ more ↦ cond (is_empty more) (elim (host_named value) [
-      | Err fault ↦ Err fault
-      | Ok of_host ↦ Ok (elim of_target [ some authority ↦ some authority | none ↦ of_host ])
-    ]) (Err Host)
+  | value ∷ more ↦ cond (is_empty more)
+      (in_ok (λ of_host. elim of_target [ some authority ↦ some authority | none ↦ of_host ]) (host_named value))
+      (Err Host)
 ]
 
 -- ---- The target, RFC 9112, section 3.2
@@ -72,7 +71,7 @@ abbrev pub is_origin_form : (text : List ℕ) → Bool
 is_origin_form text = starts_with 0x2f text && all is_target_byte text
 
 abbrev pub origin_target : (text : List ℕ) → message-request-Target
-origin_target text = elim (cut_at (is_byte 0x3f) text) [
+origin_target text = elim (cut_at 0x3f text) [
   | none ↦ Path text none
   | some (path, query) ↦ Path path (some query)
 ]

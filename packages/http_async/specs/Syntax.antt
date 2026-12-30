@@ -33,9 +33,13 @@ abbrev pub starts_with : (sought : ℕ) (text : List ℕ) → Bool
 starts_with sought [] = false
 starts_with sought (x ∷ _) = is_byte sought x
 
--- What stands before the first byte that passes the test, and what stands behind it.
-abbrev pub cut_at : (test : ℕ → Bool) (text : List ℕ) → Option (List ℕ × List ℕ)
-cut_at test text = elim (place_from 0 text test) [
+-- Where the first such byte stands.
+abbrev pub place_of : (sought : ℕ) (text : List ℕ) → Option ℕ
+place_of sought text = place_from 0 text (is_byte sought)
+
+-- What stands before the first such byte, and what stands behind it.
+abbrev pub cut_at : (sought : ℕ) (text : List ℕ) → Option (List ℕ × List ℕ)
+cut_at sought text = elim (place_of sought text) [
   | none ↦ none
   | some place ↦ some (take place text, drop (place + 1) text)
 ]

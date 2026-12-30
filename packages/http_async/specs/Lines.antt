@@ -5,9 +5,9 @@ from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
 from Rattle.core.specs.Sequences.Slice.Nested use flattened
 from Rattle.core.specs.Traits.Cmp use text_eq
 from Rattle.core.specs.Traits.Iterator.Drained use kept
-from Rattle.rattlebell__http_async.specs.Message use appended
+from Rattle.rattlebell__http_async.specs.Message use and_then, appended
 from Rattle.rattlebell__http_async.specs.Reading use Read, gives, refuses, waits
-from Rattle.rattlebell__http_async.specs.Syntax use cut_at, is_byte
+from Rattle.rattlebell__http_async.specs.Syntax use cut_at
 from Rattle.rattlebell__http_async.types use
     BareLineFeed, HeaderLine, message-headers-Headers, protocol-fault-Fault
 from RattleGenerated.Prelude use Err, Ok, Result, ⊤
@@ -21,11 +21,8 @@ from text.TextBytes use bytes
 
 -- ---- Any line
 
-abbrev pub is_line_feed : ℕ → Bool
-is_line_feed = is_byte 0x0a
-
 abbrev pub at_line_feed : (text : List ℕ) → Option (List ℕ × List ℕ)
-at_line_feed text = cut_at is_line_feed text
+at_line_feed text = cut_at 0x0a text
 
 -- The line before the carriage return at its end.
 abbrev pub before_return : (line : List ℕ) → Option (List ℕ)
@@ -47,7 +44,7 @@ line_of most too_long text = elim (at_line_feed text) [
 -- ---- The line of a header, as a receiver reads it
 
 abbrev pub at_colon : (line : List ℕ) → Option (List ℕ × List ℕ)
-at_colon line = cut_at (is_byte 0x3a) line
+at_colon line = cut_at 0x3a line
 
 -- The headers with that of the line behind them. A name takes no blank, so neither a folded line nor a blank before the
 -- colon is one.
@@ -61,8 +58,7 @@ with_line headers line = elim (at_colon line) [
 abbrev pub with_lines :
     message-headers-Headers → (lines : List (List ℕ)) → Result message-headers-Headers protocol-fault-Fault
 with_lines headers [] = Ok headers
-with_lines headers (line ∷ rest) =
-    elim (with_line headers line) [ Ok more ↦ with_lines more rest | Err fault ↦ Err fault ]
+with_lines headers (line ∷ rest) = and_then (with_line headers line) λ more. with_lines more rest
 
 -- ---- The line of a header, as a sender writes it
 

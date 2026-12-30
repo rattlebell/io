@@ -24,6 +24,11 @@ abbrev pub in_ok : {A B Error : Type 0} → (A → B) → Result A Error → Res
 in_ok change (Ok it) = Ok (change it)
 in_ok change (Err error) = Err error
 
+-- What follows only where nothing failed before.
+abbrev pub and_then : {A B Error : Type 0} → Result A Error → (A → Result B Error) → Result B Error
+and_then (Ok it) next = next it
+and_then (Err error) next = Err error
+
 -- ---- What a reader of the headers sees
 
 abbrev pub no_headers : message-headers-Headers
