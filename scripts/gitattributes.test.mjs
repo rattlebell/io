@@ -50,18 +50,18 @@ const getLines = (content) =>
 };
 
 // The example with the lines of a further module behind those of Source.
-const addUniform = (example) =>
+const addLaterModule = (example) =>
 {
   const sourceLines = getLines(example).filter((line) => line.includes('Source'));
 
-  return example + sourceLines.map((line) => `${line.replaceAll('Source', 'Uniform')}\n`).join('');
+  return example + sourceLines.map((line) => `${line.replaceAll('Source', 'LaterModule')}\n`).join('');
 };
 
 const mergeCases = ['specs/Lib.antt', 'proofs/Lib.antt', 'proofs/Invariants.antt'].flatMap((file) =>
 {
   return [
     { file: file, place: 'at the end', buildExample: (example) => example },
-    { file: file, place: 'before another', buildExample: addUniform },
+    { file: file, place: 'before another', buildExample: addLaterModule },
   ];
 });
 
@@ -73,14 +73,15 @@ describe('.gitattributes', () =>
     {
       const path = `packages/secure_random/${file}`;
       const example = buildExample(await readCheckoutFile(path));
-      const headContent = buildAfterExample(example, 'Head');
-      const bodyContent = buildAfterExample(example, 'Body');
+      // No module of the package has these names, so a line stands twice only through the merge.
+      const mainContent = buildAfterExample(example, 'ModuleOfMain');
+      const branchContent = buildAfterExample(example, 'ModuleOfBranch');
 
-      const merged = await mergeCreatedFile(path, headContent, bodyContent);
+      const merged = await mergeCreatedFile(path, mainContent, branchContent);
 
       // Each line stands once, in whatever order, behind the lines that belong to no module.
       assert.ok(merged.startsWith(example.slice(0, example.indexOf('pub mod'))), merged);
-      assert.deepEqual(getLines(merged).sort(), [...new Set(getLines(headContent + bodyContent))].sort());
+      assert.deepEqual(getLines(merged).sort(), [...new Set(getLines(mainContent + branchContent))].sort());
     });
   }
 });
