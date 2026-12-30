@@ -19,6 +19,7 @@ mod pool;
 mod row;
 mod row_stream;
 mod subscription;
+mod texts;
 mod transaction;
 mod transaction_options;
 mod url;

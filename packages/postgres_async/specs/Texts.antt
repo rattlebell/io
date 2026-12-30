@@ -1,0 +1,10 @@
+-- What the specs of several modules say of a text.
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use eqb
+from RattleLanguage.Options use any
+from std.Bool use Bool
+from std.List use List
+
+abbrev pub has_sign : (sign : ℕ) (text : List ℕ) → Bool
+has_sign sign = any λ byte. eqb byte sign

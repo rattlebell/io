@@ -1,0 +1,131 @@
+-- The URL: `split_once`, `find`, and `parse` answer as the spec does, each place counted from the end of the URL lies
+-- within it, the pairs of the query are its pieces, and a name that is none of the first table is looked up in the
+-- second.
+from RattleGenerated.Prelude use ThisTarget
+mod Url ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+use Rattle.rattlebell__postgres_async.crate.needs as needs
+from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Lemmas.Traits.Hash use same_text
+from Rattle.core.specs.Lemmas.Traits.Listing use all_pass, items
+from Rattle.core.specs.Text.Char use is_ascii_digit
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__postgres_async.specs.Lemmas.Url use
+    cut_found, cut_none, digits_are_text, first_piece, measured, number_parsed, one_piece, place_found, place_none
+from Rattle.rattlebell__postgres_async.specs.Url use IsInside, first_place
+from Rattle.rattlebell__url.specs.Percent use decoded
+from Rattle.rattlebell__url.types use percent-EscapeError
+from RattleGenerated.Prelude use Err
+from native.List use length, length-drop, length-take
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+pub url-cut_at-returns-clause-cuts {𝓁} : needs.url-cut_at-returns-clause-cuts-goal {𝓁}
+url-cut_at-returns-clause-cuts known =
+    let separator = known.args.separator in
+    let text = known.args.text.now in
+    grind (cut_none separator text known.requires,
+      λ (front match back : List ℕ). cut_found separator text front match back known.requires)
+
+place_inside : (needle text : List ℕ) → IsInside text (first_place needle text)
+place_inside needle [] = tt
+place_inside needle (_ ∷ text) = grind (place_inside needle text)
+
+pub url-cut_at-returns-clause-adds_up {𝓁} : needs.url-cut_at-returns-clause-adds_up-goal {𝓁}
+url-cut_at-returns-clause-adds_up known =
+    let separator = known.args.separator in
+    let text = known.args.text.now in
+    grind (cut_none separator text known.requires, place_inside [ separator ] text, length-take, length-drop,
+      λ (front match back : List ℕ). cut_found separator text front match back known.requires)
+
+pub url-find_zero_escape-returns-clause-finds {𝓁} : needs.url-find_zero_escape-returns-clause-finds-goal {𝓁}
+url-find_zero_escape-returns-clause-finds known =
+    let text = known.args.text.now in
+    grind (known, place_none 0x25 (bytes "00") text grind,
+      λ (front match back : List ℕ). place_found 0x25 (bytes "00") text front match back grind)
+
+pub url-find_zero_escape-returns-clause-inside {𝓁} : needs.url-find_zero_escape-returns-clause-inside-goal {𝓁}
+url-find_zero_escape-returns-clause-inside known = grind (known)
+
+-- A `%` that starts no escape stands in the text.
+error_inside : (offset : ℕ) (text : List ℕ) (error : percent-EscapeError)
+    → decoded false offset text ≡ Err error
+    → error.offset < offset + length text
+error_inside offset [] error failed = grind (failed)
+error_inside offset (byte ∷ []) error failed = grind (failed, error_inside (offset + 1) [])
+error_inside offset (byte ∷ high ∷ []) error failed = grind (failed, error_inside (offset + 1) (high ∷ []))
+error_inside offset (byte ∷ high ∷ low ∷ later) error failed =
+    grind (failed, error_inside (offset + 1) (high ∷ low ∷ later), error_inside (offset + 3) later)
+
+pub url-impl-Piece-read-add-allowed {𝓁} : needs.url-impl-Piece-read-add-allowed-goal {𝓁}
+url-impl-Piece-read-add-allowed known = grind (known, error_inside 0 known.args.text.now)
+
+pub url-impl-Piece-into_text-returns {𝓁} : needs.url-impl-Piece-into_text-returns-goal {𝓁}
+url-impl-Piece-into_text-returns known =
+    let bytes = known.args.self.bytes in
+    grind (known, test_in {bytes = bytes}, test_out bytes)
+
+pub url-read_digits-returns-then-not-all {𝓁} : needs.url-read_digits-returns-then-not-all-goal {𝓁}
+url-read_digits-returns-then-not-all known =
+    grind (known, all_pass {test = is_ascii_digit} known.all.ensures.value (items known.iter.ensures.value) (grind))
+
+pub url-read_digits-returns {𝓁} : needs.url-read_digits-returns-goal {𝓁}
+url-read_digits-returns known =
+    grind (
+      known,
+      digits_are_text known.args.piece.bytes,
+      all_pass {test = is_ascii_digit} known.all.ensures.value (items known.iter.ensures.value) (grind))
+
+pub url-read_port-returns {𝓁} : needs.url-read_port-returns-goal {𝓁}
+url-read_port-returns known = grind (known, number_parsed 65535 known.args.piece.bytes known.parse.result)
+
+pub url-read_wait-returns {𝓁} : needs.url-read_wait-returns-goal {𝓁}
+url-read_wait-returns known = grind (known, number_parsed (2 ^ 32 - 1) known.args.piece.bytes known.parse.result)
+
+-- A name is the known one, or its bytes say that it is not.
+compared : (name known : List ℕ) → (known ≡ name) ⊎ (text_eq known name ≡ false)
+compared name known = by_bool (text_eq known name) (λ is. inl (same_text known name is)) (λ is_not. inr is_not)
+
+pub url-impl-Reading-read_parameter-returns-else-len-eq7 {𝓁} :
+    needs.url-impl-Reading-read_parameter-returns-else-len-eq7-goal {𝓁}
+url-impl-Reading-read_parameter-returns-else-len-eq7 known =
+    let name = known.args.name.bytes in
+    grind (
+      compared name (bytes "host"),
+      compared name (bytes "hostaddr"),
+      compared name (bytes "port"),
+      compared name (bytes "dbname"),
+      compared name (bytes "user"),
+      compared name (bytes "password"),
+      compared name (bytes "connect_timeout"),
+      compared name (bytes "application_name"),
+      compared name (bytes "options"))
+
+pub url-impl-Reading-read_query-returns {𝓁} : needs.url-impl-Reading-read_query-returns-goal {𝓁}
+url-impl-Reading-read_query-returns known = grind (known, one_piece)
+
+pub url-impl-Reading-read_query-returns-in_err-self {𝓁} :
+    needs.url-impl-Reading-read_query-returns-in_err-self-goal {𝓁}
+url-impl-Reading-read_query-returns-in_err-self known = grind (known, first_piece)
+
+pub url-impl-Reading-read_query-loop-left-preserved {𝓁} :
+    needs.url-impl-Reading-read_query-loop-left-preserved-goal {𝓁}
+url-impl-Reading-read_query-loop-left-preserved known = grind (known, first_piece)
+
+pub url-impl-Config-from_url-sub-allowed {𝓁} : needs.url-impl-Config-from_url-sub-allowed-goal {𝓁}
+url-impl-Config-from_url-sub-allowed known = grind (known, measured known.args.url.now)
+
+pub url-impl-Config-from_url-read_authority-reading-requires {𝓁} :
+    needs.url-impl-Config-from_url-read_authority-reading-requires-goal {𝓁}
+url-impl-Config-from_url-read_authority-reading-requires known = grind (known, measured known.args.url.now)
+
+pub url-impl-Config-from_url-sub-end-allowed {𝓁} : needs.url-impl-Config-from_url-sub-end-allowed-goal {𝓁}
+url-impl-Config-from_url-sub-end-allowed known = grind (known, measured known.args.url.now)
+
+pub url-impl-Config-from_url-sub-2-allowed {𝓁} : needs.url-impl-Config-from_url-sub-2-allowed-goal {𝓁}
+url-impl-Config-from_url-sub-2-allowed known = grind (known, measured known.args.url.now)

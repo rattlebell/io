@@ -2,13 +2,15 @@
 
 //! The URL of a server, `postgresql://user:password@host:port/database?name=value&...`, as libpq reads it.
 
+use std::lang::rust::native::PartialEq;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use rattlebell__url::{parse, percent_decode, ParseError, Url};
+use rattlebell__url::{parse, percent_decode, Host, ParseError, Url};
 
 use crate::config::{Config, RootsSource, TlsMode};
 use crate::error::UrlError;
+use crate::texts::has_sign;
 
 /// The host of a URL that names none.
 const DEFAULT_HOST: &str = "localhost";
@@ -16,201 +18,452 @@ const DEFAULT_HOST: &str = "localhost";
 /// The value of `sslrootcert` that names no file but the store of the machine.
 const SYSTEM_ROOTS: &str = "system";
 
-/// What the parameters of a URL say about TLS, which holds together only once all of them are read.
-#[derive(Default)]
-struct TlsParameters {
-    /// The mode that `sslmode` or `ssl` names.
-    mode: Option<TlsMode>,
-    /// Where the value `system` of `sslrootcert` stands.
-    system_roots: Option<usize>,
-}
-
-impl TlsParameters {
-    /// The mode they come to. As in libpq, whoever names the store of the machine wants the certificate checked against
-    /// it, so a mode that goes on without that is a contradiction.
-    fn decide_mode(&self) -> Result<TlsMode, UrlError> {
-        match (self.mode, self.system_roots) {
-            (None | Some(TlsMode::Require), Some(_)) => Ok(TlsMode::Require),
-            (Some(_), Some(offset)) => Err(UrlError::Value { offset }),
-            (mode, None) => Ok(mode.unwrap_or_default()),
-        }
-    }
-}
-
-/// A piece of the URL with its escapes undone, and where it stands.
-struct Piece {
-    bytes: Vec<u8>,
-    offset: usize,
-}
-
-impl Piece {
-    fn read(text: &str, offset: usize) -> Result<Piece, UrlError> {
-        let bytes = percent_decode(text).map_err(|error| UrlError::Syntax { offset: offset + error.offset })?;
-        // No message of the login has a place for a zero byte.
-        if let Some(place) = text.find("%00") {
-            return Err(UrlError::Syntax { offset: offset + place });
-        }
-        Ok(Piece { bytes, offset })
-    }
-
-    fn into_text(self) -> Result<String, UrlError> {
-        let offset = self.offset;
-        String::from_utf8(self.bytes).map_err(|_| UrlError::Syntax { offset })
-    }
-
-    /// The text as a value of another type.
-    fn parse<T: std::str::FromStr>(self) -> Result<T, UrlError> {
-        let offset = self.offset;
-        self.into_text()?.parse().map_err(|_| UrlError::Value { offset })
-    }
-}
-
 impl Config {
     /// Reads a URL such as `postgresql://app:secret@db.example:5432/shop?sslmode=require`. The scheme may be `postgres`
     /// too. A sign that has a meaning in a URL, such as `@` or `/` in a password, stands as a percent escape.
     ///
-    /// These parameters are taken behind the `?`, and each one replaces what stands before it: `host`, `hostaddr`,
-    /// `port`, `dbname`, `user`, `password`, `connect_timeout` in seconds (0 for ever), `application_name`, `options`,
-    /// `sslmode`, `ssl=true` for `sslmode=require`, `sslrootcert` with a path or `system`, and `channel_binding` with
-    /// `disable` or `prefer`, since this package binds no channel. Any other is an error, as in libpq.
+    /// These parameters are taken behind the `?`: `host`, `hostaddr`, `port`, `dbname`, `user`, `password`,
+    /// `connect_timeout` in seconds (0 for ever), `application_name`, `options`, `sslmode`, `ssl=true` for
+    /// `sslmode=require`, `sslrootcert` with a path or `system`, and `channel_binding` with `disable` or `prefer`, since
+    /// this package binds no channel. Any other is an error, as in libpq. Each one replaces what stands before it, but
+    /// for `application_name` and `options`, which are all sent in their order.
+    ///
+    /// A number is digits alone, and a port is 1 to 65535.
     ///
     /// `sslrootcert=system` without a mode sets `TlsMode::Require`, and is an error beside a weaker one, wherever it
     /// stands.
     ///
     /// Where the URL names no host, it is `localhost`. The user has to stand there: neither the environment nor the
     /// password file of libpq is read.
-    pub fn from_url(url: &str) -> Result<Config, UrlError> {
-        let parsed = parse(url).map_err(|error| UrlError::Syntax { offset: offset_of(&error) })?;
-        if !parsed.scheme().is_some_and(is_scheme) || !parsed.has_authority() {
+    #[total]
+    pub fn from_url(url: &str) -> Result<Config, UrlError>
+        ensures { result ≡ specs.url.config_of url.now }
+    {
+        let parsed = match parse(url) {
+            Ok(parsed) => parsed,
+            Err(error) => return Err(UrlError::Syntax { offset: offset_of(&error) }),
+        };
+        let Some(scheme) = parsed.scheme() else { return Err(UrlError::Scheme) };
+        if !is_scheme(scheme) || !parsed.has_authority() {
             return Err(UrlError::Scheme);
         }
-        if parsed.fragment().is_some() {
-            return Err(UrlError::Syntax { offset: url.find('#').unwrap_or(url.len()) });
+        if let Some(fragment) = parsed.fragment() {
+            return Err(UrlError::Syntax { offset: url.len() - (fragment.len() + 1) });
         }
-        let mut config = Config::new(DEFAULT_HOST, "");
-        config.read_authority(url, &parsed)?;
-        let path = parsed.path().strip_prefix('/').unwrap_or("");
-        if !path.is_empty() {
-            let end = url.find('?').unwrap_or(url.len());
-            config.database = Some(Piece::read(path, end - path.len())?.into_text()?);
-        }
-        if let Some(query) = parsed.query() {
-            config.read_query(query, url.len() - query.len())?;
-        }
-        if config.user.is_empty() {
-            return Err(UrlError::NoUser);
-        }
-        Ok(config)
-    }
-
-    fn read_authority(&mut self, url: &str, parsed: &Url) -> Result<(), UrlError> {
-        let mut offset = url.find("//").map_or(url.len(), |slashes| slashes + 2);
-        if let Some(user_info) = parsed.user_info() {
-            let (user, password) = match user_info.split_once(':') {
-                Some((user, password)) => (user, Some(password)),
-                None => (user_info, None),
-            };
-            self.user = Piece::read(user, offset)?.into_text()?;
-            if let Some(password) = password {
-                self.set_password(Piece::read(password, offset + user.len() + 1)?);
-            }
-            offset += user_info.len() + 1;
-        }
-        let host = parsed.host_str().unwrap_or("");
-        // An address of IPv6 stands in brackets, which only the URL needs.
-        let host = host.strip_prefix('[').and_then(|inside| inside.strip_suffix(']')).unwrap_or(host);
-        if !host.is_empty() {
-            self.host = read_host(Piece::read(host, offset)?)?;
-        }
-        self.port = parsed.port().unwrap_or(self.port);
-        Ok(())
-    }
-
-    fn read_query(&mut self, query: &str, start: usize) -> Result<(), UrlError> {
-        let mut offset = start;
-        let mut tls = TlsParameters::default();
-        for pair in query.split('&') {
-            if !pair.is_empty() {
-                let (name, value) = pair.split_once('=').ok_or(UrlError::Syntax { offset })?;
-                let value = Piece::read(value, offset + name.len() + 1)?;
-                self.read_parameter(Piece::read(name, offset)?, value, &mut tls)?;
-            }
-            offset += pair.len() + 1;
-        }
-        self.tls_mode = tls.decide_mode()?;
-        Ok(())
-    }
-
-    fn read_parameter(&mut self, name: Piece, value: Piece, tls: &mut TlsParameters) -> Result<(), UrlError> {
-        let offset = value.offset;
-        let unsupported = UrlError::Value { offset };
-        match name.bytes.as_slice() {
-            b"host" => self.host = read_host(value)?,
-            b"hostaddr" => self.address = Some(value.parse::<IpAddr>()?),
-            b"port" => self.port = value.parse()?,
-            b"dbname" => self.database = Some(value.into_text()?).filter(|name| !name.is_empty()),
-            b"user" => self.user = value.into_text()?,
-            b"password" => self.set_password(value),
-            b"connect_timeout" => {
-                self.deadlines.connect = match value.parse::<u32>()? {
-                    0 => Duration::MAX,
-                    seconds => Duration::from_secs(u64::from(seconds)),
-                };
-            }
-            // The server takes these under the names they have here.
-            b"application_name" | b"options" => self.parameters.push((name.into_text()?, value.into_text()?)),
-            b"sslmode" => {
-                tls.mode = Some(match value.bytes.as_slice() {
-                    b"disable" => TlsMode::Disable,
-                    b"allow" => TlsMode::Allow,
-                    b"prefer" => TlsMode::Prefer,
-                    b"require" | b"verify-ca" | b"verify-full" => TlsMode::Require,
-                    _ => return Err(unsupported),
-                });
-            }
-            b"ssl" if value.bytes == b"true" => tls.mode = Some(TlsMode::Require),
-            b"ssl" => return Err(unsupported),
-            b"sslrootcert" => {
-                self.roots = match value.into_text()? {
-                    path if path.is_empty() => return Err(unsupported),
-                    path if path == SYSTEM_ROOTS => RootsSource::System,
-                    path => RootsSource::File(path),
-                };
-                tls.system_roots = (self.roots == RootsSource::System).then_some(offset);
-            }
-            b"channel_binding" if matches!(value.bytes.as_slice(), b"disable" | b"prefer") => {}
-            b"channel_binding" => return Err(unsupported),
-            _ => return Err(UrlError::Parameter { offset: name.offset }),
-        }
-        Ok(())
-    }
-
-    /// An empty password is none, as in libpq.
-    fn set_password(&mut self, password: Piece) {
-        self.password = Some(password.bytes).filter(|bytes| !bytes.is_empty());
+        let reading = Reading { config: Config::new(DEFAULT_HOST, ""), mode: None, system_roots: None };
+        // The authority stands behind the scheme and `://`.
+        let reading = reading.read_authority(&parsed, scheme.len() + 3)?;
+        // The query ends the URL, and the path stands before it.
+        let (path, query) = (parsed.path(), parsed.query());
+        let end = match query {
+            Some(query) => url.len() - (query.len() + 1),
+            None => url.len(),
+        };
+        reading.read_path(path, end - path.len())?.read_query(query, end + 1)?.finish()
     }
 }
 
-fn is_scheme(scheme: &str) -> bool {
-    scheme.eq_ignore_ascii_case("postgresql") || scheme.eq_ignore_ascii_case("postgres")
+#[total]
+fn is_scheme(scheme: &str) -> bool
+    ensures { result ≡ specs.url.is_scheme scheme.now }
+{
+    matches!(scheme.to_ascii_lowercase().as_str(), "postgresql" | "postgres")
 }
 
-/// The one host of `piece`. libpq reads a comma as the end of the first of several, and a slash or an at sign at the
-/// start as a Unix socket.
-fn read_host(piece: Piece) -> Result<String, UrlError> {
-    let offset = piece.offset;
-    let host = piece.into_text()?;
-    if host.is_empty() || host.contains(',') || host.starts_with(['/', '@']) {
-        return Err(UrlError::Host { offset });
-    }
-    Ok(host)
-}
-
-fn offset_of(error: &ParseError) -> usize {
+#[total]
+fn offset_of(error: &ParseError) -> usize
+    ensures { result ≡ specs.url.place error.now }
+{
     match error {
         ParseError::InvalidByte { offset, .. }
         | ParseError::InvalidPercentEscape { offset, .. }
         | ParseError::InvalidIpLiteral { offset }
         | ParseError::PortOutOfRange { offset } => *offset,
     }
+}
+
+/// What has been read of a URL. Its TLS holds together only once all of it is read.
+struct Reading {
+    config: Config,
+    /// The mode that `sslmode` or `ssl` names.
+    mode: Option<TlsMode>,
+    /// Where the value `system` of `sslrootcert` stands.
+    system_roots: Option<usize>,
+}
+
+impl Reading {
+    /// Takes the login and the server, where the authority stands at `start`.
+    #[total]
+    fn read_authority(mut self, parsed: &Url, start: usize) -> Result<Reading, UrlError>
+        requires { specs.url.IsPlacedPart usize_bits start (specs.url.authority_shown parsed.now) }
+        ensures { result ≡ specs.url.with_authority start parsed.now.authority self }
+    {
+        // An authority always has a host, if an empty one, so without a host there is no login and no port either.
+        let Some(host) = parsed.host_str() else { return Ok(self) };
+        let mut offset = start;
+        if let Some(user_info) = parsed.user_info() {
+            self = self.read_user(user_info, offset)?;
+            offset += user_info.len() + 1;
+        }
+        self.read_server(host, parsed.port(), offset)
+    }
+
+    /// Takes the user, and the password behind the first colon.
+    #[total]
+    fn read_user(mut self, user_info: &str, offset: usize) -> Result<Reading, UrlError>
+        requires { specs.url.IsPlaced usize_bits offset user_info.now }
+        ensures { result ≡ specs.url.with_user offset user_info.now self }
+    {
+        let (user, password) = match cut_at(user_info, ':') {
+            Some((user, password)) => (user, Some(password)),
+            None => (user_info, None),
+        };
+        self.config.user = Piece::read(user, offset)?.into_text()?;
+        if let Some(password) = password {
+            self.config.password = keep_filled(Piece::read(password, offset + user.len() + 1)?.bytes);
+        }
+        Ok(self)
+    }
+
+    /// Takes the host and the port, each where there is one.
+    #[total]
+    fn read_server(mut self, host: &str, port: Option<u16>, offset: usize) -> Result<Reading, UrlError>
+        requires { specs.url.IsPlaced usize_bits offset host.now }
+        ensures { result ≡ specs.url.with_server offset host.now port self }
+    {
+        if !host.is_empty() {
+            self.config.host = read_host(read_host_piece(host, offset)?)?;
+        }
+        if let Some(port) = port {
+            self.config.port = check_port(port, offset + host.len() + 1)?;
+        }
+        Ok(self)
+    }
+
+    /// Takes the name of the database, which is all of the path but its slash.
+    #[total]
+    fn read_path(mut self, path: &str, offset: usize) -> Result<Reading, UrlError>
+        requires { specs.url.IsPlaced usize_bits offset path.now }
+        ensures { result ≡ specs.url.with_path offset path.now self }
+    {
+        if let Some((before, name)) = cut_at(path, '/') {
+            self.config.database = keep_filled_text(Piece::read(name, offset + before.len() + 1)?.into_text()?);
+        }
+        Ok(self)
+    }
+
+    /// Takes the parameters, where the query stands at `start`.
+    #[total]
+    fn read_query(mut self, query: Option<&str>, start: usize) -> Result<Reading, UrlError>
+        requires { specs.url.IsPlacedPart usize_bits start (specs.url.lent query) }
+        ensures { result ≡ specs.url.with_query start (specs.url.lent query) self }
+    {
+        let Some(query) = query else { return Ok(self) };
+        let (mut offset, mut left) = (start, query);
+        while let Some((pair, later)) = cut_at(left, '&') {
+            self = self.read_pair(pair, offset)?;
+            offset += pair.len() + 1;
+            left = later;
+        }
+        self.read_pair(left, offset)
+    }
+
+    /// Takes a name and its value. Between two `&` there may be nothing.
+    #[total]
+    fn read_pair(self, pair: &str, offset: usize) -> Result<Reading, UrlError>
+        requires { specs.url.IsPlaced usize_bits offset pair.now }
+        ensures { result ≡ specs.url.with_pair offset pair.now self }
+    {
+        if pair.is_empty() {
+            return Ok(self);
+        }
+        let Some((name, value)) = cut_at(pair, '=') else { return Err(UrlError::Syntax { offset }) };
+        let value = Piece::read(value, offset + name.len() + 1)?;
+        self.read_parameter(Piece::read(name, offset)?, value)
+    }
+
+    /// Takes the parameter `name`. It replaces what stands before it, but for a setting of the session, which joins
+    /// those before it.
+    #[total]
+    fn read_parameter(mut self, name: Piece, value: Piece) -> Result<Reading, UrlError>
+        ensures { result ≡ specs.url.with_parameter name value self }
+    {
+        match name.bytes.as_slice() {
+            b"host" => self.config.host = read_host(value)?,
+            b"hostaddr" => self.config.address = Some(read_address(value)?),
+            b"port" => self.config.port = read_port(value)?,
+            b"dbname" => self.config.database = keep_filled_text(value.into_text()?),
+            b"user" => self.config.user = value.into_text()?,
+            b"password" => self.config.password = keep_filled(value.bytes),
+            b"connect_timeout" => self.config.deadlines.connect = read_wait(value)?,
+            // The server takes these under the names they have here.
+            b"application_name" | b"options" => self.config.parameters.push((name.into_text()?, value.into_text()?)),
+            _ => return self.read_tls_parameter(name, value),
+        }
+        Ok(self)
+    }
+
+    /// Takes a parameter that says how to use TLS.
+    #[total]
+    fn read_tls_parameter(mut self, name: Piece, value: Piece) -> Result<Reading, UrlError>
+        ensures { result ≡ specs.url.with_tls_parameter name value self }
+    {
+        match name.bytes.as_slice() {
+            b"sslmode" => self.mode = Some(read_mode(&value)?),
+            b"ssl" => self.mode = Some(read_ssl(&value)?),
+            b"sslrootcert" => return self.read_roots(value),
+            b"channel_binding" => check_binding(&value)?,
+            _ => return Err(UrlError::Parameter { offset: name.offset }),
+        }
+        Ok(self)
+    }
+
+    /// Takes the source of the roots, the store of the machine or the path of a file.
+    #[total]
+    fn read_roots(mut self, value: Piece) -> Result<Reading, UrlError>
+        ensures { result ≡ specs.url.with_roots value self }
+    {
+        let offset = value.offset;
+        let path = value.into_text()?;
+        if path.is_empty() {
+            return Err(UrlError::Value { offset });
+        }
+        // The lawful `eq` here and below, since the dialect's `==` states nothing of two texts.
+        let is_system = PartialEq::eq(path.as_str(), SYSTEM_ROOTS);
+        self.config.roots = if is_system { RootsSource::System } else { RootsSource::File(path) };
+        self.system_roots = if is_system { Some(offset) } else { None };
+        Ok(self)
+    }
+
+    /// The settings, once all of the URL is read. As in libpq, whoever names the store of the machine wants the
+    /// certificate checked against it, so a mode that goes on without that is a contradiction.
+    #[total]
+    fn finish(mut self) -> Result<Config, UrlError>
+        ensures { result ≡ specs.url.finished self }
+    {
+        self.config.tls_mode = match (self.mode, self.system_roots) {
+            (None | Some(TlsMode::Require), Some(_)) => TlsMode::Require,
+            (Some(_), Some(offset)) => return Err(UrlError::Value { offset }),
+            (Some(mode), None) => mode,
+            (None, None) => TlsMode::default(),
+        };
+        if self.config.user.is_empty() {
+            return Err(UrlError::NoUser);
+        }
+        Ok(self.config)
+    }
+}
+
+/// The one host of `piece`. libpq reads a comma as the end of the first of several, and a slash or an at sign at the
+/// start as a Unix socket.
+#[total]
+fn read_host(piece: Piece) -> Result<String, UrlError>
+    ensures { result ≡ specs.url.host_of piece }
+{
+    let offset = piece.offset;
+    let host = piece.into_text()?;
+    if matches!(host.as_bytes(), [] | [b'/' | b'@', ..]) || has_sign(&host, b',') {
+        return Err(UrlError::Host { offset });
+    }
+    Ok(host)
+}
+
+#[total]
+fn read_address(piece: Piece) -> Result<IpAddr, UrlError>
+    ensures { result ≡ specs.url.address_of piece }
+{
+    let refused = UrlError::Value { offset: piece.offset };
+    let text = piece.into_text()?;
+    let host = if has_sign(&text, b':') { add_brackets(&text) } else { text };
+    address_of_host(&host).ok_or(refused)
+}
+
+/// The address that `host` is alone, where one of IPv6 stands in brackets. The parser of URLs reads it, since `std`
+/// does not say which texts its own takes.
+#[total]
+fn address_of_host(host: &str) -> Option<IpAddr>
+    ensures { result ≡ specs.url.address_of_host host.now }
+{
+    let mut url = String::from("//");
+    url.push_str(host);
+    let Ok(url) = parse(&url) else { return None };
+    let (Some(shown), Some(read)) = (url.host_str(), url.host()) else { return None };
+    if !PartialEq::eq(shown, host) {
+        return None;
+    }
+    match read {
+        Host::Ipv4(address) => Some(IpAddr::V4(*address)),
+        Host::Ipv6(address) => Some(IpAddr::V6(*address)),
+        Host::Name(_) | Host::Future(_) => None,
+    }
+}
+
+/// The port that stands at `offset`, but for 0, at which no server listens.
+#[total]
+fn check_port(port: u16, offset: usize) -> Result<u16, UrlError>
+    ensures { result ≡ specs.url.usable_port offset port }
+{
+    if port == 0 { Err(UrlError::Value { offset }) } else { Ok(port) }
+}
+
+#[total]
+fn read_port(piece: Piece) -> Result<u16, UrlError>
+    ensures { result ≡ specs.url.port_of piece }
+{
+    let offset = piece.offset;
+    match read_digits(piece)?.parse::<u16>() {
+        Ok(port) => check_port(port, offset),
+        Err(_) => Err(UrlError::Value { offset }),
+    }
+}
+
+/// How long to wait, in seconds, where 0 is for ever.
+#[total]
+fn read_wait(piece: Piece) -> Result<Duration, UrlError>
+    ensures { result ≡ specs.url.wait_of piece }
+{
+    let offset = piece.offset;
+    match read_digits(piece)?.parse::<u32>() {
+        Ok(0) => Ok(Duration::MAX),
+        Ok(seconds) => Ok(Duration::from_secs(u64::from(seconds))),
+        Err(_) => Err(UrlError::Value { offset }),
+    }
+}
+
+/// The text of `piece`, which is digits alone, since the parse of `std` takes a plus sign too.
+#[total]
+fn read_digits(piece: Piece) -> Result<String, UrlError>
+    ensures { result ≡ specs.url.digits_of piece }
+{
+    if !piece.bytes.iter().all(|byte| byte.is_ascii_digit()) {
+        return Err(UrlError::Value { offset: piece.offset });
+    }
+    piece.into_text()
+}
+
+#[total]
+fn read_mode(piece: &Piece) -> Result<TlsMode, UrlError>
+    ensures { result ≡ specs.url.mode_of piece.now }
+{
+    match piece.bytes.as_slice() {
+        b"disable" => Ok(TlsMode::Disable),
+        b"allow" => Ok(TlsMode::Allow),
+        b"prefer" => Ok(TlsMode::Prefer),
+        b"require" | b"verify-ca" | b"verify-full" => Ok(TlsMode::Require),
+        _ => Err(UrlError::Value { offset: piece.offset }),
+    }
+}
+
+/// `ssl=true` is another word for `sslmode=require`.
+#[total]
+fn read_ssl(piece: &Piece) -> Result<TlsMode, UrlError>
+    ensures { result ≡ specs.url.ssl_of piece.now }
+{
+    match piece.bytes.as_slice() {
+        b"true" => Ok(TlsMode::Require),
+        _ => Err(UrlError::Value { offset: piece.offset }),
+    }
+}
+
+/// This package binds no channel, so `piece` may allow that and not require it.
+#[total]
+fn check_binding(piece: &Piece) -> Result<(), UrlError>
+    ensures { result ≡ specs.url.binding_of piece.now }
+{
+    match piece.bytes.as_slice() {
+        b"disable" | b"prefer" => Ok(()),
+        _ => Err(UrlError::Value { offset: piece.offset }),
+    }
+}
+
+/// A part of the URL with its escapes undone, and where it stands.
+struct Piece {
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+impl Piece {
+    /// The piece `text` is, which stands at `offset`.
+    #[total]
+    fn read(text: &str, offset: usize) -> Result<Piece, UrlError>
+        requires { specs.url.IsPlaced usize_bits offset text.now }
+        ensures { result ≡ specs.url.piece offset text.now }
+    {
+        let bytes = match percent_decode(text) {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(UrlError::Syntax { offset: offset + error.offset }),
+        };
+        // No message of the login has a place for a zero byte.
+        match find_zero_escape(text) {
+            Some(place) => Err(UrlError::Syntax { offset: offset + place }),
+            None => Ok(Piece { bytes, offset }),
+        }
+    }
+
+    #[total]
+    fn into_text(self) -> Result<String, UrlError>
+        ensures { result ≡ specs.url.text_of self }
+    {
+        match String::from_utf8(self.bytes) {
+            Ok(text) => Ok(text),
+            Err(_) => Err(UrlError::Syntax { offset: self.offset }),
+        }
+    }
+}
+
+/// The host of an authority. An address in brackets stands there without them, and holds no escape.
+#[total]
+fn read_host_piece(host: &str, offset: usize) -> Result<Piece, UrlError>
+    requires { specs.url.IsPlaced usize_bits offset host.now }
+    ensures { result ≡ specs.url.host_piece offset host.now }
+{
+    let Some((_, opened)) = cut_at(host, '[') else { return Piece::read(host, offset) };
+    let Some((inside, _)) = cut_at(opened, ']') else { return Piece::read(host, offset) };
+    Ok(Piece { bytes: inside.as_bytes().to_vec(), offset })
+}
+
+/// An empty password is none, as in libpq.
+#[total]
+fn keep_filled(bytes: Vec<u8>) -> Option<Vec<u8>>
+    ensures { result ≡ specs.url.filled bytes }
+{
+    if bytes.is_empty() { None } else { Some(bytes) }
+}
+
+/// An empty name of a database is none.
+#[total]
+fn keep_filled_text(text: String) -> Option<String>
+    ensures { result ≡ specs.url.filled text }
+{
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// What stands before the first `separator`, a sign of ASCII, and what stands behind it.
+#[total]
+fn cut_at(text: &str, separator: char) -> Option<(&str, &str)>
+    requires { separator < 128 }
+    ensures cuts { specs.url.lent_pair result ≡ specs.url.cut_at separator text.now }
+    ensures adds_up { specs.url.AddsUp text.now (specs.url.lent_pair result) }
+{
+    text.split_once(separator)
+}
+
+/// Where the first `%00` of `text` stands.
+#[total]
+fn find_zero_escape(text: &str) -> Option<usize>
+    ensures finds { result ≡ specs.url.zero_escape text.now }
+    ensures inside { specs.url.IsInside text.now result }
+{
+    text.find("%00")
+}
+
+/// `text` as the literal of an address of IPv6 in a URL.
+#[total]
+fn add_brackets(text: &str) -> String
+    ensures { result ≡ specs.url.bracketed text.now }
+{
+    let mut literal = String::from("[");
+    literal.push_str(text);
+    literal.push(']');
+    literal
 }
