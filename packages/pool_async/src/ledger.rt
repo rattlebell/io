@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
+use std::mem;
 use std::time::Duration;
 
 use crate::limits::Limits;
@@ -125,34 +126,13 @@ impl<W, C> Ledger<W, C> {
     /// closed, those that have lain longest first. In a closed ledger every idle connection is closed and every waiter
     /// refused.
     pub fn settle(&mut self, now: Duration) -> Moves<W, C> {
-        let mut moves = Moves { grants: Vec::new(), closing: Vec::new(), refused: Vec::new() };
         if self.is_closed {
-            moves.closing.extend(self.idle.drain(..).map(|idle| idle.aged.connection));
-            moves.refused.extend(self.line.drain(..).map(|(_, waiter)| waiter));
-            return moves;
+            return self.empty();
         }
-        let mut index = 0;
-        while index < self.idle.len() {
-            if self.ends_at(&self.idle[index]) <= now {
-                moves.closing.extend(self.idle.remove(index).map(|idle| idle.aged.connection));
-            } else {
-                index += 1;
-            }
-        }
-        while !self.line.is_empty() {
-            let connection = self.idle.pop_back().map(|idle| idle.aged);
-            if connection.is_none() {
-                if self.taken >= self.limits.connections {
-                    break;
-                }
-                self.taken += 1;
-            }
-            moves.grants.extend(self.line.pop_front().map(|(_, waiter)| (waiter, connection)));
-        }
-        while self.idle.len() > self.limits.idle {
-            moves.closing.extend(self.idle.pop_front().map(|idle| idle.aged.connection));
-        }
-        moves
+        let mut closing = self.retire(now);
+        let grants = self.serve();
+        closing.append(&mut self.trim());
+        Moves { grants, closing, refused: Vec::new() }
     }
 
     /// Closes the ledger for good. A connection that is lent out then is closed when it comes back.
@@ -195,6 +175,58 @@ impl<W, C> Ledger<W, C> {
         self.idle.len() < self.taken
     }
 
+    /// Closes every idle connection and refuses every waiter.
+    fn empty(&mut self) -> Moves<W, C> {
+        let closing = connections(mem::take(&mut self.idle));
+        let mut refused = Vec::new();
+        for (_, waiter) in mem::take(&mut self.line) {
+            refused.push(waiter);
+        }
+        Moves { grants: Vec::new(), closing, refused }
+    }
+
+    /// Takes out the idle connections past their life or their idle time.
+    fn retire(&mut self, now: Duration) -> Vec<C> {
+        let mut closing = Vec::new();
+        for idle in mem::take(&mut self.idle) {
+            if self.has_ended(&idle, now) {
+                closing.push(idle.aged.connection);
+            } else {
+                self.idle.push_back(idle);
+            }
+        }
+        closing
+    }
+
+    /// Serves the line from its front, by the connection that came back last, else by a free place.
+    fn serve(&mut self) -> Vec<(W, Option<Aged<C>>)> {
+        let mut grants = Vec::new();
+        while !self.line.is_empty() {
+            let connection = self.idle.pop_back().map(|idle| idle.aged);
+            if connection.is_none() {
+                if self.taken >= self.limits.connections {
+                    break;
+                }
+                self.taken += 1;
+            }
+            if let Some((_, waiter)) = self.line.pop_front() {
+                grants.push((waiter, connection));
+            }
+        }
+        grants
+    }
+
+    /// Takes out the idle connections over the limit, those that have lain longest first.
+    fn trim(&mut self) -> Vec<C> {
+        let surplus = self.idle.len().saturating_sub(self.limits.idle);
+        let kept = self.idle.split_off(surplus);
+        connections(mem::replace(&mut self.idle, kept))
+    }
+
+    fn has_ended(&self, idle: &Idle<C>, now: Duration) -> bool {
+        self.ends_at(idle) <= now
+    }
+
     #[total]
     fn ends_at(&self, idle: &Idle<C>) -> Duration
         ensures { specs.duration.nanos result ≡ specs.ledger.end_of self.now.limits idle.now }
@@ -202,4 +234,12 @@ impl<W, C> Ledger<W, C> {
         let end_of_life = idle.aged.opened_at.saturating_add(self.limits.life);
         idle.since.saturating_add(self.limits.idle_time).min(end_of_life)
     }
+}
+
+fn connections<C>(idle: VecDeque<Idle<C>>) -> Vec<C> {
+    let mut connections = Vec::new();
+    for idle in idle {
+        connections.push(idle.aged.connection);
+    }
+    connections
 }
