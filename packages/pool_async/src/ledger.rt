@@ -30,7 +30,8 @@ pub struct Moves<W, C> {
     /// lay idle or just came back, or with `None`, the leave to open one. Each owes the ledger one `give_back` or one
     /// `free_place`.
     pub grants: Vec<(W, Option<Aged<C>>)>,
-    /// What has to be closed. Each owes the ledger one `free_place` once it is closed.
+    /// What has to be closed. Each owes the ledger one `free_place` once it is closed. Without it the place stays
+    /// taken, which does no harm only where nobody waits for a place any more, nor for the ledger to be over.
     pub closing: Vec<C>,
     /// Who gets nothing, since the pool is closed.
     pub refused: Vec<W>,
