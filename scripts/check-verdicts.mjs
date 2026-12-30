@@ -2,9 +2,10 @@
 // proven. It needs the proof kit, which scripts/check.sh does without, so it is no *.test.mjs and has a step of its own
 // in the job verified-build: node --test scripts/check-verdicts.mjs.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { symlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { describe, it } from 'node:test';
+import { before, describe, it } from 'node:test';
 
 import { checkoutFolder, readCheckoutFile, runTestScript } from './test-repository.mjs';
 
@@ -178,6 +179,17 @@ const verdictCases = [
 // Three at a time leave one of the four cores of a runner of CI to the rest of the machine.
 describe('check-verified-build.sh', { concurrency: 3 }, () =>
 {
+  // Each case installs what the store of bell lacks. An install beside a running proof makes and removes hard links to
+  // the compiler of that proof, which changes its ctime, and the proof system then gives no verdict.
+  before(() =>
+  {
+    execFileSync(
+      join(checkoutFolder, 'node_modules/.bin/bell'),
+      ['toolchain', 'install', '--proof-kit', '--frozen-lockfile'],
+      { cwd: join(checkoutFolder, 'tests') },
+    );
+  });
+
   for (const { name, contents, expectedStatus, expectedOutput } of verdictCases)
   {
     it(name, async () =>
