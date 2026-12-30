@@ -1,16 +1,12 @@
 from RattleGenerated.Prelude use ThisTarget
-mod Lines ⦃this_target : ThisTarget⦄ where
+mod Encoder ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
-from Rattle.core.specs.Lemmas.Traits.Listing use items, place_from, places
 use Rattle.rattlebell__http_async.crate.needs as needs
-from Rattle.rattlebell__http_async.specs.Lemmas.Lines use token_is_text
-from Rattle.rattlebell__http_async.specs.Lines use header_line, header_lines, is_colon, is_framing_name, sent_pairs
+from Rattle.rattlebell__http_async.specs.Lines use header_line, header_lines, is_framing_name, sent_pairs
 from Rattle.rattlebell__http_async.specs.Message use pairs_shown
 from std.List use [], append-nil, append_assoc, ◌++◌, ◌∷◌
-from std.Path use ap, sym, ◌∙◌, ◌≡◌
-
--- ---- Writing
+from std.Path use ap, sym, ◌∙◌
 
 pub protocol-encoder-write_headers-loop-name-init {𝓁} : needs.protocol-encoder-write_headers-loop-name-init-goal {𝓁}
 protocol-encoder-write_headers-loop-name-init known items drains =
@@ -31,20 +27,3 @@ pub protocol-encoder-write_headers-returns {𝓁} : needs.protocol-encoder-write
 protocol-encoder-write_headers-returns known =
     let step = rw known.in-None.is at known.next.ensures.value in
     known.end-bytes ∙ sym (append-nil known.loop-name.bytes) ∙ known.loop-name.invariant [] (known.borrow-next.new, step)
-
--- ---- Reading
-
-colon_found {𝓁} : (known : needs.protocol-section-append_line-known-2 {𝓁})
-    → known.position.result ≡ place_from 0 known.args.line.now is_colon
-colon_found known =
-    places {test = is_colon} known.position.ensures.value (items known.iter.ensures.value) (grind) ∙ grind
-
-pub protocol-section-append_line-returns-in_err-colon {𝓁} : needs.protocol-section-append_line-returns-in_err-colon-goal {𝓁}
-protocol-section-append_line-returns-in_err-colon known = grind (colon_found known.before.before)
-
-pub protocol-section-append_line-returns-in_err-name {𝓁} : needs.protocol-section-append_line-returns-in_err-name-goal {𝓁}
-protocol-section-append_line-returns-in_err-name known =
-    grind (colon_found known.before.before.before, token_is_text known.checked_subslice.result.now)
-
-pub protocol-section-append_line-returns {𝓁} : needs.protocol-section-append_line-returns-goal {𝓁}
-protocol-section-append_line-returns known = grind (colon_found known.before.before.before.before)

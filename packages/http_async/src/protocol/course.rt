@@ -55,7 +55,7 @@ pub fn decide_next(keeps_alive: bool, body: RequestBody, is_stopping: bool) -> N
 /// Whether the peer offers the protocol, in any case, among the `upgrades` of its `Head`.
 #[total]
 pub fn is_offered(protocol: &str, upgrades: &[String]) -> bool
-    ensures { result ≡ specs.has_item upgrades.now protocol.now }
+    ensures { result ≡ specs.syntax.has_item upgrades.now protocol.now }
 {
     upgrades.iter().any(|offered| is_same_name(offered.as_bytes(), protocol.as_bytes()))
 }

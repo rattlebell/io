@@ -1,10 +1,11 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
+pub mod Encoder
+pub from Encoder use *
 pub mod Framing
-pub mod Lines
-pub mod Message
-
-pub from Rattle.rattlebell__http_async.crate.invariants.Framing use *
-pub from Rattle.rattlebell__http_async.crate.invariants.Lines use *
-pub from Rattle.rattlebell__http_async.crate.invariants.Message use *
+pub from Framing use *
+pub mod Headers
+pub from Headers use *
+pub mod Syntax
+pub from Syntax use *
