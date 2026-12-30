@@ -1,0 +1,31 @@
+-- The loops of `src/cookies/jar.rt`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Jar {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.rattlebell__http_client_async.crate.given {𝓁} as given
+from Rattle.rattlebell__cookie.specs.Lemmas.Laws use sent
+from Rattle.rattlebell__http_client_async.specs.Jar use Kept, named_values, seen, touched
+from RattleOwnership.References use MutValue
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+from text.TextBytes use bytes
+
+-- Once each cookie that is left ends as it should, all do.
+abbrev pub cookies-jar-touch : given.cookies-jar-touch-given
+cookies-jar-touch = record {
+  loop-held = λ now.
+    let ends = λ (items : MutValue (List Kept)). items.new ≡ touched now.place.now now.last_use items.old in
+    ends now.held-iterator.rest → ends now.held-iterator-initial.rest;
+}
+
+-- What was written and the cookies that are left make the header.
+abbrev pub cookies-jar-header_of : given.cookies-jar-header_of-given
+cookies-jar-header_of = record {
+  loop-cookie = λ now.
+    let left = named_values (seen now.cookie-iterator) in
+    sent (named_values (seen now.cookie-iterator-initial)) ≡ elim now.header [
+      | [] ↦ sent left
+      | (_ ∷ _) ↦ elim left [ [] ↦ now.header | (next ∷ more) ↦ now.header ++ bytes "; " ++ sent (next ∷ more) ]
+    ];
+}

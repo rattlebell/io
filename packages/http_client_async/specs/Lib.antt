@@ -18,3 +18,5 @@ pub mod Date
 pub use Rattle.rattlebell__http_client_async.specs.Date as date
 pub mod Reading
 pub use Rattle.rattlebell__http_client_async.specs.Reading as reading
+pub mod Jar
+pub use Rattle.rattlebell__http_client_async.specs.Jar as jar

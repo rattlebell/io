@@ -1,6 +1,5 @@
 -- What a client reads in a `Set-Cookie` header, and what each cookie keeps to, after rfc6265bis
--- (draft-ietf-httpbis-rfc6265bis-22), sections 5.4 to 5.7. A text is the list of its bytes. Only the contracts of
--- private functions write these words, so they may change with those functions.
+-- (draft-ietf-httpbis-rfc6265bis-22), sections 5.4 to 5.7. A text is the list of its bytes.
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
 from Rattle.core.specs.Text.Char use is_ascii_whitespace
@@ -193,6 +192,7 @@ Sets place text now it =
     (expiry : Option DateTime) × EndsInTime now expiry
       × (any names_life (pieces (cut_at 0x3b text).1) ≡ false → expiry ≡ none) × (it ≡ cookie_of place text expiry)
 
--- What holds of each cookie, wherever it came from.
+-- What holds of each cookie, wherever it came from. The invariant of a private type alone writes this word, so it may
+-- change with that type.
 abbrev pub KeepsRules : Cookie → Type 0
 KeepsRules it = 0 < length it.name × (is_rooted it.path ≡ true) × (breaks_rule it ≡ false)

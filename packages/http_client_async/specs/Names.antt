@@ -1,5 +1,4 @@
--- Words on a name, such as that of a host, which is the list of its bytes. Only the contracts of private functions
--- write them, so they may change with those functions.
+-- Words on a name, such as that of a host, which is the list of its bytes.
 
 from Prim.Native.Nat use ℕ, ◌-◌
 from Rattle.core.specs.Sequences.Search use ends_with as list_ends_with
