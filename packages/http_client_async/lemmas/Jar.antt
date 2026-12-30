@@ -4,26 +4,44 @@ from Prim.Native.Nat use ℕ
 from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
-from Rattle.core.specs.Traits.Iterator.Drained use kept as passing
 from Rattle.rattlebell__datetime.specs.Instant use DateTime
 from Rattle.rattlebell__http_client_async.specs.Domain use Place, domain_matches, path_matches
-from Rattle.rattlebell__http_client_async.specs.Jar use Jar, Kept, Takes, going, goes_to, is_same_cookie, overlays
+from Rattle.rattlebell__http_client_async.specs.Jar use
+    IsOrdered, Jar, Kept, Takes, going, goes_to, is_same_cookie, jar, live, overlays
 from Rattle.rattlebell__http_client_async.specs.Reading use Cookie, is_expired
 from RattleLanguage.Options use all, any
-from std.Bool use Bool, false, not, true, ◌&&◌
-from std.List use List, [], ◌∷◌
+from std.Bool use Bool, Bool-set, false, not, true, ◌&&◌
+from std.List use List, Permᴰ, [], ◌∷◌
+use std.List.Permᴰ
+from std.Logic use ∥∥₁_elim
 from std.Path use refl, subst, sym, ◌≡◌
 
--- Each cookie of a header goes to the place of the URL and is not expired.
-pub sent_where_it_goes : (to : Place) (now : DateTime) (kept : List Kept)
-    → all (λ cookie. goes_to to cookie && not (is_expired now cookie))
-        (going to (passing (λ held. not (is_expired now held.cookie)) kept)) ≡ true
-sent_where_it_goes to now [] = refl
-sent_where_it_goes to now (held ∷ rest) =
-    let later = sent_where_it_goes to now rest in
+created_where_it_goes : (to : Place) (now : DateTime) (kept : List Kept) (uses : ℕ)
+    → all (λ cookie. goes_to to cookie && not (is_expired now cookie)) (going to (live now (jar kept uses)).kept)
+      ≡ true
+created_where_it_goes to now [] uses = refl
+created_where_it_goes to now (held ∷ rest) uses =
+    let later = created_where_it_goes to now rest uses in
     by_bool (is_expired now held.cookie) (λ ended. grind only (ended, later))
       λ lives. by_bool (goes_to to held.cookie) (λ goes. grind only (lives, goes, later))
         λ stays. grind only (lives, stays, later)
+
+all_moved : {A : Type 0} (test : A → Bool) {one other : List A} → Permᴰ one other → all test one ≡ true
+    → all test other ≡ true
+all_moved test Permᴰ.nil every = every
+all_moved test (Permᴰ.cons same rest) every =
+    grind only (same, every, all_moved test rest (grind only every))
+all_moved test (Permᴰ.swap first second) every = grind only (first, second, every)
+all_moved test (Permᴰ.trans before after) every = all_moved test after (all_moved test before every)
+
+-- Each cookie of the header that `Sends` states goes to the place of the URL and is not expired.
+pub sent_where_it_goes : (to : Place) (now : DateTime) (old : Jar) (ordered : List Cookie)
+    → IsOrdered (going to (live now old).kept) ordered
+    → all (λ cookie. goes_to to cookie && not (is_expired now cookie)) ordered ≡ true
+sent_where_it_goes to now old ordered (moved, _) =
+    ∥∥₁_elim moved (Bool-set _ _)
+      λ steps. all_moved (λ cookie. goes_to to cookie && not (is_expired now cookie)) steps
+        (created_where_it_goes to now old.kept old.uses)
 
 pub host_only_to_its_host : (to : Place) (cookie : Cookie) → cookie.is_host_only ≡ true → goes_to to cookie ≡ true
     → cookie.domain ≡ to.host

@@ -4,7 +4,8 @@
 from Prim.Native.Nat use min, ℕ, ◌+◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Traits.Listing use place_from
 from Rattle.core.specs.Sequences.Sort use Sorts
-from Rattle.core.specs.Traits.Cmp use Ordering, and_then, bool_cmp, is_le, is_lt, nat_cmp, text_eq
+from Rattle.core.specs.Traits.Cmp use IsTotalOrder, Ordering, and_then, bool_cmp, is_le, is_lt, nat_cmp, text_eq
+pub from Rattle.core.specs.Traits.Iterator use values
 from Rattle.core.specs.Traits.Iterator.Drained use kept as passing
 from Rattle.rattlebell__cookie.specs.Lemmas.Laws use sent
 from Rattle.rattlebell__datetime.specs.Instant use DateTime
@@ -158,10 +159,6 @@ abbrev pub header_of : List Cookie → Option (List ℕ)
 header_of [] = none
 header_of (cookie ∷ more) = some (sent (named_values (cookie ∷ more)))
 
--- The values behind a list of references.
-abbrev pub seen : {A : Type 0} → List (RefValue A) → List A
-seen = map λ it. it.now
-
 -- The same cookies. One with a longer path comes earlier, and of two as long the one that was created earlier.
 abbrev pub IsOrdered : (created ordered : List Cookie) → Type 0
 IsOrdered created ordered =
@@ -177,3 +174,16 @@ Sends url now old new header = elim (place url) [
         × (ordered : List Cookie) × (header ≡ header_of ordered)
         × IsOrdered (going to (live now old).kept) ordered
 ]
+
+-- Only the contracts of private functions write the rest, so it may change with those functions.
+
+-- A closure with this postcondition answers as `test`.
+abbrev pub IsTestedBy {ℓ} : (post : RefValue Kept → Bool → Type ℓ) (test : Kept → Bool) → Type ℓ
+IsTestedBy post test = (held : RefValue Kept) (answer : Bool) → post held answer → answer ≡ test held.now
+
+-- A closure with this postcondition compares by the total order `cmp`.
+abbrev pub IsOrderedBy {ℓ} : (post : RefValue Kept × RefValue Kept → Ordering → Type ℓ)
+    (cmp : Kept → Kept → Ordering) → Type ℓ
+IsOrderedBy post cmp =
+    IsTotalOrder cmp × ((two : RefValue Kept × RefValue Kept) (answer : Ordering) → post two answer
+      → answer ≡ cmp two.0.now two.1.now)
