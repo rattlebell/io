@@ -4,6 +4,7 @@ use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use super::error::MessageError;
+use super::syntax::{find_token_fault, find_value_fault, is_same_name, trimmed};
 
 /// The headers of a message, or its trailers, in their order, a name as often as it came.
 ///
@@ -12,6 +13,7 @@ use super::error::MessageError;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Headers {
     fields: Vec<Field>,
+    ghost are_fields: { specs.AreFields fields },
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -31,19 +33,34 @@ impl fmt::Debug for Field {
 
 impl Headers {
     /// No headers.
-    pub fn new() -> Headers {
+    #[total]
+    pub fn new() -> Headers
+        ensures { result ≡ specs.no_headers }
+    {
         Headers { fields: Vec::new() }
     }
 
     /// Adds a header behind those that are there, one of the same name among them. Blanks around the value are cut.
-    pub fn append(&mut self, name: &str, value: impl AsRef<[u8]>) -> Result<(), MessageError> {
+    #[total]
+    pub fn append<V: AsRef<[u8]>>(&mut self, name: &str, value: V) -> Result<(), MessageError>
+        ensures {
+            (text : List ℕ) × V-AsSlice.as_ref_gives value text
+            × specs.Changes (specs.appended self.old name.now text) self.old result self.new
+        }
+    {
         let field = parse_field(name, value.as_ref())?;
         self.fields.push(field);
         Ok(())
     }
 
     /// Removes every header of the name, and adds this one behind the others. Blanks around the value are cut.
-    pub fn set(&mut self, name: &str, value: impl AsRef<[u8]>) -> Result<(), MessageError> {
+    #[total]
+    pub fn set<V: AsRef<[u8]>>(&mut self, name: &str, value: V) -> Result<(), MessageError>
+        ensures {
+            (text : List ℕ) × V-AsSlice.as_ref_gives value text
+            × specs.Changes (specs.appended (specs.without self.old name.now) name.now text) self.old result self.new
+        }
+    {
         let field = parse_field(name, value.as_ref())?;
         self.remove(name);
         self.fields.push(field);
@@ -51,70 +68,94 @@ impl Headers {
     }
 
     /// Removes every header of the name.
-    pub fn remove(&mut self, name: &str) {
-        self.fields.retain(|field| !field.name.eq_ignore_ascii_case(name));
+    #[total]
+    pub fn remove(&mut self, name: &str)
+        ensures { self.new ≡ specs.without self.old name.now }
+    {
+        self.fields.retain(|field| !is_same_name(field.name.as_bytes(), name.as_bytes()));
     }
 
     /// The value of the first header of the name, as its bytes, which need not be UTF-8.
-    pub fn get(&self, name: &str) -> Option<&[u8]> {
-        self.fields.iter().find(|field| field.name.eq_ignore_ascii_case(name)).map(|field| field.value.as_slice())
+    #[total]
+    pub fn get(&self, name: &str) -> Option<&[u8]>
+        ensures gives { specs.referent result ≡ specs.first (specs.values_of self.now name.now) }
+        ensures holds { specs.AreFields self.now.fields }
+    {
+        for field in &self.fields {
+            if is_same_name(field.name.as_bytes(), name.as_bytes()) {
+                return Some(field.value.as_slice());
+            }
+        }
+        None
     }
 
     /// The value of the first header of the name as text, or `None` too where it is no UTF-8.
-    pub fn text(&self, name: &str) -> Option<&str> {
-        self.get(name).and_then(|value| std::str::from_utf8(value).ok())
+    #[total]
+    pub fn text(&self, name: &str) -> Option<&str>
+        ensures gives { specs.referent result ≡ specs.as_text (specs.first (specs.values_of self.now name.now)) }
+        ensures holds { specs.AreFields self.now.fields }
+    {
+        std::str::from_utf8(self.get(name)?).ok()
     }
 
     /// The value of each header of the name, in their order.
-    pub fn all(&self, name: &str) -> Vec<&[u8]> {
-        let of_name = self.fields.iter().filter(|field| field.name.eq_ignore_ascii_case(name));
-        of_name.map(|field| field.value.as_slice()).collect()
+    #[total]
+    pub fn all(&self, name: &str) -> Vec<&[u8]>
+        ensures gives { specs.map_list (λ value. value.now) result ≡ specs.values_of self.now name.now }
+        ensures holds { specs.AreFields self.now.fields }
+    {
+        let mut values = Vec::new();
+        for field in &self.fields {
+            if is_same_name(field.name.as_bytes(), name.as_bytes()) {
+                values.push(field.value.as_slice());
+            }
+        }
+        values
     }
 
     /// Each header, its name in lower case and its value.
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
-        self.fields.iter().map(|field| (field.name.as_str(), field.value.as_slice()))
+    #[total]
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])>
+        ensures gives {
+            (items : List _) → specs.iter.Drains result-Iterator.next_gives result items
+            → specs.map_list (λ item. (item.0.now, item.1.now)) items ≡ specs.pairs_of self.now
+        }
+        ensures ends { specs.ending.RunsOut result-Iterator.remaining (result-Iterator.next-total_if this-call) result }
+        ensures holds { specs.AreFields self.now.fields }
+    {
+        self.fields.iter().map(|field|
+            ensures { (result.0.now ≡ field.now.name) × (result.1.now ≡ field.now.value) }
+        {
+            (field.name.as_str(), field.value.as_slice())
+        })
     }
 
     /// The count of headers, each of one name counted.
-    pub fn len(&self) -> usize {
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length (specs.pairs_of self.now) }
+    {
         self.fields.len()
     }
 
     /// Whether there is no header.
-    pub fn is_empty(&self) -> bool {
+    #[total]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ specs.is_empty (specs.pairs_of self.now) }
+    {
         self.fields.is_empty()
     }
 }
 
-/// Whether `byte` may stand in a token of RFC 9110, section 5.6.2, such as the name of a header or a method.
-pub(super) fn is_token_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric()
-        || matches!(
-            byte,
-            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
-        )
-}
-
-/// The index of the first byte that no token holds, or `None` for a token. An empty text is refused at 0.
-pub(super) fn find_token_fault(text: &str) -> Option<usize> {
-    if text.is_empty() {
-        return Some(0);
-    }
-    text.bytes().position(|byte| !is_token_byte(byte))
-}
-
-fn parse_field(name: &str, value: &[u8]) -> Result<Field, MessageError> {
+#[total]
+fn parse_field(name: &str, value: &[u8]) -> Result<Field, MessageError>
+    ensures { result ≡ specs.read_field name.now value.now }
+{
     if let Some(offset) = find_token_fault(name) {
         return Err(MessageError::InvalidName { offset });
     }
-    if let Some(offset) = value.iter().position(|byte| is_control_byte(*byte)) {
+    if let Some(offset) = find_value_fault(value) {
         return Err(MessageError::InvalidValue { offset });
     }
-    Ok(Field { name: name.to_ascii_lowercase(), value: value.trim_ascii().to_vec() })
-}
-
-/// Whether a value of RFC 9110, section 5.5, refuses `byte`: it takes a tab, but no other control byte.
-fn is_control_byte(byte: u8) -> bool {
-    (byte < b' ' && byte != b'\t') || byte == 0x7f
+    Ok(Field { name: name.to_ascii_lowercase(), value: trimmed(value).to_vec() })
 }
