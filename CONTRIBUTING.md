@@ -15,8 +15,8 @@ the Rattle repository and the README of its Rust dialect (`tests/dialect/README.
 
    **Differs:** a function that does IO cannot be proven total today, as the list in "Contracts and proofs" below says.
    So `#![total]` comes into the root once every function without `#[unconfined]` is proven total. The `#[total]` marks
-   go then, and each `#[unconfined]` function says `#[partial]`. In either case it says `#[never_panics]` where that is
-   proven.
+   go then, and each `#[unconfined]` function says `#[partial]`. With or without `#![total]` in the root, an
+   `#[unconfined]` function says `#[never_panics]` where that is proven.
 
    **Differs:** a function that does IO, or calls one that does, is marked `#[unconfined]`, and no other is. The plain
    root keeps the rest of the crate confined, so the compiler itself holds a module without the mark to no IO. Every
@@ -243,8 +243,9 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
 
 - `packages/<name>/`, where `rattlebell__<name>` is a package name bell takes, which `scripts/check.sh` checks, with
   `rattlebell.json` (name `rattlebell__<name>`, version `0.1.0`, license `Apache-2.0`, the repository, keywords),
-  `README.md`, `src/lib.rt`, `LICENSE` with the bytes of the root `LICENSE`, and `proofs/Lib.antt` with the lines of the
-  default tactic, as in `packages/secure_random`.
+  `README.md`, `src/lib.rt`, `LICENSE` with the bytes of the root `LICENSE`, and `proofs/Lib.antt` with the lines that
+  file has in `packages/secure_random`, down to the one of the `default_tactic`. The `pub mod` lines below it name the
+  proofs of that package.
 - `tests/<name>/`, its test program, such as `tests/postgres_async`: a manifest with the toolchain of
   `tests/rattlebell.json` and the dependency `"rattlebell__<name>": { "path": "../../packages/<name>" }`, the lock that
   `bell install` writes, and `src/main.rt`, which takes what it needs from `tests/kit`.

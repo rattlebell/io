@@ -17,11 +17,11 @@ from native.List use
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
 
--- A slice whose first `filled` bytes stayed, and whose rest is `rest` now.
-one_longer : (filled count : ℕ) (slice rest : List ℕ)
+-- Where `rest` follows the first `filled` bytes of a slice, `count` bytes more are the first `count` bytes of `rest`.
+take_past_filled : (filled count : ℕ) (slice rest : List ℕ)
     → filled ≤ length slice
     → take (filled + count) (take filled slice ++ rest) ≡ take filled slice ++ take count rest
-one_longer filled count slice rest fits =
+take_past_filled filled count slice rest fits =
     grind (take-append (filled + count) (take filled slice) rest, take-take (filled + count) filled slice,
       length-take_of_le filled slice fits)
 
@@ -42,9 +42,10 @@ one_call filled count slice before after (pos (suc more)) fits written is_rest (
     further (take filled slice) call (suc more) written
       (asked.0 ∙ ap (λ size. request "getrandom" [ size, 0 ] []) left, asked.1)
       (sym gave.0)
-      (grind (is, one_longer filled (suc more) slice after fits, take-take (suc more) _ after, received.0, starts))
+      (grind (is, take_past_filled filled (suc more) slice after fits, take-take (suc more) _ after, received.0,
+        starts))
 one_call filled count slice before after (negsuc error) fits written is_rest made is =
-    grind (one_longer filled count slice after fits, append-nil)
+    grind (take_past_filled filled count slice after fits, append-nil)
 
 pub source-fill-loop-filled-init {𝓁} : needs.source-fill-loop-filled-init-goal {𝓁}
 source-fill-loop-filled-init known = (grind, not_yet)
