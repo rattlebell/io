@@ -7,8 +7,8 @@
   "keywords": ["http", "https", "client", "async", "http1", "beasync", "request"],
   "dependencies": {
     "beasync": "0.1.0",
-    "rattlebell__cookie": "^0.1.0",
-    "rattlebell__datetime": "^0.1.0",
+    "rattlebell__cookie": "^0.1.1",
+    "rattlebell__datetime": "^0.1.2",
     "rattlebell__http_client": "^0.1.1",
     "rattlebell__json": "^0.1.0",
     "rattlebell__multipart": "^0.1.0",

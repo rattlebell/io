@@ -1,0 +1,143 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Marks ⦃this_target : ThisTarget⦄ where
+
+-- Where a mark, which is a byte of ASCII, stands in a text: at an end, in it, or last in it. The words of the contracts
+-- say it, and so does what the searches of the standard library promise.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from Rattle.core.specs.Lemmas.Text.Str use after_ascii, before_ascii
+from Rattle.core.specs.Lemmas.Text.Utf8 use encode_ascii
+from Rattle.core.specs.Lemmas.Traits.CmpLists use nat_eq_is_eqb
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, at_end, drop_at, take_at
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Text.Str.Pattern use EndIs, IsFirstMatch, IsLastMatch, NoneEnds, NoneStarts
+from Rattle.core.specs.Text.Utf8 use IsFirst, IsLast, encode
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.rattlebell__http_client_async.specs.Domain use around_last, starts_with
+from Rattle.rattlebell__http_client_async.specs.Names use ends_with
+from RattleLanguage.Options use any
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.List use drop, drop_left, get_elem?, length, length-append, take, take-append-drop, take_left
+from std.Bool use Bool, false, true
+from std.List use List, [], append_assoc, concat-eq-append, eq-nil-or-concat, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌≢◌
+from std.Option use Option, map, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub list_eq-eq : (xs ys : List ℕ) → (list_eq eqb xs ys ≡ true) ↔ (xs ≡ ys)
+list_eq-eq xs ys = subst (λ eq. (list_eq eq xs ys ≡ true) ↔ (xs ≡ ys)) nat_eq_is_eqb (same_bytes xs ys)
+
+pub ends_with_last : (front end : List ℕ) (last mark : ℕ)
+    → ends_with ((front ++ [ last ]) ++ end) (mark ∷ end) ≡ eqb mark last
+ends_with_last front end last mark =
+    grind (length-append (front ++ [ last ]) end, length-append front [ last ], drop_left front (last ∷ end),
+      append_assoc front [ last ] end, list_eq-eq end end)
+
+-- A text that does not end with `end` does not end with a longer one of the same end.
+pub ends_with_none : (text end : List ℕ) (mark : ℕ) → drop (length text - length end) text ≢ end
+    → ends_with text (mark ∷ end) ≡ false
+ends_with_none text end mark other =
+    let start = length text - length (mark ∷ end) in
+    let front = take start text in
+    grind (other, list_eq-eq (mark ∷ end) (drop start text), take-append-drop start text,
+      drop_left (front ++ [ mark ]) end, append_assoc front [ mark ] end, length-append (front ++ [ mark ]) end,
+      length-append front [ mark ])
+
+pub ends_with_mark : (front : List ℕ) (last mark : ℕ) → ends_with (front ++ [ last ]) [ mark ] ≡ eqb mark last
+ends_with_mark front last mark = grind (length-append front [ last ], drop_left front [ last ])
+
+pub last_is : (text : List ℕ) (mark : ℕ)
+    → (get_elem? text (length text - 1) ≡ some mark) ↔ (ends_with text [ mark ] ≡ true)
+last_is text mark = elim (eq-nil-or-concat text) [
+  | inl is ↦ grind is
+  | inr (front, last, is) ↦
+      grind (is, concat-eq-append front last, length-append front [ last ], at_end front last,
+        ends_with_mark front last mark)
+]
+
+-- What `starts_with` of a `&str` says of a mark.
+pub starts_with_mark : (text : List ℕ) (mark : ℕ) → mark < 0x80 → (found : Bool)
+    → elim found [
+        true ↦ (len : ℕ) × EndIs IsFirst (λ it. it ≡ mark) text (some len)
+      | false ↦ EndIs IsFirst (λ it. it ≡ mark) text none ]
+    → found ≡ starts_with text [ mark ]
+starts_with_mark text mark small true (len, (c, rest, (_, is), same, _)) = grind (is, same, encode_ascii small)
+starts_with_mark [] mark small false refused = refl
+starts_with_mark (first ∷ rest) mark small false refused =
+    grind (refused mark rest, encode_ascii small)
+
+-- What `ends_with` of a `&str` says of a dot.
+pub ends_with_dot : (text : List ℕ) (found : Bool)
+    → elim found [
+        true ↦ (len : ℕ) × EndIs IsLast (λ it. it ≡ 46) text (some len)
+      | false ↦ EndIs IsLast (λ it. it ≡ 46) text none ]
+    → found ≡ ends_with text [ 46 ]
+ends_with_dot text true (len, (c, front, (_, is), same, _)) = grind (is, same, ends_with_mark front 46 46)
+ends_with_dot text false refused = elim (eq-nil-or-concat text) [
+  | inl is ↦ grind is
+  | inr (front, last, is) ↦
+      grind (is, concat-eq-append front last, refused 46 front, ends_with_mark front last 46)
+]
+
+lacks : (mark : ℕ) (text : List ℕ) → ((i : ℕ) → get_elem? text i ≢ some mark) → any (eqb mark) text ≡ false
+lacks _ [] _ = refl
+lacks mark (first ∷ rest) missing = grind only (missing 0, lacks mark rest λ i. missing (suc i))
+
+has : (mark : ℕ) (front back : List ℕ) → any (eqb mark) (front ++ mark ∷ back) ≡ true
+has _ [] _ = grind
+has mark (_ ∷ front) back = grind only (has mark front back)
+
+-- What `contains` finds.
+pub contains_mark : (mark : ℕ) → mark < 0x80 → (text : List ℕ) (found : Bool)
+    → elim found [
+        | true ↦ (before : List ℕ) × (match : List ℕ) × (after : List ℕ)
+            × IsFirstMatch (EndIs IsFirst λ it. it ≡ mark) text 0 before match after
+        | false ↦ NoneStarts (EndIs IsFirst λ it. it ≡ mark) text 0 (length text + 1) ]
+    → found ≡ any (eqb mark) text
+contains_mark mark small text true (before, match, after, (whole, (c, rest, (_, first), same, _), _)) =
+    grind only (whole, first, same, encode_ascii small, has mark before rest)
+contains_mark mark small text false missing =
+    sym (lacks mark text λ i found.
+      missing i omega (omega only (at_bound text i found)) (before_ascii text i mark found small) mark
+        (drop (suc i) text)
+        (inl omega, drop_at text i found ∙ ap (λ it. it ++ drop (suc i) text) (sym (encode_ascii small))) refl)
+
+none_from : (mark : ℕ) → mark < 0x80 → (text : List ℕ) (low : ℕ) → is_utf8 text ≡ true
+    → NoneEnds (EndIs IsLast λ it. it ≡ mark) text low
+    → (i : ℕ) → low ≤ suc i → get_elem? text i ≢ some mark
+none_from mark small text _ valid missing i above found =
+    missing (suc i) above (after_ascii text i mark valid found small) mark (take i text)
+      (inl omega, take_at text i found ∙ ap (λ it. take i text ++ it) (sym (encode_ascii small))) refl
+
+around_none : (mark : ℕ) (text : List ℕ) → ((i : ℕ) → get_elem? text i ≢ some mark) → around_last mark text ≡ none
+around_none _ [] _ = refl
+around_none mark (first ∷ rest) missing = grind only (missing 0, around_none mark rest λ i. missing (suc i))
+
+around_some : (mark : ℕ) (front back : List ℕ) → ((i : ℕ) → get_elem? back i ≢ some mark)
+    → around_last mark (front ++ mark ∷ back) ≡ some (front, back)
+around_some mark [] back missing = grind only (around_none mark back missing)
+around_some mark (first ∷ front) back missing = grind only (around_some mark front back missing)
+
+-- What `rsplit_once` finds.
+pub cut_last : (mark : ℕ) → mark < 0x80 → (text : List ℕ) (found : Option (RefValue (List ℕ) × RefValue (List ℕ)))
+    → is_utf8 text ≡ true
+    → elim found [
+        | some parts ↦ (match : List ℕ)
+            × IsLastMatch (EndIs IsLast λ it. it ≡ mark) text parts.0.now match parts.1.now
+        | none ↦ NoneEnds (EndIs IsLast λ it. it ≡ mark) text 0 ]
+    → around_last mark text ≡ map (λ it. (it.0.now, it.1.now)) found
+cut_last mark small text (some (before, after)) valid (match, (whole, (c, front, (_, last), same, size), missing)) =
+    let one : encode c ≡ [ mark ] = grind only (same, encode_ascii small) in
+    let before_mark : before.now ≡ front =
+      grind only (last, one, size, length-append before.now match, length-append front [ mark ],
+        take_left before.now match, take_left front [ mark ]) in
+    let behind = length (before.now ++ match) in
+    grind only (whole, last, one, before_mark, append_assoc front [ mark ] after.now,
+      around_some mark front after.now λ i found.
+        none_from mark small text (behind + 1) valid missing (behind + i) omega
+          (ap (λ it. get_elem? it (behind + i)) whole
+            ∙ at_back (before.now ++ match) after.now (behind + i) i refl ∙ found))
+cut_last mark small text none valid missing =
+    around_none mark text λ i. none_from mark small text 0 valid missing i omega

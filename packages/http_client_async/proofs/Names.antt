@@ -8,10 +8,10 @@ from Rattle.core.specs.Text.Str.Pattern use EndIs, drop_last
 from Rattle.core.specs.Text.Utf8 use IsLast
 from Rattle.rattlebell__http_client_async.specs.Names use without_root
 from native.List use drop, drop_left, length, length-append, take, take-append-drop
-from text.TextBytes use bytes
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
+from text.TextBytes use bytes
 
 -- What `strip_suffix` leaves of a name without its last dot, or the name itself where it finds none. `now` reads the
 -- bytes of a `&str`.

@@ -1,0 +1,220 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Reading ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+use Rattle.rattlebell__http_client_async.crate.needs as needs
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Lemmas.Traits.Listing use any_passes, items, place_from, places
+from Rattle.core.specs.Sequences.Search use DropsLeading, DropsTrailing
+from Rattle.core.specs.Text.Char use is_ascii_whitespace, to_ascii_lowercase
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use is_le, least
+from Rattle.rattlebell__cookie.specs.Chars use is_refused_control
+from Rattle.rattlebell__cookie.specs.Header use pieces
+from Rattle.rattlebell__cookie.specs.Lemmas.Laws use pairs_sound
+from Rattle.rattlebell__datetime.specs.Instant use DateTime, IsInstant
+from Rattle.rattlebell__datetime.specs.Lemmas.Laws use field_order, instant_order
+from Rattle.rattlebell__http_client_async.crate.proofs.Case use case_ignored
+from Rattle.rattlebell__http_client_async.specs.Domain use default_path, is_rooted
+from Rattle.rattlebell__http_client_async.specs.Names use same_name
+from Rattle.rattlebell__http_client_async.specs.Reading use
+    EndsInTime, Named, cut_at, trimmed, with_attribute, without_blank_end, without_blank_start
+from RattleGenerated.Prelude use Ok
+from native.Bool use eqb
+from native.List use drop, drop-drop, length, length-drop, length-map, length-take, take, take-nil
+from std.Bool use true
+from std.List use List, [], foldl, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+
+pub cookies-reading-impl-Cookie-is_expired-returns {𝓁} : needs.cookies-reading-impl-Cookie-is_expired-returns-goal {𝓁}
+cookies-reading-impl-Cookie-is_expired-returns known = grind (instant_order)
+
+-- The code cuts a text where its search ends, and takes all of it where the search finds no mark.
+cut_there : (mark from : ℕ) (text : List ℕ)
+    → (size : ℕ) × size ≤ length text × (cut_at mark text ≡ (take size text, drop (size + 1) text))
+      × (elim (place_from from text (λ byte. eqb byte mark)) [ none ↦ from + length text | some place ↦ place ]
+        ≡ from + size)
+cut_there mark from [] = (0, omega, refl, omega)
+cut_there mark from (byte ∷ rest) =
+    let (size, inside, cut, ended) = cut_there mark (from + 1) rest in
+    by_bool (eqb byte mark) (λ yes. (0, omega, grind only yes, grind only yes))
+      (λ no. (suc size, omega, grind only (no, cut), grind only (no, ended)))
+
+pub cookies-reading-cut_at-returns {𝓁} : needs.cookies-reading-cut_at-returns-goal {𝓁}
+cookies-reading-cut_at-returns known =
+    let text = known.args.text.now in
+    let found =
+      places {test = λ byte. eqb byte known.args.mark} known.position.ensures.value (items known.iter.ensures.value)
+        (λ x g said. let ran = said.lower in (ran.end-value, grind only (ran.self-returns)),
+        λ x g said. let ran = said.lower in grind only (ran.self-returns),
+        grind only (known.ranges.text-length, known.target-width)) in
+    let (size, inside, cut, ended) = cut_there known.args.mark 0 text in
+    let front = known.unwrap_or-front.result in
+    grind (found, inside, cut, ended, drop-drop 1 size text)
+
+same_size : (one other : List ℕ) → same_name one other ≡ true → length one ≡ length other
+same_size one other same =
+    let lowered = (text_eq-eq (in_lowercase one) (in_lowercase other)).0 same in
+    grind only (lowered, length-map one to_ascii_lowercase, length-map other to_ascii_lowercase)
+
+pub cookies-reading-has_prefix-returns {𝓁} : needs.cookies-reading-has_prefix-returns-goal {𝓁}
+cookies-reading-has_prefix-returns known =
+    let start = take (length known.args.prefix.now) known.args.text.now in
+    let size = same_size start known.args.prefix.now in
+    let taken = length-take (length known.args.prefix.now) known.args.text.now in
+    elim known.match-get.branch [
+      | inl way ↦ grind (size, taken, case_ignored _ _ _ way.eq_ignore_ascii_case.ensures.value)
+      | inr way ↦ grind (size, taken)
+    ]
+
+starts : (text rest : List ℕ) → DropsLeading is_ascii_whitespace text rest → rest ≡ without_blank_start text
+starts [] _ (zero, _, _, is) = is
+starts [] _ (suc _, _, _, is) = is
+starts (byte ∷ _) _ (zero, _, stops, is) = grind only (stops byte refl, is)
+starts (byte ∷ text) rest (suc start, blank, stops, is) =
+    let later = starts text rest (start, λ i x below. blank (suc i) x (omega only below), stops, is) in
+    grind only (blank 0 byte omega refl, later)
+
+ends : (text rest : List ℕ) → DropsTrailing is_ascii_whitespace text rest → rest ≡ without_blank_end text
+ends [] _ (end, _, _, _, is) = is ∙ take-nil end
+ends (byte ∷ text) rest (zero, _, blank, stops, is) =
+    let later = ends text [] (zero, omega, λ i x above. blank (suc i) x omega, λ x none_there _. absurd omega, refl) in
+    grind only (blank 0 byte omega refl, later, is)
+ends (byte ∷ text) rest (suc end, inside, blank, stops, is) =
+    let later = ends text (take end text) (end, omega only inside, λ i x above. blank (suc i) x (omega only above),
+          λ x some_there at. stops x omega (grind only (at, some_there)), refl) in
+    grind (later, is, inside, stops byte omega, length-take end text)
+
+trims : (text rest : List ℕ)
+    → (middle : List ℕ) × DropsLeading is_ascii_whitespace text middle × DropsTrailing is_ascii_whitespace middle rest
+    → rest ≡ trimmed text
+trims text rest (middle, leading, trailing) =
+    ends middle rest trailing ∙ ap without_blank_end (starts text middle leading)
+
+pub cookies-reading-split_at_equals-returns {𝓁} : needs.cookies-reading-split_at_equals-returns-goal {𝓁}
+cookies-reading-split_at_equals-returns known =
+    grind (trims _ _ known.trim_ascii.ensures.value, trims _ _ known.trim_ascii-2.ensures.value)
+
+pub cookies-reading-domain_of-returns-in_err-ok {𝓁} : needs.cookies-reading-domain_of-returns-in_err-ok-goal {𝓁}
+cookies-reading-domain_of-returns-in_err-ok known = grind (test_out known.named_domain.result.now)
+
+pub cookies-reading-domain_of-returns-then-eq {𝓁} : needs.cookies-reading-domain_of-returns-then-eq-goal {𝓁}
+cookies-reading-domain_of-returns-then-eq known = grind (test_in)
+
+pub cookies-reading-domain_of-returns {𝓁} : needs.cookies-reading-domain_of-returns-goal {𝓁}
+cookies-reading-domain_of-returns known = grind (test_in)
+
+pub cookies-reading-impl-Attributes-a-read-returns {𝓁} : needs.cookies-reading-impl-Attributes-a-read-returns-goal {𝓁}
+cookies-reading-impl-Attributes-a-read-returns known =
+    let name = known.split_at_equals-name.result.0.now in
+    let said = case_ignored name in
+    let expires = said (bytes "expires") _ known.eq_ignore_ascii_case.ensures.value in
+    elim known.if-eq_ignore_ascii_case.branch [
+      | inl way ↦ grind (expires, text_eq-eq (in_lowercase name) (in_lowercase (bytes "expires")))
+      | inr way ↦
+          let max_age = said (bytes "max-age") _ way.eq_ignore_ascii_case-else-eq_ignore_ascii_case.ensures.value in
+          elim way.if-eq_ignore_ascii_case-else-eq_ignore_ascii_case.branch [
+          | inl way' ↦ grind (max_age, text_eq-eq (in_lowercase name) (in_lowercase (bytes "max-age")))
+          | inr way' ↦
+              let domain =
+                said (bytes "domain") _ way'.eq_ignore_ascii_case-else-eq_ignore_ascii_case-2.ensures.value in
+              elim way'.if-eq_ignore_ascii_case-else-eq_ignore_ascii_case-2.branch [
+              | inl domain_way ↦ grind (domain)
+              | inr domain_way ↦
+                  let path = said (bytes "path") _
+                        domain_way.eq_ignore_ascii_case-else-eq_ignore_ascii_case-3.ensures.value in
+                  elim domain_way.if-eq_ignore_ascii_case-else-eq_ignore_ascii_case-3.branch [
+                  | inl path_way ↦ grind (domain, path)
+                  | inr path_way ↦ grind (domain, path, said (bytes "secure") _
+                      path_way.eq_ignore_ascii_case-else-eq_ignore_ascii_case-4.ensures.value)
+                  ]
+              ]
+          ]
+    ]
+
+pieces_cut : (text : List ℕ) → let (piece, rest) = cut_at 0x3b text in
+    (pieces text ≡ piece ∷ pieces rest) ⊎ ((pieces text ≡ [ piece ]) × (rest ≡ []))
+pieces_cut [] = inr (refl, refl)
+pieces_cut (byte ∷ rest) = by_bool (eqb 0x3b byte) (λ yes. inl (grind only yes)) λ no. elim (pieces_cut rest) [
+  | inl more ↦ inl (grind only (no, more))
+  | inr last ↦ inr (grind only (no, last), grind only (no, last))
+]
+
+one_more : (it : Named) (text : List ℕ) → let (piece, rest) = cut_at 0x3b text in
+    foldl with_attribute it (pieces text) ≡ foldl with_attribute (with_attribute it piece) (pieces rest)
+one_more it text = grind only (pieces_cut text)
+
+pub cookies-reading-read_cookie-loop-rest-preserved {𝓁} : needs.cookies-reading-read_cookie-loop-rest-preserved-goal {𝓁}
+cookies-reading-read_cookie-loop-rest-preserved known =
+    grind (one_more known.loop-rest.attributes known.loop-rest.rest.now)
+
+pub cookies-reading-read_cookie-loop-rest-smaller {𝓁} : needs.cookies-reading-read_cookie-loop-rest-smaller-goal {𝓁}
+cookies-reading-read_cookie-loop-rest-smaller known =
+    let rest = known.loop-rest.rest.now in
+    let (size, _, cut, _) = cut_there 0x3b 0 rest in
+    grind (cut, length-drop (size + 1) rest)
+
+pub cookies-reading-read_cookie-returns-then-any {𝓁} : needs.cookies-reading-read_cookie-returns-then-any-goal {𝓁}
+cookies-reading-read_cookie-returns-then-any known =
+    let refused =
+      any_passes {test = is_refused_control} known.any.ensures.value (items known.iter.ensures.value) grind in
+    (none, tt, grind (refused))
+
+pub cookies-reading-read_cookie-returns-then-not-is_secure {𝓁} :
+    needs.cookies-reading-read_cookie-returns-then-not-is_secure-goal {𝓁}
+cookies-reading-read_cookie-returns-then-not-is_secure known = (none, tt, grind)
+
+pub cookies-reading-read_cookie-returns-in_err-domain {𝓁} :
+    needs.cookies-reading-read_cookie-returns-in_err-domain-goal {𝓁}
+cookies-reading-read_cookie-returns-in_err-domain known = (none, tt, grind)
+
+pub cookies-reading-read_cookie-returns-then-len-gt1024 {𝓁} :
+    needs.cookies-reading-read_cookie-returns-then-len-gt1024-goal {𝓁}
+cookies-reading-read_cookie-returns-then-len-gt1024 known = (none, tt, grind)
+
+pub cookies-reading-read_cookie-returns-then-not-is_of_host {𝓁} :
+    needs.cookies-reading-read_cookie-returns-then-not-is_of_host-goal {𝓁}
+cookies-reading-read_cookie-returns-then-not-is_of_host known = (none, tt, grind)
+
+-- The path of a cookie that names none starts as the path of the URL does.
+rooted : (path : List ℕ) → is_rooted path ≡ true → is_rooted (default_path path) ≡ true
+rooted [] is = absurd (grind only is)
+rooted (byte ∷ rest) is = grind
+
+pub cookies-reading-read_cookie-invariant_of-result {𝓁} :
+    needs.cookies-reading-read_cookie-invariant_of-result-goal {𝓁}
+cookies-reading-read_cookie-invariant_of-result known =
+    let sound = pairs_sound known.cut_at-pair.result.0.now 0 (Ok known.in_ok-pair.field-0) in
+    grind (sound, equal_clones _ _ known.to_vec.ensures.value, rooted known.fields_of-place.path.now)
+
+least_ends : (now date bound : DateTime) → IsInstant (least field_order date bound) → IsInstant bound
+    → EndsInTime now (some bound) → EndsInTime now (some (least field_order date bound))
+least_ends now date bound least_is bound_is ends = by_bool (is_le (some (field_order date bound)))
+    (λ yes.
+      let date_is : IsInstant date = grind only (yes, least_is) in
+      grind only (yes, instant_order date bound date_is bound_is, ends))
+    (λ no. grind only (no, ends))
+
+-- What `map` gives of a life, by what its closure gives of an instant.
+lives {𝓁} : {Cuts : DateTime → DateTime → Type 𝓁} {Dropped : Type 𝓁} (now : DateTime) (found result : Option DateTime)
+    → elim found [
+        | some expiry ↦ (cut : DateTime) × (result ≡ some cut) × Cuts expiry cut
+        | none ↦ (result ≡ none) × Dropped ]
+    → ((expiry cut : DateTime) → Cuts expiry cut → EndsInTime now (some cut))
+    → EndsInTime now result
+lives now (some expiry) _ (cut, is, cuts) each = subst (EndsInTime now) (sym is) (each expiry cut cuts)
+lives now none _ (is, _) _ = subst (EndsInTime now) (sym is) tt
+
+pub cookies-reading-read_cookie-returns {𝓁} : needs.cookies-reading-read_cookie-returns-goal {𝓁}
+cookies-reading-read_cookie-returns known =
+    let refused =
+      any_passes {test = is_refused_control} known.any.ensures.value (items known.iter.ensures.value) grind in
+    (known.map.result, lives known.args.now _ _ known.map.ensures.value
+        λ expiry cut said. let ran = said.lower in grind only (ran, least_ends known.args.now expiry ran.after.result),
+      grind (refused, equal_clones _ _ known.to_vec.ensures.value))

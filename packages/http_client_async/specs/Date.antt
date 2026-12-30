@@ -1,0 +1,12 @@
+-- What the date of `Expires` keeps to, after rfc6265bis (draft-ietf-httpbis-rfc6265bis-22), section 5.1.1. Only the
+-- contracts of private functions write it, so it may change with those functions.
+
+from Prim.Native.Nat use ◌≤◌
+from Rattle.rattlebell__datetime.specs.Instant use DateTime
+from RattleGenerated.Prelude use ⊤
+from std.Option use Option, none, some
+
+-- No cookie names a year before 1601.
+abbrev pub IsCookieDate : Option DateTime → Type 0
+IsCookieDate none = ⊤
+IsCookieDate (some date) = 1601 ≤ date.year
