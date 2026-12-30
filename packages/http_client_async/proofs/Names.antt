@@ -1,21 +1,16 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Names ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Prim.Native.Nat use ℕ, ◌-◌
 use Rattle.rattlebell__http_client_async.crate.needs as needs
 from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
-from Rattle.core.specs.Lemmas.Unsafe.Elements use at_end
 from Rattle.core.specs.Text.Str.Pattern use EndIs, drop_last
 from Rattle.core.specs.Text.Utf8 use IsLast
-from Rattle.core.specs.Traits.Cmp use list_eq
-from Rattle.rattlebell__http_client_async.specs.Names use ends_with, without_root
-from native.Bool use eqb
-from native.List use drop, drop_left, get_elem?, length, length-append, take, take-append-drop
-from std.Bool use false, true
-from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
-from std.Logic use inl, inr, ◌↔◌, ◌≢◌, ◌⊎◌
+from Rattle.rattlebell__http_client_async.specs.Names use without_root
+from native.List use drop, drop_left, length, length-append, take, take-append-drop
+from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
-from std.Path use refl, ◌≡◌
+from std.Path use ◌≡◌
 from text.TextBytes use bytes
 
 -- What `strip_suffix` leaves of a name without its last dot, or the name itself where it finds none. `now` reads the
@@ -37,44 +32,3 @@ pub names-without_root-returns {𝓁} : needs.names-without_root-returns-goal {�
 names-without_root-returns known =
     let name = without_dot (λ it. it.now) known.args.name known.strip_suffix.result known.strip_suffix.ensures.value in
     grind (name)
-
--- ---- The ends of a text
-
-pub list_eq-eq : (xs ys : List ℕ) → (list_eq eqb xs ys ≡ true) ↔ (xs ≡ ys)
-list_eq-eq [] [] = (λ _. refl, λ _. refl)
-list_eq-eq [] (_ ∷ _) = grind
-list_eq-eq (_ ∷ _) [] = grind
-list_eq-eq (_ ∷ xs) (_ ∷ ys) = grind only (list_eq-eq xs ys)
-
-pub same_or_last : (text : List ℕ) → (text ≡ []) ⊎ ((front : List ℕ) × (last : ℕ) × (text ≡ front ++ [ last ]))
-same_or_last [] = inl refl
-same_or_last (first ∷ rest) = elim (same_or_last rest) [
-  | inl is ↦ inr ([], first, grind only is)
-  | inr (front, last, is) ↦ inr (first ∷ front, last, grind only is)
-]
-
-pub ends_with_last : (front end : List ℕ) (last mark : ℕ)
-    → ends_with ((front ++ [ last ]) ++ end) (mark ∷ end) ≡ eqb mark last
-ends_with_last front end last mark =
-    grind (length-append (front ++ [ last ]) end, length-append front [ last ], drop_left front (last ∷ end),
-      append_assoc front [ last ] end, list_eq-eq end end)
-
--- A text that does not end with `end` does not end with a longer one of the same end.
-pub ends_with_none : (text end : List ℕ) (mark : ℕ) → drop (length text - length end) text ≢ end
-    → ends_with text (mark ∷ end) ≡ false
-ends_with_none text end mark other =
-    let start = length text - length (mark ∷ end) in
-    let front = take start text in
-    grind (other, list_eq-eq (mark ∷ end) (drop start text), take-append-drop start text,
-      drop_left (front ++ [ mark ]) end, append_assoc front [ mark ] end, length-append (front ++ [ mark ]) end,
-      length-append front [ mark ])
-
-pub ends_with_mark : (front : List ℕ) (last mark : ℕ) → ends_with (front ++ [ last ]) [ mark ] ≡ eqb mark last
-ends_with_mark front last mark = grind (length-append front [ last ], drop_left front [ last ])
-
-pub last_is : (text : List ℕ) (mark : ℕ)
-    → (get_elem? text (length text - 1) ≡ some mark) ↔ (ends_with text [ mark ] ≡ true)
-last_is text mark = elim (same_or_last text) [
-  | inl is ↦ grind is
-  | inr (front, last, is) ↦ grind (is, length-append front [ last ], at_end front last, ends_with_mark front last mark)
-]

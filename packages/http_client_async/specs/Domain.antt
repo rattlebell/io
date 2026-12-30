@@ -7,12 +7,11 @@ from Rattle.core.specs.Sequences.Search use starts_with as list_starts_with
 from Rattle.core.specs.Text.Char use is_ascii_digit, is_ascii_hexdigit
 from Rattle.core.specs.Text.Str use in_lowercase
 from Rattle.core.specs.Traits.Cmp use text_eq
-from Rattle.rattlebell__http_client.specs.Syntax use same_name
-from Rattle.rattlebell__http_client_async.specs.Names use ends_with, without_root
+from Rattle.rattlebell__http_client_async.specs.Names use ends_with, same_name, without_root
 from Rattle.rattlebell__url.specs.Url use host, path, scheme
 from Rattle.rattlebell__url.types use Future, Ipv4, Ipv6, Name, host-Host, url-Url
 from Rattle.std.specs.System.Net use ipv4_text, ipv6_text
-from RattleLanguage.Options use all, any, bind
+from RattleLanguage.Options use all, any, bind, only_if
 from native.Bool use eqb, ltb
 from native.List use drop, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -56,19 +55,23 @@ place url = elim (bind (scheme url) is_secure_scheme) [
       (bind (host url) host_text)
 ]
 
--- The path up to its last slash, without it.
-abbrev pub folder : (path : List ℕ) → List ℕ
-folder [] = []
-folder (byte ∷ rest) = cond (any (eqb 0x2f) rest) (byte ∷ folder rest) []
+-- What stands before the last `mark` and what stands behind it, or none for a text without one.
+abbrev pub around_last : (mark : ℕ) (text : List ℕ) → Option (List ℕ × List ℕ)
+around_last mark [] = none
+around_last mark (byte ∷ rest) = elim (around_last mark rest) [
+  | some (front, back) ↦ some (byte ∷ front, back)
+  | none ↦ only_if (eqb mark byte) ([], rest)
+]
 
--- Section 5.1.4: the path of a cookie that names none.
+-- Section 5.1.4: the path of a cookie that names none, which is that of the URL up to its last slash.
 abbrev pub default_path : (path : List ℕ) → List ℕ
-default_path path = cond (eqb (length (folder path)) 0) (bytes "/") (folder path)
+default_path path = elim (around_last 0x2f path) [
+  | none ↦ bytes "/"
+  | some (front, _) ↦ cond (eqb (length front) 0) (bytes "/") front
+]
 
--- What stands behind the last dot, or all of a name without one.
 abbrev pub last_label : (name : List ℕ) → List ℕ
-last_label [] = []
-last_label (byte ∷ rest) = cond (any (eqb 0x2e) (byte ∷ rest)) (last_label rest) (byte ∷ rest)
+last_label name = elim (around_last 0x2e name) [ none ↦ name | some (_, back) ↦ back ]
 
 -- One without a dot but that of the root, such as `com`.
 abbrev pub is_single_label : (domain : List ℕ) → Bool
