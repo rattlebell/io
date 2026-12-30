@@ -19,6 +19,7 @@ pub fn run() {
     idle_limit();
     connection_that_comes_back_broken();
     places();
+    place_that_nobody_holds();
     close();
     extreme_limits();
     lawful_traits();
@@ -125,6 +126,13 @@ fn places() {
     // One lies idle, so two places are left.
     let waiting: Vec<_> = ["a", "b", "c", "d"].into_iter().map(|name| ledger.join(name, at(0)).1).collect();
     assert_eq!(waiting, [grants(&[("a", idle(1, 0))]), grants(&[("b", None)]), grants(&[("c", None)]), nothing()]);
+}
+
+fn place_that_nobody_holds() {
+    let mut ledger = with_idle(patient(1), &[(1, 0)]);
+    assert_eq!(ledger.free_place(at(0)), nothing());
+    assert_eq!(ledger.join("a", at(0)).1, grants(&[("a", idle(1, 0))]));
+    assert_eq!(ledger.join("b", at(0)).1, nothing());
 }
 
 fn close() {
