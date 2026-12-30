@@ -12,6 +12,7 @@ from Rattle.rattlebell__http_async.types use
     message-status-Status
 from RattleGenerated.Prelude use Err, Ok, Result
 from RattleLanguage.Options use all, find
+from RattleOwnership.References use RefValue
 from native.Bool use leb
 from std.Bool use Bool, cond, not, true, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
@@ -32,14 +33,13 @@ no_headers = record { fields = [] }
 abbrev pub pairs_of : message-headers-Headers → List (List ℕ × List ℕ)
 pairs_of headers = map (λ field. (field.name, field.value)) headers.fields
 
-abbrev pub values_among : (pairs : List (List ℕ × List ℕ)) (name : List ℕ) → List (List ℕ)
-values_among [] name = []
-values_among (pair ∷ rest) name =
-    cond (same_name pair.0 name) (pair.1 ∷ values_among rest name) (values_among rest name)
+-- What each of these borrowed pairs shows.
+abbrev pub pairs_shown : List (RefValue (List ℕ) × RefValue (List ℕ)) → List (List ℕ × List ℕ)
+pairs_shown items = map (λ item. (item.0.now, item.1.now)) items
 
 -- The value of each header of a name, in any case.
 abbrev pub values_of : message-headers-Headers → (name : List ℕ) → List (List ℕ)
-values_of headers name = values_among (pairs_of headers) name
+values_of headers name = map (λ pair. pair.1) (kept (λ pair. same_name pair.0 name) (pairs_of headers))
 
 abbrev pub as_text : Option (List ℕ) → Option (List ℕ)
 as_text none = none

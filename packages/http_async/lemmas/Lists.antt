@@ -1,4 +1,4 @@
--- What a test of each item says of a list, and what `Vec::retain` and an iterator say of the list they go over.
+-- What a test of each item says of a list, and what `Vec::retain` leaves of one.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
 from Rattle.alloc.specs.Vec use Retains
@@ -6,7 +6,6 @@ from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
 from Rattle.core.specs.Lemmas.Traits.Listing use place_from
 from Rattle.core.specs.Text.Char use to_ascii_lowercase
 from Rattle.core.specs.Text.Str use IsAscii, in_lowercase
-from Rattle.core.specs.Traits.Iterator use Drains, Lifted, Mapping, Maps, YieldsFirstBy
 from Rattle.core.specs.Traits.Iterator.Drained use kept
 from Rattle.rattlebell__http_async.specs.Syntax use is_empty
 from RattleLanguage.Options use all, any, find
@@ -16,7 +15,7 @@ from native.List use length
 from std.Bool use Bool, not, true, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use none, some
-from std.Path use ap, refl, subst, sym, ◌≡◌
+from std.Path use refl, subst, ◌≡◌
 
 pub all_joined : {A : Type 0} (test : A → Bool) (one other : List A)
     → all test (one ++ other) ≡ (all test one && all test other)
@@ -71,11 +70,6 @@ pub any_mapped : {A B : Type 0} (change : A → B) (test : B → Bool) (items : 
 any_mapped change test [] = refl
 any_mapped change test (item ∷ rest) = grind only (any_mapped change test rest)
 
-pub any_fails : {A : Type 0} (test : A → Bool) (items : List A)
-    → any (λ item. not (test item)) items ≡ not (all test items)
-any_fails test [] = refl
-any_fails test (item ∷ rest) = grind only (any_fails test rest)
-
 pub kept_mapped : {A B : Type 0} (change : A → B) (test : B → Bool) (items : List A)
     → map change (kept (λ item. test (change item)) items) ≡ kept test (map change items)
 kept_mapped change test [] = refl
@@ -111,17 +105,3 @@ retained_by {gives = gives} keep state (item ∷ rest) left answers (is_kept, ne
       retained_by {gives = gives} keep state rest later answers
         (subst (λ it. Retains gives it rest later) stays others) in
     grind only (same, answer, behind)
-
--- ---- What an iterator over a list gives through a function of each item
-
-pub drains_shown {ℓ} : {F A B C : Type 0} {post : F → RefValue A → B → F → Type ℓ} (shown : B → C) (of_item : A → C)
-    → ((function : F) (item : RefValue A) (given : B) (after : F) → post function item given after
-      → shown given ≡ of_item item.now)
-    → (before : Mapping (List A) F) (given : List B)
-    → Drains (Maps (Lifted {ℓ} (YieldsFirstBy (λ item. item.now))) post) before given
-    → map shown given ≡ map of_item before.source
-drains_shown shown of_item gives before [] (after, ends) = sym (ap (map of_item) ends.0.lower.0)
-drains_shown {post = post} shown of_item gives before (first ∷ rest) (next, (item, step, called), others) =
-    let here = gives before.function item first next.function called in
-    let behind = drains_shown {post = post} shown of_item gives next rest others in
-    grind only (step.lower, here, behind)

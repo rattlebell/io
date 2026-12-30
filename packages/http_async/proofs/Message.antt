@@ -5,20 +5,23 @@ from Prim.Native.Nat use ℕ
 from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones, exact_clones
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
-from Rattle.core.specs.Lemmas.Traits.Listing use items, places
+from Rattle.core.specs.Lemmas.Traits.Draining use maps_by
+from Rattle.core.specs.Lemmas.Traits.Iterator use drains_first_by
 from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Traits.Iterator use Lifted, YieldsFirstBy
 from Rattle.rattlebell__http_async.contracts use message-headers-impl-Headers-iter-closure-1-FnMut-members
 from Rattle.rattlebell__http_async.crate.closures use
     message-headers-impl-Headers-remove-closure-1-FnMut-call_mut-post
 use Rattle.rattlebell__http_async.crate.needs as needs
-from Rattle.rattlebell__http_async.specs.Lemmas.Lists use all_joined, all_retained, drains_shown, retained_by
-from Rattle.rattlebell__http_async.specs.Lemmas.Message use read_is_field
+from Rattle.rattlebell__http_async.specs.Lemmas.Lists use all_retained, retained_by
+from Rattle.rattlebell__http_async.specs.Lemmas.Message use fields_grow
 from Rattle.rattlebell__http_async.specs.Message use is_field
-from Rattle.rattlebell__http_async.specs.Syntax use is_value_byte, same_name
+from Rattle.rattlebell__http_async.specs.Syntax use same_name
+from Rattle.rattlebell__http_async.types use message-headers-Field
 from Rattle.std.contracts use string-String-read-Hidden
+from RattleOwnership.References use RefValue
 from std.Bool use not
-from std.List use List, [], append_assoc, map-append, ◌∷◌
-from std.Path use sym, ◌∙◌
+from std.List use List, append_assoc, map-append, map-map
 
 -- ---- The fields
 
@@ -38,11 +41,18 @@ message-headers-Headers-impl-Clone-clone-invariant_of-result known =
 pub message-headers-impl-Headers-iter-returns-clause-gives {𝓁} :
     needs.message-headers-impl-Headers-iter-returns-clause-gives-goal {𝓁}
 message-headers-impl-Headers-iter-returns-clause-gives known given drains =
-    let shown =
-      drains_shown {C = List ℕ × List ℕ} {post = message-headers-impl-Headers-iter-closure-1-FnMut-members.post}
-        (λ item. (item.0.now, item.1.now)) (λ field. (field.name, field.value)) (λ _ _ _ _ called. grind (called))
-        known.map.result given drains in
-    grind (shown)
+    let (fields, rest, same) =
+      maps_by borrowed (Lifted (YieldsFirstBy (λ item. item.now)))
+        message-headers-impl-Headers-iter-closure-1-FnMut-members.post known.map.result given drains
+        (λ _ _ _ _ called. grind (called)) in
+    let all = drains_first_by (λ item. item.now) known.map.result.source fields rest in
+    grind (same, all, map-map)
+  where
+  Borrowed : Type 0
+  Borrowed = RefValue (List ℕ) × RefValue (List ℕ)
+
+  borrowed : RefValue message-headers-Field → Borrowed
+  borrowed field = (record { now = field.now.name }, record { now = field.now.value })
 
 pub message-headers-impl-Headers-text-returns-clause-gives {𝓁} :
     needs.message-headers-impl-Headers-text-returns-clause-gives-goal {𝓁}
@@ -60,22 +70,20 @@ pub message-headers-impl-Headers-append-invariant_of-self {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
     → needs.message-headers-impl-Headers-append-invariant_of-self-goal {𝓁}
 message-headers-impl-Headers-append-invariant_of-self generics known =
-    let field = known.in_ok-field.field-0 in
-    let is = read_is_field known.args.name.now known.as_ref.result.now field
-      (sym known.parse_field-field.ensures.value ∙ known.in_ok-field.is) in
-    let all = all_joined is_field known.args.self.old.fields [ field ] in
-    record { are_fields = grind only (all, known.push.ensures.value, known.ranges.self-invariant.are_fields, is) }
+    record {
+      are_fields =
+        fields_grow known.args.name.now known.as_ref.result.now known.ranges.self-invariant.are_fields
+          known.parse_field-field.ensures.value known.in_ok-field.is known.push.ensures.value
+    }
 
 pub message-headers-impl-Headers-set-invariant_of-self {𝓁} :
     ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
     → needs.message-headers-impl-Headers-set-invariant_of-self-goal {𝓁}
 message-headers-impl-Headers-set-invariant_of-self generics known =
-    let field = known.in_ok-field.field-0 in
-    let is = read_is_field known.args.name.now known.as_ref.result.now field
-      (sym known.parse_field-field.ensures.value ∙ known.in_ok-field.is) in
-    let all = all_joined is_field known.borrow-remove.new.fields [ field ] in
     record {
-      are_fields = grind only (all, known.push.ensures.value, known.ranges-returned-self.self-invariant.are_fields, is)
+      are_fields =
+        fields_grow known.args.name.now known.as_ref.result.now known.ranges-returned-self.self-invariant.are_fields
+          known.parse_field-field.ensures.value known.in_ok-field.is known.push.ensures.value
     }
 
 pub message-headers-impl-Headers-remove-invariant_of-self {𝓁} :

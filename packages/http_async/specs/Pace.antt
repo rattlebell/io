@@ -35,8 +35,8 @@ time_of bytes rate = bytes * 10 ^ 9 / rate
 abbrev pub portion_rate : (slowest : ℕ) → ℕ
 portion_rate slowest = cond (eqb slowest 0) 1024 slowest
 
-abbrev pub flight_time : Pace → (bytes : ℕ) → ℕ
-flight_time pace bytes = time_of bytes (portion_rate pace.slowest)
+abbrev pub flight_time : (slowest bytes : ℕ) → ℕ
+flight_time slowest bytes = time_of bytes (portion_rate slowest)
 
 -- A wait of so many nanoseconds that brought so many bytes: one for the next bytes, or one until a portion on its way
 -- had arrived.
@@ -51,26 +51,30 @@ time_waited (in_flight time _) = time
 -- What a wait may take at most.
 abbrev pub allowed : Pace → Wait → ℕ
 allowed pace (for_bytes _ _) = pace.left
-allowed pace (in_flight _ bytes) = pace.left + flight_time pace bytes
+allowed pace (in_flight _ bytes) = pace.left + flight_time pace.slowest bytes
 
 -- Without a rate, any byte earns the whole grace.
-abbrev pub earns_all : Pace → (bytes : ℕ) → Bool
-earns_all pace bytes = eqb pace.slowest 0 && not (eqb bytes 0)
+abbrev pub earns_all : (slowest bytes : ℕ) → Bool
+earns_all slowest bytes = eqb slowest 0 && not (eqb bytes 0)
 
 -- What the bytes of a wait earn: the time they take at the slowest rate. A portion in flight earns the time it was given.
-abbrev pub earned : Pace → Wait → ℕ
-earned pace (for_bytes _ bytes) =
-    cond (eqb pace.slowest 0) (cond (eqb bytes 0) 0 pace.grace) (time_of bytes pace.slowest)
-earned pace (in_flight _ bytes) = flight_time pace bytes + cond (earns_all pace bytes) pace.grace 0
+abbrev pub earned : (grace slowest : ℕ) → Wait → ℕ
+earned grace slowest (for_bytes _ bytes) =
+    cond (eqb slowest 0) (cond (eqb bytes 0) 0 grace) (time_of bytes slowest)
+earned grace slowest (in_flight _ bytes) = flight_time slowest bytes + cond (earns_all slowest bytes) grace 0
 
 -- What a wait leaves, never more than the grace. A wait for bytes that took too long still leaves what they earned; one
 -- in flight pays with that too.
 abbrev pub after : Pace → Wait → Pace
 after pace (for_bytes time bytes) =
-    record pace { left = min (pace.left - time + earned pace (for_bytes time bytes)) pace.grace }
+    record pace {
+      left = min (pace.left - time + earned pace.grace pace.slowest (for_bytes time bytes)) pace.grace
+    }
 after pace (in_flight time bytes) =
     record pace {
-      left = cond (earns_all pace bytes) pace.grace (min (pace.left + flight_time pace bytes - time) pace.grace)
+      left =
+        cond (earns_all pace.slowest bytes) pace.grace
+          (min (pace.left + flight_time pace.slowest bytes - time) pace.grace)
     }
 
 -- Each wait of a run ended within what it was allowed.
@@ -82,9 +86,9 @@ abbrev pub all_waited : List Wait → ℕ
 all_waited [] = 0
 all_waited (wait ∷ waits) = time_waited wait + all_waited waits
 
-abbrev pub all_earned : Pace → List Wait → ℕ
-all_earned pace [] = 0
-all_earned pace (wait ∷ waits) = earned pace wait + all_earned pace waits
+abbrev pub all_earned : (grace slowest : ℕ) → List Wait → ℕ
+all_earned grace slowest [] = 0
+all_earned grace slowest (wait ∷ waits) = earned grace slowest wait + all_earned grace slowest waits
 
 -- ---- The wait for a head
 

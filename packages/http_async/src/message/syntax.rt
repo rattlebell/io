@@ -2,8 +2,8 @@
 
 //! The grammar that names, values, and lists of headers share (RFC 9110, sections 5.5 and 5.6).
 
-/// The index of the first byte that no token of section 5.6.2 holds, or `None` for a token, such as the name of a header
-/// or a method. An empty text is refused at 0.
+/// The index of the first byte that no token of section 5.6.2 holds, or `None` for a token, such as the name of a
+/// header or a method. An empty text is refused at 0.
 #[total]
 pub(super) fn find_token_fault(text: &str) -> Option<usize>
     ensures { result ≡ specs.token_fault text.now }

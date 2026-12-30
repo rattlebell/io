@@ -5,17 +5,17 @@ from Rattle.core.specs.Lemmas.Text.Characters use utf8_of_ascii
 from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
 from Rattle.core.specs.Numbers.Radix use AreDigits, IsNumeral, IsRadix, ParsesNatural, ReadsAs
-from Rattle.core.specs.Text.Char use digit_value, to_ascii_lowercase
+from Rattle.core.specs.Text.Char use to_ascii_lowercase
 from Rattle.core.specs.Text.Str use SameButCase, in_lowercase
 from Rattle.core.specs.Text.Utf8 use IsUtf8
 from Rattle.core.specs.Traits.Cmp use text_eq
 from Rattle.rattlebell__http_async.specs.Lemmas.Lists use all_ascii
 from Rattle.rattlebell__http_async.specs.Syntax use
-    is_blank, largest_number, number, pieces, same_name, trimmed, without_blank_end, without_blank_start
+    is_blank, is_digit, largest_number, number, pieces, same_name, trimmed, without_blank_end, without_blank_start
 from RattleGenerated.Prelude use Err, Ok, Result
 from RattleLanguage.Options use all
-from native.Bool use eqb, ltb
-from native.List use drop, drop-drop, drop-take, drop_left, get_elem?, length, take, take_left
+from native.Bool use eqb
+from native.List use drop, drop-drop, drop-take, drop_left, get_elem?, length, length-map, take, take_left
 from std.Bool use Bool, false, not, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌↔◌
@@ -43,12 +43,6 @@ same_lowered (x ∷ xs) (y ∷ ys) same =
       same.1 (suc i) a b (grind only small) is is') in
     grind (same.1 0 x y (grind) refl refl, rest)
 
-same_length : (one other : List ℕ) → in_lowercase one ≡ in_lowercase other → length one ≡ length other
-same_length [] [] _ = refl
-same_length [] (_ ∷ _) same = absurd (grind only same)
-same_length (_ ∷ _) [] same = absurd (grind only same)
-same_length (x ∷ xs) (y ∷ ys) same = grind only (same_length xs ys (grind only same))
-
 same_bytes : (one other : List ℕ) → in_lowercase one ≡ in_lowercase other
     → (i x y : ℕ) → get_elem? one i ≡ some x → get_elem? other i ≡ some y
     → to_ascii_lowercase x ≡ to_ascii_lowercase y
@@ -66,8 +60,8 @@ case_ignored one other true same =
 case_ignored one other false same = by_bool (same_name one other)
     (λ is.
       let lowered = (text_eq-eq (in_lowercase one) (in_lowercase other)).0 is in
-      absurd (grind only (same.1 (same_length one other lowered,
-        λ i x y _ is is'. same_bytes one other lowered i x y is is'))))
+      let long = sym (length-map one _) ∙ ap length lowered ∙ length-map other _ in
+      absurd (grind only (same.1 (long, λ i x y _ is is'. same_bytes one other lowered i x y is is'))))
     (λ is_not. sym is_not)
 
 -- ---- Trimming
@@ -163,9 +157,6 @@ cut_at_comma start text piece rest is =
     )
 
 -- ---- A number in digits
-
-abbrev pub is_digit : (radix : ℕ) → ℕ → Bool
-is_digit radix byte = ltb (digit_value byte) radix
 
 digits_are_all : (radix : ℕ) (text : List ℕ) → AreDigits radix text ↔ all (is_digit radix) text ≡ true
 digits_are_all radix [] = (λ _. refl, λ _. tt)
