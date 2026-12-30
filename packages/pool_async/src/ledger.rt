@@ -65,6 +65,8 @@ struct Idle<C> {
     since: Duration,
 }
 
+// Each public function here that makes or changes a ledger has its line in `Reached` of `specs/Ledger.antt`, on which
+// the laws rest.
 impl<W, C> Ledger<W, C> {
     /// The ledger of a pool that has no connection yet.
     #[total]
