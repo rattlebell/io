@@ -84,20 +84,29 @@ statuses! {
 
 impl Status {
     /// The status of the number, or `MessageError::InvalidStatus` for one below 100 or above 599.
-    pub fn new(code: u16) -> Result<Status, MessageError> {
-        if !(100..=599).contains(&code) {
+    #[total]
+    pub fn new(code: u16) -> Result<Status, MessageError>
+        ensures { result ≡ specs.status_of code }
+    {
+        if !matches!(code, 100..=599) {
             return Err(MessageError::InvalidStatus { code });
         }
         Ok(Status { code })
     }
 
     /// The number of the status.
-    pub fn code(&self) -> u16 {
+    #[total]
+    pub fn code(&self) -> u16
+        ensures { result ≡ self.now.code }
+    {
         self.code
     }
 
     /// Whether the status is a 1xx, which comes before the response and is none itself.
-    pub fn is_informational(&self) -> bool {
+    #[total]
+    pub fn is_informational(&self) -> bool
+        ensures { result ≡ ltb self.now.code 200 }
+    {
         self.code < 200
     }
 }

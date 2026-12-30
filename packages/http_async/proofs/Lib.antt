@@ -1,4 +1,11 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.core.specs.Lemmas.Auto use auto
+from std.List use append-nil, append_assoc
+
+pub mod Message
+pub mod Syntax
+
+-- Most loops add to the end of a list: `append_assoc` is the step of one, and `append-nil` its end.
+pub ruleset default_tactic = (auto, append_assoc, append-nil)

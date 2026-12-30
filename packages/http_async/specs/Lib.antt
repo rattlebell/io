@@ -1,0 +1,16 @@
+-- What the contracts of this package say, one file per topic. `Lemmas` holds what follows, `Lemmas.Laws` for a caller.
+pub mod Lemmas
+pub mod Message
+pub mod Syntax
+pub from Rattle.rattlebell__http_async.specs.Message use
+    AreFields, Changes, appended, as_text, in_ok, method_of, method_text, no_headers, pairs_of, status_of, values_of,
+    without
+pub from Rattle.rattlebell__http_async.specs.Syntax use is_empty
+pub from Rattle.std.specs.Collections.Hashed use referent
+pub from std.List use head? as first, map as map_list
+pub use Rattle.core.specs.Traits.Iterator as iter
+pub use Rattle.core.specs.Traits.Iterator.Ending as ending
+
+-- Only the contracts of private functions write these, so they can change with them.
+pub from Rattle.rattlebell__http_async.specs.Message use read_field
+pub from Rattle.rattlebell__http_async.specs.Syntax use is_token_byte, same_name, token_fault, trimmed, value_fault
