@@ -1,5 +1,4 @@
--- The grammar that names, values, and lists of headers share, RFC 9110, sections 5.5 and 5.6. A text is the list of its
--- bytes.
+-- The grammar of the names and the values of headers, RFC 9110, sections 5.5 and 5.6. A text is the list of its bytes.
 
 from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
 from Rattle.core.specs.Lemmas.Traits.Listing use place_from
