@@ -2,12 +2,9 @@ from RattleGenerated.Prelude use ThisTarget
 mod Headers ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ
-from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out
 from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones, exact_clones
-from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
 from Rattle.core.specs.Lemmas.Traits.Draining use maps_by
 from Rattle.core.specs.Lemmas.Traits.Iterator use drains_first_by
-from Rattle.core.specs.Text.Str use is_utf8
 from Rattle.core.specs.Traits.Iterator use Lifted, YieldsFirstBy
 from Rattle.rattlebell__http_async.contracts use message-headers-impl-Headers-iter-closure-1-FnMut-members
 from Rattle.rattlebell__http_async.crate.closures use
@@ -53,12 +50,6 @@ message-headers-impl-Headers-iter-returns-clause-gives known given drains =
 
   borrowed : RefValue message-headers-Field → Borrowed
   borrowed field = (record { now = field.now.name }, record { now = field.now.value })
-
-pub message-headers-impl-Headers-text-returns-clause-gives {𝓁} :
-    needs.message-headers-impl-Headers-text-returns-clause-gives-goal {𝓁}
-message-headers-impl-Headers-text-returns-clause-gives known =
-    let text = known.in_ok-get.field-0.now in
-    by_bool (is_utf8 text) (λ is. grind (is, test_out text is)) (λ is_not. grind (is_not, test_in {bytes = text}))
 
 pub message-headers-impl-Headers-all-loop-field-preserved {𝓁} :
     needs.message-headers-impl-Headers-all-loop-field-preserved-goal {𝓁}

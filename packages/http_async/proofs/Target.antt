@@ -1,0 +1,51 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Target ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Text.Str use after_ascii, before_ascii, test_in
+from Rattle.core.specs.Lemmas.Traits.Listing use all_pass, items, place_from, places
+use Rattle.rattlebell__http_async.crate.needs as needs
+from Rattle.rattlebell__http_async.specs.Lemmas.Lists use place_passes
+from Rattle.rattlebell__http_async.specs.Syntax use is_byte
+from Rattle.rattlebell__http_async.specs.Target use is_target_byte
+from RattleGenerated.Prelude use inl, inr
+from native.List use get_elem?
+from std.Option use some
+from std.Path use ◌∙◌, ◌≡◌
+
+pub protocol-target-is_origin_form-returns {𝓁} : needs.protocol-target-is_origin_form-returns-goal {𝓁}
+protocol-target-is_origin_form-returns known = elim known.after-if-len-ge1.branch [
+  | inl way ↦ grind (all_pass {test = is_target_byte} way.all.ensures.value (items way.iter.ensures.value) (grind))
+  | inr way ↦ elim way.not-then.branch [
+    | inl other ↦ grind
+    | inr other ↦ grind (all_pass {test = is_target_byte} other.all.ensures.value (items other.iter.ensures.value) (grind))
+  ]
+]
+
+mark_found {𝓁} : (known : needs.protocol-target-split_query-known-2 {𝓁})
+    → known.position.result ≡ place_from 0 known.args.text.now (is_byte 0x3f)
+mark_found known =
+    places {test = is_byte 0x3f} known.position.ensures.value (items known.iter.ensures.value) (grind) ∙ grind
+
+mark_stands {𝓁} : (known : needs.protocol-target-split_query-known-2 {𝓁}) (mark : ℕ)
+    → known.position.result ≡ some mark
+    → get_elem? known.args.text.now mark ≡ some 0x3f
+mark_stands known mark is =
+    let (byte, at, passes) = place_passes (is_byte 0x3f) 0 known.args.text.now mark (grind (mark_found known, is)) in
+    grind (at, passes)
+
+pub protocol-target-split_query-checked_subslice-allowed {𝓁} :
+    needs.protocol-target-split_query-checked_subslice-allowed-goal {𝓁}
+protocol-target-split_query-checked_subslice-allowed known =
+    let mark = known.in-Some.field-0 in
+    grind (before_ascii known.args.text.now mark 0x3f (mark_stands known.before mark known.in-Some.is))
+
+pub protocol-target-split_query-checked_subslice-in-Some-allowed {𝓁} :
+    needs.protocol-target-split_query-checked_subslice-in-Some-allowed-goal {𝓁}
+protocol-target-split_query-checked_subslice-in-Some-allowed known =
+    let mark = known.in-Some.field-0 in
+    let is_text = test_in known.as_bytes.ensures.is_utf8 in
+    grind (after_ascii known.args.text.now mark 0x3f is_text (mark_stands known.before mark known.in-Some.is))
+
+pub protocol-target-split_query-returns {𝓁} : needs.protocol-target-split_query-returns-goal {𝓁}
+protocol-target-split_query-returns known = grind (mark_found known.before.before)

@@ -3,11 +3,11 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Text.Characters use utf8_of_ascii
 from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Lemmas.Text.Str use test_in
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
 from Rattle.core.specs.Numbers.Radix use AreDigits, IsNumeral, IsRadix, ParsesNatural, ReadsAs
 from Rattle.core.specs.Text.Char use to_ascii_lowercase
-from Rattle.core.specs.Text.Str use SameButCase, in_lowercase
-from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Text.Str use SameButCase, in_lowercase, is_utf8
 from Rattle.core.specs.Traits.Cmp use text_eq
 from Rattle.rattlebell__http_async.specs.Lemmas.Lists use all_ascii
 from Rattle.rattlebell__http_async.specs.Syntax use
@@ -156,6 +156,24 @@ cut_at_comma start text piece rest is =
         ∙ ap (drop 1) behind
     )
 
+-- ---- What a text comes to at most
+
+start_shorter : (text : List ℕ) → length (without_blank_start text) ≤ length text
+start_shorter [] = omega
+start_shorter (x ∷ rest) = by_bool (is_blank x) (λ is. grind (is, start_shorter rest)) (λ is. grind (is))
+
+end_shorter : (text : List ℕ) → length (without_blank_end text) ≤ length text
+end_shorter [] = omega
+end_shorter (x ∷ rest) = by_rest (without_blank_end rest) refl (end_shorter rest)
+  where
+  by_rest : (kept : List ℕ) → without_blank_end rest ≡ kept → length (without_blank_end rest) ≤ length rest
+      → length (without_blank_end (x ∷ rest)) ≤ length (x ∷ rest)
+  by_rest [] is _ = by_bool (is_blank x) (λ blank. grind (is, blank)) (λ blank. grind (is, blank))
+  by_rest (y ∷ kept) is shorter = grind (is, shorter)
+
+pub trimmed_shorter : (text : List ℕ) → length (trimmed text) ≤ length text
+trimmed_shorter text = grind (start_shorter text, end_shorter (without_blank_start text))
+
 -- ---- A number in digits
 
 digits_are_all : (radix : ℕ) (text : List ℕ) → AreDigits radix text ↔ all (is_digit radix) text ≡ true
@@ -178,9 +196,10 @@ pub no_number : (radix : ℕ) (text : List ℕ) → all (is_digit radix) text �
 no_number radix [] is = refl
 no_number radix (first ∷ rest) is = grind only is
 
-pub digits_are_text : (radix : ℕ) → IsRadix radix → (text : List ℕ) → all (is_digit radix) text ≡ true → IsUtf8 text
+pub digits_are_text : (radix : ℕ) → IsRadix radix → (text : List ℕ) → all (is_digit radix) text ≡ true
+    → is_utf8 text ≡ true
 digits_are_text radix is text digits =
-    utf8_of_ascii text (all_ascii (is_digit radix) (λ _ digit. grind (digit, is.1)) text digits)
+    test_in (utf8_of_ascii text (all_ascii (is_digit radix) (λ _ digit. grind (digit, is.1)) text digits))
 
 -- The library's parse takes a sign, which digits alone do not have.
 pub number_parsed : {Error : Type 0} (radix : ℕ) → IsRadix radix → (text : List ℕ) (parsed : Result ℕ Error)

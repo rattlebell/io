@@ -1,6 +1,6 @@
 -- The grammar of the names and the values of headers, RFC 9110, sections 5.5 and 5.6. A text is the list of its bytes.
 
-from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌
 from Rattle.core.specs.Lemmas.Traits.Listing use place_from
 from Rattle.core.specs.Numbers.Radix use value_after
 from Rattle.core.specs.Text.Char use digit_value, is_ascii_alphanumeric, is_ascii_control
@@ -9,6 +9,7 @@ from Rattle.core.specs.Traits.Cmp use text_eq
 from RattleLanguage.Options use all, any
 from RattleOwnership.References use RefValue
 from native.Bool use eqb, leb, ltb
+from native.List use drop, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌∷◌
 from std.Option use Option, none, some
@@ -21,6 +22,23 @@ is_empty (_ ∷ _) = false
 -- What each of these references shows.
 abbrev pub shown : {A : Type 0} → List (RefValue A) → List A
 shown items = map (λ item. item.now) items
+
+abbrev pub pair_shown : RefValue (List ℕ) × RefValue (List ℕ) → List ℕ × List ℕ
+pair_shown pair = (pair.0.now, pair.1.now)
+
+abbrev pub is_byte : (sought byte : ℕ) → Bool
+is_byte sought byte = eqb byte sought
+
+abbrev pub starts_with : (sought : ℕ) (text : List ℕ) → Bool
+starts_with sought [] = false
+starts_with sought (x ∷ _) = is_byte sought x
+
+-- What stands before the first byte that passes the test, and what stands behind it.
+abbrev pub cut_at : (test : ℕ → Bool) (text : List ℕ) → Option (List ℕ × List ℕ)
+cut_at test text = elim (place_from 0 text test) [
+  | none ↦ none
+  | some place ↦ some (take place text, drop (place + 1) text)
+]
 
 -- ---- The token, section 5.6.2
 

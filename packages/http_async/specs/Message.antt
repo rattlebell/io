@@ -5,7 +5,7 @@ from Rattle.core.specs.Text.Str use in_lowercase, is_utf8
 from Rattle.core.specs.Traits.Cmp use text_eq
 from Rattle.core.specs.Traits.Iterator.Drained use kept
 from Rattle.rattlebell__http_async.specs.Syntax use
-    is_token, is_value_byte, same_name, token_fault, trimmed, value_fault
+    is_token, is_value_byte, pair_shown, same_name, token_fault, trimmed, value_fault
 from Rattle.rattlebell__http_async.types use
     Connect, Delete, Get, InvalidMethod, InvalidName, InvalidStatus, InvalidValue, Options, Other, Patch, Post, Put,
     Trace, message-error-MessageError, message-headers-Field, message-headers-Headers, message-method-Method,
@@ -35,7 +35,7 @@ pairs_of headers = map (λ field. (field.name, field.value)) headers.fields
 
 -- What each of these borrowed pairs shows.
 abbrev pub pairs_shown : List (RefValue (List ℕ) × RefValue (List ℕ)) → List (List ℕ × List ℕ)
-pairs_shown items = map (λ item. (item.0.now, item.1.now)) items
+pairs_shown items = map pair_shown items
 
 -- The value of each header of a name, in any case.
 abbrev pub values_of : message-headers-Headers → (name : List ℕ) → List (List ℕ)

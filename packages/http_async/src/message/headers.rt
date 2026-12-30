@@ -4,7 +4,7 @@ use std::fmt;
 use std::lang::rust::native::{Eq, Hash, Ord, PartialEq, PartialOrd};
 
 use super::error::MessageError;
-use super::syntax::{find_token_fault, find_value_fault, is_same_name, trimmed};
+use super::syntax::{find_token_fault, find_value_fault, is_same_name, to_text, trimmed};
 
 /// The headers of a message, or its trailers, in their order, a name as often as it came.
 ///
@@ -98,7 +98,7 @@ impl Headers {
         }
         ensures holds { specs.message.AreFields self.now.fields }
     {
-        std::str::from_utf8(self.get(name)?).ok()
+        to_text(self.get(name)?)
     }
 
     /// The value of each header of the name, in their order.

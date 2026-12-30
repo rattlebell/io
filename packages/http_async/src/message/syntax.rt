@@ -43,6 +43,25 @@ pub(crate) fn is_same_name(one: &[u8], other: &[u8]) -> bool
     one.eq_ignore_ascii_case(other)
 }
 
+/// The bytes as text, or `None` where they are no UTF-8.
+#[total]
+pub(crate) fn to_text(bytes: &[u8]) -> Option<&str>
+    ensures { specs.referent result ≡ specs.message.as_text (Some bytes.now) }
+{
+    std::str::from_utf8(bytes).ok()
+}
+
+/// What stands before the first such byte and what stands behind it, or `None` where there is none.
+#[total]
+pub(crate) fn split_at_byte(text: &[u8], byte: u8) -> Option<(&[u8], &[u8])>
+    ensures {
+        specs.in_some specs.syntax.pair_shown result ≡ specs.syntax.cut_at (specs.syntax.is_byte byte) text.now
+    }
+{
+    let place = text.iter().position(|it| *it == byte)?;
+    Some((&text[..place], &text[place + 1..]))
+}
+
 /// `text` without the spaces and tabs at its start and its end, the `OWS` of section 5.6.3.
 #[total]
 pub(crate) fn trimmed(text: &[u8]) -> &[u8]

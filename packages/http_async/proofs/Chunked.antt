@@ -1,0 +1,40 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Chunked ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Traits.Listing use items, places
+use Rattle.rattlebell__http_async.crate.needs as needs
+from Rattle.rattlebell__http_async.specs.Chunked use count_digits
+from Rattle.rattlebell__http_async.specs.Lemmas.Lists use all_where_none_fails, none_fails_where_all
+from Rattle.rattlebell__http_async.specs.Syntax use is_digit, is_value_byte
+from native.List use lengths
+from std.Bool use not
+from std.Path use ◌≡◌
+
+digits_counted {𝓁} : (known : needs.protocol-chunked-parse_size_line-known-3 {𝓁})
+    → known.unwrap_or-digit_count.result ≡ count_digits known.args.line.now
+digits_counted known =
+    let found = places {test = λ byte. not (is_digit 16 byte)} known.position.ensures.value
+      (items known.iter.ensures.value) (grind) in
+    grind (found)
+
+pub protocol-chunked-parse_size_line-returns-then-digit_count-gt16 {𝓁} :
+    needs.protocol-chunked-parse_size_line-returns-then-digit_count-gt16-goal {𝓁}
+protocol-chunked-parse_size_line-returns-then-digit_count-gt16 known = grind (digits_counted known.before, lengths)
+
+pub protocol-chunked-parse_size_line-returns-in_err-size {𝓁} :
+    needs.protocol-chunked-parse_size_line-returns-in_err-size-goal {𝓁}
+protocol-chunked-parse_size_line-returns-in_err-size known = grind (digits_counted known.before.before, lengths)
+
+pub protocol-chunked-parse_size_line-returns-then-not-is_extension {𝓁} :
+    needs.protocol-chunked-parse_size_line-returns-then-not-is_extension-goal {𝓁}
+protocol-chunked-parse_size_line-returns-then-not-is_extension known =
+    grind (digits_counted known.before.before.before.before.before.before, lengths)
+
+pub protocol-chunked-parse_size_line-returns {𝓁} : needs.protocol-chunked-parse_size_line-returns-goal {𝓁}
+protocol-chunked-parse_size_line-returns known =
+    grind (digits_counted known.before.before.before.before.before, lengths)
+
+pub protocol-chunked-is_extension-returns {𝓁} : needs.protocol-chunked-is_extension-returns-goal {𝓁}
+protocol-chunked-is_extension-returns known =
+    let text = known.args.text.now in
+    grind (all_where_none_fails is_value_byte 0 text, none_fails_where_all is_value_byte 0 text)

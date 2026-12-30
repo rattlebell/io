@@ -1,0 +1,108 @@
+-- The chunked coding of a body, RFC 9112, section 7.1. Only the contracts of private functions write these words, so they
+-- can change with them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.core.specs.Lemmas.Traits.Listing use place_from
+from Rattle.rattlebell__http_async.specs.Lines use
+    Read, after_read, data_of, gives, line_of, new_section, read_section, refuses
+from Rattle.rattlebell__http_async.specs.Syntax use is_digit, is_empty, is_value_byte, number, starts_with, trimmed
+from Rattle.rattlebell__http_async.types use
+    BodyTooLarge, Chunk, End, SizeLine, Trailers, protocol-chunked-ChunkedBody, protocol-chunked-ChunkedPart,
+    protocol-chunked-Phase, protocol-fault-Fault
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use all
+from native.Bool use leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use none, some
+
+-- ---- The line of a size, section 7.1 and 7.1.1
+
+-- As many digits as the largest number of 64 bits has.
+abbrev pub most_digits : ℕ
+most_digits = 16
+
+-- The most bytes of extensions in one body. Nothing reads them, so no peer needs more.
+abbrev pub most_extensions : ℕ
+most_extensions = 16 * 1024
+
+abbrev pub count_digits : (line : List ℕ) → ℕ
+count_digits line = elim (place_from 0 line λ byte. not (is_digit 16 byte)) [ some place ↦ place | none ↦ length line ]
+
+-- What stands behind the digits: a semicolon, with blanks before it or none, and no control byte but a tab.
+abbrev pub is_extension : (text : List ℕ) → Bool
+is_extension text = starts_with 0x3b (trimmed text) && all is_value_byte text
+
+-- The size, and how many bytes of extensions stand behind it.
+abbrev pub size_of : (line : List ℕ) → Result (ℕ × ℕ) protocol-fault-Fault
+size_of line =
+    let digits = take (count_digits line) line in
+    let extension = drop (count_digits line) line in
+    cond (leb (length digits) most_digits) (elim (number 16 digits) [
+      | none ↦ Err Chunk
+      | some size ↦ cond (is_empty extension || is_extension extension) (Ok (size, length extension)) (Err Chunk)
+    ]) (Err Chunk)
+
+-- ---- The body
+
+-- A body of at most `most` bytes, with trailers of at most so many bytes and so many fields.
+abbrev pub new_chunked : (most bytes fields : ℕ) → protocol-chunked-ChunkedBody
+new_chunked most bytes fields = record {
+  phase = SizeLine;
+  body_left = most;
+  extensions_left = most_extensions;
+  trailers = new_section bytes fields
+}
+
+abbrev pub ChunkedRead : Type 0
+ChunkedRead = Read protocol-chunked-ChunkedBody protocol-chunked-ChunkedPart
+
+abbrev pub in_phase : protocol-chunked-ChunkedBody → protocol-chunked-Phase → protocol-chunked-ChunkedBody
+in_phase body phase = record body { phase = phase }
+
+-- Within a chunk of which `left` bytes are to come.
+abbrev pub in_chunk : protocol-chunked-ChunkedBody → (left : ℕ) → protocol-chunked-ChunkedBody
+in_chunk body left = in_phase body (protocol-chunked-Phase.Data left)
+
+abbrev pub read_data : protocol-chunked-ChunkedBody → (left : ℕ) (text : List ℕ) → ChunkedRead
+read_data body left text = after_read (in_chunk body)
+    (λ piece left rest. gives (protocol-chunked-ChunkedPart.Data piece) (in_chunk body left) rest) (data_of left text)
+
+abbrev pub read_trailers : protocol-chunked-ChunkedBody → (text : List ℕ) → ChunkedRead
+read_trailers body text = after_read (λ trailers. record body { trailers = trailers })
+    (λ headers trailers rest. gives (End headers) (record body { trailers = trailers }) rest)
+    (read_section body.trailers text)
+
+-- The chunk of size 0 is the last one.
+abbrev pub read_behind_size : protocol-chunked-ChunkedBody → (size : ℕ) (text : List ℕ) → ChunkedRead
+read_behind_size body zero text = read_trailers (in_phase body Trailers) text
+read_behind_size body (suc size) text = read_data body (suc size) text
+
+abbrev pub after_size : protocol-chunked-ChunkedBody → Result (ℕ × ℕ) protocol-fault-Fault → (rest : List ℕ)
+    → ChunkedRead
+after_size body (Err fault) rest = refuses fault rest
+after_size body (Ok (size, extension)) rest =
+    cond (ltb body.extensions_left extension) (refuses Chunk rest)
+      (cond (ltb body.body_left size) (refuses BodyTooLarge rest) (read_behind_size (record body {
+          body_left = body.body_left - size;
+          extensions_left = body.extensions_left - extension
+        }) size rest))
+
+abbrev pub read_size : protocol-chunked-ChunkedBody → (text : List ℕ) → ChunkedRead
+read_size body text = after_read (λ _. body) (λ line _ rest. after_size body (size_of line) rest)
+    (line_of (most_digits + body.extensions_left) Chunk text)
+
+-- An empty line stands between the data of a chunk and the next size.
+abbrev pub read_chunk_end : protocol-chunked-ChunkedBody → (text : List ℕ) → ChunkedRead
+read_chunk_end body text =
+    after_read (λ _. body) (λ _ _ rest. read_size (in_phase body SizeLine) rest) (line_of 0 Chunk text)
+
+-- The next bytes of the data, or the end with the trailers.
+abbrev pub read_chunked : protocol-chunked-ChunkedBody → (text : List ℕ) → ChunkedRead
+read_chunked body text = elim body.phase [
+  | SizeLine ↦ read_size body text
+  | protocol-chunked-Phase.Data left ↦
+      elim left [ zero ↦ read_chunk_end body text | suc more ↦ read_data body (suc more) text ]
+  | Trailers ↦ read_trailers body text
+]
