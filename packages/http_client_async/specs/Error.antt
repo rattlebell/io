@@ -5,6 +5,7 @@ from Prim.Native.Nat use ℕ
 from Rattle.rattlebell__http_client.types use
     ClosedBeforeResponse, ClosedInsideResponse, ConnectionLost, NotSent, error-ResponseError, retry-Failure
 from Rattle.rattlebell__http_client_async.types use Proxy, ProxyRefused, Response, Tls, error-Error, error-Phase
+from Rattle.rattlebell__tls.types use ClosedInHandshake, Truncated
 from Rattle.rattlebell__tls_async.types use error-HandshakeError
 from native.Bool use eqb
 from std.Bool use Bool, cond, false, true, ◌||◌
@@ -27,6 +28,8 @@ is_before_request (ProxyRefused status) = is_for_now status
 is_before_request (Proxy error) = is_closed error
 is_before_request (Tls error-HandshakeError.TimedOut) = true
 is_before_request (Tls (error-HandshakeError.Socket _)) = true
+is_before_request (Tls (error-HandshakeError.Tls Truncated)) = true
+is_before_request (Tls (error-HandshakeError.Tls ClosedInHandshake)) = true
 is_before_request (error-Error.TimedOut error-Phase.Connect) = true
 is_before_request _ = false
 

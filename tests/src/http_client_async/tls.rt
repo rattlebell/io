@@ -9,7 +9,7 @@ use rattlebell__http_client_async::{
 use rattlebell__tls_async::pem::parse_roots;
 use rattlebell__tls_async::read_system_roots;
 
-use super::connector::{answer, dialing, plain, Arrivals, Connecting, HELLO};
+use super::connector::{answer, dialing, plain, with_retries, Arrivals, Connecting, HELLO};
 use crate::certificates::{ROOT, STRANGER};
 use crate::memory::MemorySocket;
 use crate::runtime::run_on_runtime;
@@ -24,6 +24,7 @@ pub fn run() {
     run_on_runtime(requests_over_one_connection);
     run_on_runtime(ends_of_a_body);
     run_on_runtime(servers_that_prove_nothing);
+    run_on_runtime(another_try_after_a_handshake_that_ends);
     run_on_runtime(requests_without_a_connection);
     run_on_runtime(roots_of_the_system);
 }
@@ -113,6 +114,22 @@ async fn error_of_handshake(handle: &Handle, root: &str, script: Script) -> Opti
     let (response, is_accepted) = join(client.get(URL).send(), accepting).await;
     assert!(!is_accepted);
     response.err()
+}
+
+/// The request did not go out yet when a server closes inside the handshake, so another try follows.
+async fn another_try_after_a_handshake_that_ends(handle: Handle) {
+    let Settings { retries, .. } = with_retries(1);
+    let (client, arrivals) = dialing(&handle, Settings { retries, ..trusting(ROOT) });
+    let (response, _server) = join(client.get(URL).send(), async {
+        let script = Script { cut: Some(0), ..Script::default() };
+        assert!(Server::accept(tunnelled(&arrivals).await, script).await.is_err());
+        let mut server = Server::accept(tunnelled(&arrivals).await, Script::default()).await.ok().unwrap();
+        serve(&mut server, HELLO).await;
+        server
+    })
+    .await;
+    assert_eq!(response.unwrap().bytes(5).await.unwrap(), b"hello");
+    arrivals.expect_none();
 }
 
 async fn requests_without_a_connection(handle: Handle) {
