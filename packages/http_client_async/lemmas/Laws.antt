@@ -1,0 +1,3 @@
+pub from Rattle.rattlebell__http_client_async.specs.Lemmas.Address use
+    link_local, loopback, loopback_v6, mapped, private_use, translated
+pub from Rattle.rattlebell__http_client_async.specs.Lemmas.Retry use only_while_retries_left, pauses_in_order

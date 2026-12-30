@@ -94,7 +94,10 @@ pub enum Error {
 
 impl Error {
     /// What went wrong as `Request::may_retry` sees it, or `None` where another try meets the same.
-    pub(crate) fn failure(&self) -> Option<Failure> {
+    #[total]
+    pub(crate) fn failure(&self) -> Option<Failure>
+        ensures { result ≡ specs.error.failure self.now }
+    {
         match self {
             Error::Connect(_)
             | Error::Tls(HandshakeError::TimedOut | HandshakeError::Socket(_))
