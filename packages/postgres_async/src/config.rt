@@ -60,7 +60,10 @@ pub struct Config {
 
 impl Config {
     /// The server at `host` with the login of `user`, and the default of every other field.
-    pub fn new(host: &str, user: &str) -> Config {
+    #[total]
+    pub fn new(host: &str, user: &str) -> Config
+        ensures { result ≡ specs.config.fresh host.now user.now }
+    {
         Config {
             host: host.to_string(),
             address: None,
@@ -93,6 +96,9 @@ pub struct Deadlines {
 }
 
 impl Default for Deadlines {
+    ghost is_default = { λ it. it ≡ specs.config.deadlines };
+
+    #[total]
     fn default() -> Deadlines {
         Deadlines {
             connect: Duration::from_secs(10),
@@ -114,16 +120,18 @@ pub struct ResponseLimits {
 }
 
 impl Default for ResponseLimits {
+    ghost is_default = { λ it. it ≡ specs.config.limits };
+
+    #[total]
     fn default() -> ResponseLimits {
         ResponseLimits { message: 16 * 1024 * 1024, result: 64 * 1024 * 1024 }
     }
 }
 
 /// Where the roots for the certificate of the server come from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RootsSource {
-    /// The store of the machine, as `rattlebell__tls_async::read_system_roots` finds it.
-    #[default]
+    /// The store of the machine, as `rattlebell__tls_async::read_system_roots` finds it, by default.
     System,
     /// The PEM file at this path, such as the CA of your own servers.
     File(String),
@@ -131,9 +139,19 @@ pub enum RootsSource {
     Anchors(Vec<TrustAnchor>),
 }
 
+// Written out, since a derived `default` promises nothing.
+impl Default for RootsSource {
+    ghost is_default = { λ it. it ≡ specs.config.roots };
+
+    #[total]
+    fn default() -> RootsSource {
+        RootsSource::System
+    }
+}
+
 /// Whether TLS protects a connection. Where it does, the certificate is always checked: it is valid now, leads to a
 /// root, and is for the host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TlsMode {
     /// Never.
     Disable,
@@ -142,10 +160,19 @@ pub enum TlsMode {
     /// Where the server has it, its certificate holds, and it takes the login within it, and else plain. Whoever is on
     /// the way decides that, so it protects against nobody there. It is the default since it is the one of libpq: set
     /// `Require` for a server beyond your own network.
-    #[default]
     Prefer,
     /// Always, or no connection.
     Require,
+}
+
+// Written out, since a derived `default` promises nothing.
+impl Default for TlsMode {
+    ghost is_default = { λ it. it ≡ specs.config.mode };
+
+    #[total]
+    fn default() -> TlsMode {
+        TlsMode::Prefer
+    }
 }
 
 /// One of the two ways to a server.

@@ -1,14 +1,44 @@
--- The ways to a server of PostgreSQL, after the table of `sslmode` in the section "SSL Support" of the libpq manual,
--- and which failure of the first way leads to the second.
+-- The default of each setting of a client, as its documentation promises it. The ways to a server of PostgreSQL, after
+-- the table of `sslmode` in the section "SSL Support" of the libpq manual, and which failure of the first way leads to
+-- the second.
 
+from Prim.Native.Nat use ℕ, ◌*◌
 from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.core.types use time-Duration
 from Rattle.rattlebell__postgres_async.types use
-    Allow, Disable, NoTls, Plain, Prefer, Refused, Require, Roots, ServerName, config-TlsMode, config-Way,
-    error-OpenError
+    Allow, Disable, NoTls, Plain, Prefer, Refused, Require, Roots, ServerName, System, config-Config, config-Deadlines,
+    config-ResponseLimits, config-RootsSource, config-TlsMode, config-Way, error-OpenError
 from RattleGenerated.Prelude use take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, []
 from std.Option use Option, none, some
 from text.TextBytes use bytes
+
+abbrev pub seconds : ℕ → time-Duration
+seconds count = record { secs = count; nanos = 0 }
+
+abbrev pub deadlines : config-Deadlines
+deadlines = record { connect = seconds 10; call = seconds 30; silence = seconds 30 }
+
+abbrev pub mebibytes : ℕ → ℕ
+mebibytes count = count * 1024 * 1024
+
+abbrev pub limits : config-ResponseLimits
+limits = record { message = mebibytes 16; result = mebibytes 64 }
+
+abbrev pub mode : config-TlsMode
+mode = Prefer
+
+abbrev pub roots : config-RootsSource
+roots = System
+
+-- One server and one login, and the default for the rest.
+abbrev pub fresh : (host user : List ℕ) → config-Config
+fresh host user = record {
+    host = host; address = none; port = 5432; user = user; password = none; database = none; parameters = [];
+    tls_mode = mode; roots = roots; is_clear_text_password_allowed = false; deadlines = deadlines;
+    limits = limits; cached_statements = 100;
+  }
 
 abbrev pub first_way : config-TlsMode → config-Way
 first_way Disable = Plain

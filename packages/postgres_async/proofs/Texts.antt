@@ -1,0 +1,18 @@
+-- The default tactic of this package. Most functions that build a text or a list add to its end: `append_assoc` is the
+-- step of one, and `append-nil` its end. Where a function compares two texts, `same_order` says that they are equal
+-- byte for byte.
+from RattleGenerated.Prelude use ThisTarget
+mod Texts ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Traits.Cmp use list_ties
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp, text_eq
+from std.List use List, append-nil, append_assoc
+from std.Path use refl, ◌≡◌
+
+-- The lawful `eq` of two slices goes by the order of their bytes.
+pub same_order : (one other : List ℕ) → list_eq (λ x y. is_eq (nat_cmp x y)) one other ≡ text_eq one other
+same_order = list_ties (λ x y. is_eq (nat_cmp x y)) nat_cmp (λ x y. refl)
+
+pub ruleset texts = (auto, append_assoc, append-nil, same_order)
