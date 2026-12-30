@@ -1,0 +1,289 @@
+-- What `read_chunked` makes of a text: more bytes behind it change nothing that was read, however the data is cut into
+-- pieces, and the body keeps within its limits.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.rattlebell__http_async.specs.Chunked use
+    ChunkedRead, after_size, in_chunk, in_phase, most_digits, most_extensions, read_behind_size, read_chunk_end,
+    read_chunked, read_data, read_size, read_trailers, size_of
+from Rattle.rattlebell__http_async.specs.Decoder use EventRead, of_chunks, read_event
+from Rattle.rattlebell__http_async.specs.Lemmas.Lines use line_grows, line_sound
+from Rattle.rattlebell__http_async.specs.Lemmas.Reading use
+    Sound, grown, grown_after, leaves_all, sound_after, sound_behind
+from Rattle.rattlebell__http_async.specs.Lemmas.Section use SectionFits, line_due, section_grows, section_sound
+from Rattle.rattlebell__http_async.specs.Lines use
+    HeadersFit, Read, after_read, data_of, gives, line_of, read_section, refuses, waits
+from Rattle.rattlebell__http_async.types use
+    BodyTooLarge, Chunk, End, SizeLine, Trailers, protocol-chunked-ChunkedBody, protocol-chunked-ChunkedPart,
+    protocol-chunked-Phase, protocol-decoder-Event, protocol-decoder-State, protocol-fault-Fault, protocol-limits-Limits
+from RattleGenerated.Prelude use Err, Ok, Result
+from native.Bool use leb, ltb
+from native.List use
+    drop, drop_of_length-le, length, length-take_of_le, lengths, take, take-append-drop, take_of_length-le
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The data byte by byte
+
+-- The state with so many bytes of the data to come again.
+abbrev pub with_more : (more : ℕ) → protocol-decoder-State → protocol-decoder-State
+with_more more (protocol-decoder-State.Sized left) = protocol-decoder-State.Sized (left + more)
+with_more more (protocol-decoder-State.Chunked body) = protocol-decoder-State.Chunked (elim body.phase [
+    | protocol-chunked-Phase.Data left ↦ in_chunk body (left + more)
+    | SizeLine ↦ body
+    | Trailers ↦ body
+  ])
+with_more more state = state
+
+-- A read that gives the first byte of a piece alone, and leaves the others unread.
+abbrev pub by_one : EventRead → EventRead
+by_one (gives (protocol-decoder-Event.Data (x ∷ piece)) next rest) =
+    gives (protocol-decoder-Event.Data [ x ]) (with_more (length piece) next) (piece ++ rest)
+by_one read = read
+
+abbrev pub read_one : protocol-limits-Limits → protocol-decoder-State → (text : List ℕ) → EventRead
+read_one limits state text = by_one (read_event limits state text)
+
+-- The first piece of a text that holds a byte, and that its other bytes with the rest are what stood behind that byte.
+pub first_piece : (left x : ℕ) (text : List ℕ)
+    → (data_of (suc left) (x ∷ text)
+        ≡ gives (x ∷ take left text) (left - length (take left text)) (drop (length (take left text)) text))
+      × (take left text ++ drop (length (take left text)) text ≡ text)
+      × (length (take left text) ≤ left)
+first_piece left x text = (grind, by_length, grind (lengths))
+  where
+  by_length : take left text ++ drop (length (take left text)) text ≡ text
+  by_length = by_bool (leb left (length text))
+      (λ enough.
+        ap (λ count. take left text ++ drop count text) (length-take_of_le left text (grind only enough))
+          ∙ take-append-drop left text)
+      (λ short.
+        let whole : take left text ≡ text = take_of_length-le text (grind only short) in
+        ap (λ piece. piece ++ drop (length piece) text) whole
+          ∙ ap (λ rest. text ++ rest) (drop_of_length-le text omega) ∙ append-nil text)
+
+pub first_of_chunk : (body : protocol-chunked-ChunkedBody) (left x : ℕ) (text : List ℕ)
+    → by_one (of_chunks (read_data body (suc left) (x ∷ text)))
+      ≡ gives (protocol-decoder-Event.Data [ x ]) (protocol-decoder-State.Chunked (in_chunk body left)) text
+first_of_chunk body left x text =
+    let (piece, behind, within) = first_piece left x text in
+    let count : left - length (take left text) + length (take left text) ≡ left = omega only within in
+    grind only (piece, behind, count)
+
+mod _ (limits : protocol-limits-Limits) (more : List ℕ) where
+  abbrev told : ChunkedRead → EventRead
+  told read = by_one (of_chunks read)
+
+  -- More bytes change nothing that this read of a chunked body told.
+  abbrev Grows : (List ℕ → ChunkedRead) → Type 0
+  Grows read = (text : List ℕ) → told (read (text ++ more)) ≡ grown (read_one limits) more (told (read text))
+
+  told_inside : {Part Item : Type 0} {within : Part → protocol-chunked-ChunkedBody}
+      {on : Item → Part → List ℕ → ChunkedRead} (read : Read Part Item)
+      → told (after_read within on read)
+        ≡ after_read (λ next. protocol-decoder-State.Chunked (within next)) (λ item next rest. told (on item next rest)) read
+  told_inside (waits _ _) = refl
+  told_inside (gives _ _ _) = refl
+  told_inside (refuses _ _) = refl
+
+  grows_after : {Part Item : Type 0} {within : Part → protocol-chunked-ChunkedBody}
+      {on : Item → Part → List ℕ → ChunkedRead} (part : Part → List ℕ → Read Part Item) (start : Part)
+      → ((text : List ℕ) → part start (text ++ more) ≡ grown part more (part start text))
+      → ((next : Part) (text : List ℕ) → after_read within on (part next text) ≡ read_chunked (within next) text)
+      → ((item : Item) (next : Part) → Grows (on item next))
+      → Grows (λ text. after_read within on (part start text))
+  grows_after {within = within} {on = on} part start part_grows waits_so gives_so text =
+      ap (λ read. told (after_read within on read)) (part_grows text)
+        ∙ told_inside (grown part more (part start text))
+        ∙ grown_after part (read_one limits) more
+          (λ next text. sym (told_inside (part next text)) ∙ ap told (waits_so next text))
+          (λ item next rest. gives_so item next rest) (part start text)
+        ∙ ap (grown (read_one limits) more) (sym (told_inside (part start text)))
+
+  grows_where : {one other : List ℕ → ChunkedRead} (is : Bool) → Grows one → Grows other
+      → Grows (λ text. cond is (one text) (other text))
+  grows_where true grows _ = grows
+  grows_where false _ grows = grows
+
+  trailers_grow : (body : protocol-chunked-ChunkedBody) → Grows (read_trailers (in_phase body Trailers))
+  trailers_grow body =
+      grows_after read_section body.trailers (λ text. section_grows body.trailers text more) (λ _ _. refl) (λ _ _ _. refl)
+
+  data_grows : (body : protocol-chunked-ChunkedBody) (left : ℕ) → Grows (read_data body (suc left))
+  data_grows body left [] = refl
+  data_grows body left (x ∷ text) =
+      first_of_chunk body left x (text ++ more)
+        ∙ sym (ap (grown (read_one limits) more) (first_of_chunk body left x text))
+
+  behind_size_grows : (body : protocol-chunked-ChunkedBody) (size : ℕ) → Grows (read_behind_size body size)
+  behind_size_grows body zero = trailers_grow body
+  behind_size_grows body (suc size) = data_grows body size
+
+  after_size_grows : (body : protocol-chunked-ChunkedBody) (size : Result (ℕ × ℕ) protocol-fault-Fault)
+      → Grows (after_size body size)
+  after_size_grows body (Err fault) = λ _. refl
+  after_size_grows body (Ok (size, extension)) =
+      grows_where (ltb body.extensions_left extension) (λ _. refl)
+        (grows_where (ltb body.body_left size) (λ _. refl) (behind_size_grows (record body {
+            body_left = body.body_left - size;
+            extensions_left = body.extensions_left - extension
+          }) size))
+
+  size_grows : (body : protocol-chunked-ChunkedBody) → Grows (read_size (in_phase body SizeLine))
+  size_grows body =
+      grows_after (λ _. line_of (most_digits + body.extensions_left) Chunk) tt
+        (λ text. line_grows (most_digits + body.extensions_left) Chunk text more) (λ _ _. refl)
+        (λ line _. after_size_grows (in_phase body SizeLine) (size_of line))
+
+  end_grows : (body : protocol-chunked-ChunkedBody) → Grows (read_chunk_end (in_chunk body 0))
+  end_grows body =
+      grows_after (λ _. line_of 0 Chunk) tt (λ text. line_grows 0 Chunk text more) (λ _ _. refl) (λ _ _. size_grows body)
+
+  pub chunk_grows : (body : protocol-chunked-ChunkedBody) (text : List ℕ)
+      → by_one (of_chunks (read_chunked body (text ++ more)))
+        ≡ grown (read_one limits) more (by_one (of_chunks (read_chunked body text)))
+  chunk_grows body = by_phase body.phase refl
+    where
+    as_whole : {phase : protocol-chunked-Phase} → body.phase ≡ phase → Grows (read_chunked (in_phase body phase))
+        → Grows (read_chunked body)
+    as_whole is grows = subst (λ phase. Grows (read_chunked (in_phase body phase))) (sym is) grows
+
+    by_phase : (phase : protocol-chunked-Phase) → body.phase ≡ phase → Grows (read_chunked body)
+    by_phase SizeLine is = as_whole is (size_grows body)
+    by_phase (protocol-chunked-Phase.Data zero) is = as_whole is (end_grows body)
+    by_phase (protocol-chunked-Phase.Data (suc left)) is = as_whole is (data_grows (in_chunk body (suc left)) left)
+    by_phase Trailers is = as_whole is (trailers_grow body)
+
+-- ---- What a body keeps
+
+-- How many bytes of the data may come yet: those of the chunk, and those of all chunks behind it.
+abbrev pub data_left : protocol-chunked-ChunkedBody → ℕ
+data_left body = body.body_left
+    + elim body.phase [ protocol-chunked-Phase.Data left ↦ left | SizeLine ↦ 0 | Trailers ↦ 0 ]
+
+-- The longest line it takes, with the carriage return. Data waits for no other byte.
+abbrev pub chunk_due : protocol-chunked-ChunkedBody → ℕ
+chunk_due body = elim body.phase [
+  | SizeLine ↦ most_digits + body.extensions_left + 1
+  | protocol-chunked-Phase.Data left ↦ elim left [ zero ↦ 1 | suc _ ↦ 0 ]
+  | Trailers ↦ line_due body.trailers
+]
+
+-- The bytes a piece takes at least: its own, and one in any case.
+abbrev pub piece_size : (piece : List ℕ) → ℕ
+piece_size [] = 1
+piece_size (x ∷ piece) = length (x ∷ piece)
+
+abbrev pub part_size : protocol-chunked-ChunkedPart → ℕ
+part_size (protocol-chunked-ChunkedPart.Data piece) = piece_size piece
+part_size (End _) = 1
+
+mod _ (bytes fields : ℕ) where
+  -- A body of which at most `room` bytes may come yet.
+  abbrev pub ChunkFits : (room : ℕ) → protocol-chunked-ChunkedBody → Type 0
+  ChunkFits room body = SectionFits bytes fields body.trailers × (data_left body ≤ room)
+      × (body.extensions_left ≤ most_extensions)
+
+  mod _ (room : ℕ) where
+    -- A piece is not empty, the body stays within the chunk, and what may come yet fits into the room the piece leaves.
+    abbrev pub PartFits : protocol-chunked-ChunkedPart → protocol-chunked-ChunkedBody → Type 0
+    PartFits (protocol-chunked-ChunkedPart.Data piece) next = (1 ≤ length piece) × (length piece ≤ room)
+        × ((left : ℕ) × (next.phase ≡ protocol-chunked-Phase.Data left)) × ChunkFits (room - length piece) next
+    PartFits (End trailers) next = HeadersFit bytes fields trailers
+
+    abbrev pub IsSoundChunk : (Fits : Type 0) (least : protocol-chunked-ChunkedPart → ℕ) (text : List ℕ) → ChunkedRead
+        → Type 0
+    IsSoundChunk Fits least text = Sound Fits least text (ChunkFits room) chunk_due PartFits
+
+    -- The same behind a line, which took a byte at least.
+    abbrev IsSoundBehind : (Fits : Type 0) (text : List ℕ) → ChunkedRead → Type 0
+    IsSoundBehind Fits text = IsSoundChunk Fits (λ part. part_size part - 1) text
+
+    trailers_sound : (body : protocol-chunked-ChunkedBody) (text : List ℕ)
+        → IsSoundChunk (ChunkFits room (in_phase body Trailers)) part_size text
+          (read_trailers (in_phase body Trailers) text)
+    trailers_sound body text =
+        sound_after (λ fits. fits.0) (λ next (_, left, extensions) fits. ((fits, left, extensions), omega))
+          (λ headers next rest. (leaves_all rest, λ (_, fits). fits)) (read_section body.trailers text)
+          (section_sound bytes fields body.trailers text)
+
+    data_sound : (body : protocol-chunked-ChunkedBody) (left : ℕ) (text : List ℕ)
+        → IsSoundChunk (ChunkFits room (in_chunk body (suc left))) part_size text (read_data body (suc left) text)
+    data_sound body left [] = (leaves_all [], λ fits. (fits, omega))
+    data_sound body left (x ∷ text) =
+        let (piece, behind, within) = first_piece left x text in
+        let count = length (take left text) in
+        subst (λ read. IsSoundChunk (ChunkFits room (in_chunk body (suc left))) part_size (x ∷ text)
+            (after_read (in_chunk body)
+              (λ piece left rest. gives (protocol-chunked-ChunkedPart.Data piece) (in_chunk body left) rest) read))
+          (sym piece)
+          ((x ∷ take left text, ap (λ it. x ∷ it) (sym behind), omega),
+            λ (trailers, fits, extensions).
+              (omega, grind (fits, within), (left - count, refl), (trailers, grind (fits, within), extensions)))
+
+    behind_size_sound : {Fits : Type 0} (body : protocol-chunked-ChunkedBody) (size : ℕ) (text : List ℕ)
+        → (Fits → SectionFits bytes fields body.trailers × (body.body_left + size ≤ room)
+          × (body.extensions_left ≤ most_extensions))
+        → IsSoundBehind Fits text (read_behind_size body size text)
+    behind_size_sound body zero text fits =
+        sound_behind (leaves_all text) (λ _. omega) fits (read_trailers (in_phase body Trailers) text)
+          (trailers_sound body text)
+    behind_size_sound body (suc size) text fits =
+        sound_behind (leaves_all text) (λ _. omega) fits (read_data body (suc size) text) (data_sound body size text)
+
+    after_size_sound : {Fits : Type 0} (body : protocol-chunked-ChunkedBody)
+        (size : Result (ℕ × ℕ) protocol-fault-Fault) (rest : List ℕ) → (Fits → ChunkFits room (in_phase body SizeLine))
+        → IsSoundBehind Fits rest (after_size body size rest)
+    after_size_sound body (Err fault) rest _ = leaves_all rest
+    after_size_sound {Fits} body (Ok (size, extension)) rest fits =
+        by_room (ltb body.extensions_left extension) (ltb body.body_left size) refl
+      where
+      smaller : protocol-chunked-ChunkedBody
+      smaller = record body {
+        body_left = body.body_left - size;
+        extensions_left = body.extensions_left - extension
+      }
+
+      by_room : (is_long is_large : Bool) → ltb body.body_left size ≡ is_large → IsSoundBehind Fits rest
+          (cond is_long (refuses Chunk rest) (cond is_large (refuses BodyTooLarge rest) (read_behind_size smaller size rest)))
+      by_room true _ _ = leaves_all rest
+      by_room false true _ = leaves_all rest
+      by_room false false is =
+          behind_size_sound smaller size rest λ it.
+            let (trailers, left, extensions) = fits it in (trailers, grind (left, is), grind (extensions))
+
+    size_sound : (body : protocol-chunked-ChunkedBody) (text : List ℕ)
+        → IsSoundChunk (ChunkFits room (in_phase body SizeLine)) part_size text
+          (read_size (in_phase body SizeLine) text)
+    size_sound body text =
+        sound_after (λ _. tt) (λ _ fits _. (fits, omega))
+          (λ line _ rest. after_size_sound (in_phase body SizeLine) (size_of line) rest (λ (fits, _). fits))
+          (line_of (most_digits + body.extensions_left) Chunk text)
+          (line_sound (most_digits + body.extensions_left) Chunk text)
+
+    end_sound : (body : protocol-chunked-ChunkedBody) (text : List ℕ)
+        → IsSoundChunk (ChunkFits room (in_chunk body 0)) part_size text (read_chunk_end (in_chunk body 0) text)
+    end_sound body text =
+        sound_after (λ _. tt) (λ _ fits _. (fits, omega))
+          (λ _ _ rest.
+            sound_behind (leaves_all rest) (λ _. omega) (λ (fits, _). fits) (read_size (in_phase body SizeLine) rest)
+              (size_sound body rest))
+          (line_of 0 Chunk text) (line_sound 0 Chunk text)
+
+    pub chunk_sound : (body : protocol-chunked-ChunkedBody) (text : List ℕ)
+        → IsSoundChunk (ChunkFits room body) part_size text (read_chunked body text)
+    chunk_sound body text = by_phase body.phase refl
+      where
+      Holds : protocol-chunked-ChunkedBody → Type 0
+      Holds body = IsSoundChunk (ChunkFits room body) part_size text (read_chunked body text)
+
+      as_whole : {phase : protocol-chunked-Phase} → body.phase ≡ phase → Holds (in_phase body phase) → Holds body
+      as_whole is holds = subst (λ phase. Holds (in_phase body phase)) (sym is) holds
+
+      by_phase : (phase : protocol-chunked-Phase) → body.phase ≡ phase → Holds body
+      by_phase SizeLine is = as_whole is (size_sound body text)
+      by_phase (protocol-chunked-Phase.Data zero) is = as_whole is (end_sound body text)
+      by_phase (protocol-chunked-Phase.Data (suc left)) is =
+          as_whole is (data_sound (in_chunk body (suc left)) left text)
+      by_phase Trailers is = as_whole is (trailers_sound body text)

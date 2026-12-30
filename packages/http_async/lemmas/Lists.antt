@@ -1,6 +1,6 @@
 -- What a test of each item says of a list, and what `Vec::retain` leaves of one.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.alloc.specs.Vec use Retains
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
 from Rattle.core.specs.Lemmas.Traits.Listing use place_from
@@ -11,7 +11,7 @@ from Rattle.rattlebell__http_async.specs.Syntax use is_empty
 from RattleLanguage.Options use all, any, find
 from RattleOwnership.References use RefValue
 from native.Bool use eqb
-from native.List use length
+from native.List use get_elem?, length
 from std.Bool use Bool, not, true, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use none, some
@@ -62,6 +62,48 @@ all_ascii test small [] _ _ _ inside _ = absurd (grind only inside)
 all_ascii test small (byte ∷ rest) are zero it _ found = grind only (small byte (grind only are), found)
 all_ascii test small (byte ∷ rest) are (suc i) it inside found =
     all_ascii test small rest (grind only are) i it (grind only inside) (grind only found)
+
+-- ---- The place of the first item that passes a test
+
+pub place_joined : {A : Type 0} (test : A → Bool) (index : ℕ) (front back : List A)
+    → place_from index (front ++ back) test
+      ≡ elim (place_from index front test) [
+        | some place ↦ some place
+        | none ↦ place_from (index + length front) back test
+      ]
+place_joined test index [] back = grind
+place_joined test index (item ∷ front) back = by_bool (test item)
+    (λ passes. grind only passes)
+    (λ fails. grind (fails, place_joined test (index + 1) front back))
+
+pub place_moved : {A : Type 0} (test : A → Bool) (index offset : ℕ) (items : List A)
+    → place_from (index + offset) items test
+      ≡ elim (place_from offset items test) [ some place ↦ some (index + place) | none ↦ none ]
+place_moved test index offset [] = refl
+place_moved test index offset (item ∷ items) = by_bool (test item)
+    (λ passes. grind only passes)
+    (λ fails. grind (fails, place_moved test index (offset + 1) items))
+
+pub place_within : {A : Type 0} (test : A → Bool) (index : ℕ) (items : List A) (place : ℕ)
+    → place_from index items test ≡ some place
+    → (index ≤ place) × (place < index + length items)
+place_within test index [] place is = absurd (grind only is)
+place_within test index (item ∷ items) place is = by_bool (test item)
+    (λ passes. grind (is, passes))
+    (λ fails.
+      let (from, before) = place_within test (index + 1) items place (grind only (is, fails)) in
+      (omega only from, grind (before)))
+
+pub place_passes : {A : Type 0} (test : A → Bool) (index : ℕ) (items : List A) (place : ℕ)
+    → place_from index items test ≡ some place
+    → (item : A) × (get_elem? items (place - index) ≡ some item) × (test item ≡ true)
+place_passes test index [] place is = absurd (grind only is)
+place_passes test index (item ∷ items) place is = by_bool (test item)
+    (λ passes. (item, grind (is, passes), passes))
+    (λ fails.
+      let behind : place_from (index + 1) items test ≡ some place = grind only (is, fails) in
+      let (found, at, passes) = place_passes test (index + 1) items place behind in
+      (found, grind (at, (place_within test (index + 1) items place behind).0), passes))
 
 -- ---- What a test of each item says of the items a function makes of them
 

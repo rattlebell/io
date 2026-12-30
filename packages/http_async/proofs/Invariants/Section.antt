@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Section ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rattlebell__http_async.crate.given use protocol-section-impl-Section-read-given
+from Rattle.rattlebell__http_async.specs.Lines use read_section, unread
+from native.List use length
+from std.Path use ◌≡◌
+
+-- What is still to be read comes to what the whole text comes to.
+abbrev pub protocol-section-impl-Section-read {𝓁} : protocol-section-impl-Section-read-given {𝓁, _}
+protocol-section-impl-Section-read = record {
+  loop-buffer = λ now.
+      read_section now.self.old (unread now.buffer.old)
+      ≡ read_section now.self-initial.old (unread now.buffer-initial.old);
+  loop-buffer-measure = λ now. length (unread now.buffer);
+}

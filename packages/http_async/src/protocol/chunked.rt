@@ -21,10 +21,12 @@ const EXTENSIONS_MAX: usize = 16 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct ChunkedBody {
     phase: Phase,
-    /// The bytes of data the sizes so far promise.
-    length: u64,
-    /// The bytes of extensions so far.
-    extensions: usize,
+    /// The bytes of data that the sizes to come may still promise.
+    body_left: u64,
+    /// The bytes of extensions that may still come.
+    extensions_left: usize,
+    trailers: Section,
+    ghost is_bounded: { extensions_left ≤ 16384 },
 }
 
 /// The part of the body that comes next.
@@ -33,13 +35,11 @@ enum Phase {
     SizeLine,
     /// So many bytes of the chunk are left, and the line break behind them.
     Data(u64),
-    Trailers(Section),
+    Trailers,
 }
 
 /// What a chunked body brings next.
 pub(super) enum ChunkedPart {
-    /// The bytes so far end in the middle.
-    NeedMore,
     /// The next bytes, at least one.
     Data(Vec<u8>),
     /// The end, with the trailers.
@@ -47,38 +47,52 @@ pub(super) enum ChunkedPart {
 }
 
 impl ChunkedBody {
-    pub(super) fn new() -> ChunkedBody {
-        ChunkedBody { phase: Phase::SizeLine, length: 0, extensions: 0 }
+    #[total]
+    pub(super) fn new(limits: &Limits) -> ChunkedBody
+        ensures { result ≡ specs.chunked.new_chunked limits.now.body limits.now.headers limits.now.header_count }
+    {
+        ChunkedBody {
+            phase: Phase::SizeLine,
+            body_left: limits.body,
+            extensions_left: EXTENSIONS_MAX,
+            trailers: Section::new(limits),
+        }
     }
 
-    pub(super) fn read(&mut self, buffer: &mut Buffer, limits: &Limits) -> Result<ChunkedPart, Fault> {
+    /// Reads what is there, and gives the next part, or `None` where the bytes so far end in the middle.
+    #[total]
+    pub(super) fn read(&mut self, buffer: &mut Buffer) -> Result<Option<ChunkedPart>, Fault>
+        ensures {
+            specs.lines.as_read result self.new (specs.lines.unread buffer.new)
+              ≡ specs.chunked.read_chunked self.old (specs.lines.unread buffer.old)
+        }
+    {
         loop {
             match &mut self.phase {
                 Phase::SizeLine => {
-                    let most = SIZE_DIGITS_MAX + EXTENSIONS_MAX - self.extensions;
-                    let Some(line) = buffer.take_line(most, Fault::Chunk)? else {
-                        return Ok(ChunkedPart::NeedMore);
+                    let Some(line) = buffer.take_line(SIZE_DIGITS_MAX + self.extensions_left, Fault::Chunk)? else {
+                        return Ok(None);
                     };
                     let (size, extension) = parse_size_line(line)?;
-                    self.extensions += extension;
-                    if self.extensions > EXTENSIONS_MAX {
+                    if extension > self.extensions_left {
                         return Err(Fault::Chunk);
                     }
-                    let length = self.length.checked_add(size).filter(|length| *length <= limits.body);
-                    self.length = length.ok_or(Fault::BodyTooLarge)?;
-                    self.phase = if size == 0 { Phase::Trailers(Section::new()) } else { Phase::Data(size) };
+                    if size > self.body_left {
+                        return Err(Fault::BodyTooLarge);
+                    }
+                    self.extensions_left -= extension;
+                    self.body_left -= size;
+                    self.phase = if size == 0 { Phase::Trailers } else { Phase::Data(size) };
                 }
                 Phase::Data(0) => {
                     if buffer.take_line(0, Fault::Chunk)?.is_none() {
-                        return Ok(ChunkedPart::NeedMore);
+                        return Ok(None);
                     }
                     self.phase = Phase::SizeLine;
                 }
-                Phase::Data(left) => {
-                    return Ok(buffer.take_data(left).map_or(ChunkedPart::NeedMore, ChunkedPart::Data));
-                }
-                Phase::Trailers(section) => {
-                    return Ok(section.read(buffer, limits)?.map_or(ChunkedPart::NeedMore, ChunkedPart::End));
+                Phase::Data(left) => return Ok(buffer.take_data(left).map(|data| ChunkedPart::Data(data))),
+                Phase::Trailers => {
+                    return Ok(self.trailers.read(buffer)?.map(|trailers| ChunkedPart::End(trailers)));
                 }
             }
         }
@@ -86,17 +100,27 @@ impl ChunkedBody {
 }
 
 /// The size of a chunk, and the count of bytes behind its digits, which have to be an extension or none.
-fn parse_size_line(line: &[u8]) -> Result<(u64, usize), Fault> {
+#[total]
+fn parse_size_line(line: &[u8]) -> Result<(u64, usize), Fault>
+    ensures { result ≡ specs.chunked.size_of line.now }
+{
     let digit_count = line.iter().position(|byte| !byte.is_ascii_hexdigit()).unwrap_or(line.len());
     let (digits, extension) = line.split_at(digit_count);
     if digit_count > SIZE_DIGITS_MAX {
         return Err(Fault::Chunk);
     }
     let size = parse_number(digits, 16).ok_or(Fault::Chunk)?;
-    // The quoted value of an extension holds the bytes a header value does: no control byte but a tab.
-    let is_extension = trimmed(extension).starts_with(b";") && find_value_fault(extension).is_none();
-    if !extension.is_empty() && !is_extension {
+    if !extension.is_empty() && !is_extension(extension) {
         return Err(Fault::Chunk);
     }
     Ok((size, extension.len()))
+}
+
+/// Whether the bytes begin an extension. Its quoted value holds the bytes a header value does: no control byte but a
+/// tab.
+#[total]
+fn is_extension(text: &[u8]) -> bool
+    ensures { result ≡ specs.chunked.is_extension text.now }
+{
+    matches!(trimmed(text), [b';', ..]) && find_value_fault(text).is_none()
 }
