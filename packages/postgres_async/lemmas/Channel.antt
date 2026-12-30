@@ -5,12 +5,12 @@
 from Prim.Native.Nat use ℕ
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
 from Rattle.rattlebell__postgres_async.specs.Channel use
-    begins_with_quote, behind_quote, doubled, identifier, quote, quoted, up_to_quote, with_first
+    begins_with_quote, doubled, identifier, quote, quoted, up_to_quote
 from native.Bool use eqb
-from std.Bool use false, true
+from std.Bool use false
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Option use some
-from std.Path use ap, ◌∙◌, ◌≡◌
+from std.Path use ◌≡◌
 
 ends_there : (rest : List ℕ) → begins_with_quote rest ≡ false → up_to_quote (quote ∷ rest) ≡ some ([], rest)
 ends_there [] _ = grind
