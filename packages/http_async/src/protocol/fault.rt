@@ -46,7 +46,10 @@ pub enum Fault {
 
 impl Fault {
     /// The status of the response for the fault.
-    pub fn status(&self) -> Status {
+    #[total]
+    pub fn status(&self) -> Status
+        ensures { result.code ≡ specs.refusal_code self.now }
+    {
         match self {
             Fault::RequestLine
             | Fault::Target

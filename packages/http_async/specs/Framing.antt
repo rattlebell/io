@@ -8,11 +8,12 @@ from Rattle.core.specs.Traits.Iterator.Drained use kept
 from Rattle.rattlebell__http_async.specs.Message use values_of
 from Rattle.rattlebell__http_async.specs.Syntax use has_item, is_empty, list_items, number, same_name
 from Rattle.rattlebell__http_async.types use
-    BodyTooLarge, Chunked, ContentLength, Expectation, Http10, Http11, LengthBesideCoding, Sized, TransferCoding,
+    BareLineFeed, BodyTooLarge, Chunk, Chunked, ContentLength, Expectation, HeaderLine, HeadersTooLarge, Host, Http10,
+    Http11, LengthBesideCoding, RequestLine, RequestLineTooLong, Sized, SlowHead, TransferCoding, Tunnel,
     UnknownTransferCoding, message-headers-Headers, message-request-Request, message-request-Version,
     protocol-fault-Fault, protocol-framing-BodyLength, protocol-framing-Head
 from RattleGenerated.Prelude use Err, Ok, Result, ⊤
-from RattleLanguage.Options use all
+from RattleLanguage.Options use any
 from native.Bool use eqb, leb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌∷◌
@@ -35,13 +36,17 @@ is_http11 Http10 = false
 abbrev pub is_chunked : (coding : List ℕ) → Bool
 is_chunked coding = same_name coding (bytes "chunked")
 
--- `chunked` ends the list and stands in it once, else nobody knows where the body ends. A list with an empty item is
--- doubtful, since two readers may take it two ways. Another coding before the last is one the server does not know.
+-- Before the last coding. Two readers may take a list with an empty item two ways.
+abbrev pub is_doubtful : (coding : List ℕ) → Bool
+is_doubtful coding = is_empty coding || is_chunked coding
+
+-- `chunked` ends the list and stands in it once, else nobody knows where the body ends. Another coding before the last
+-- is one the server does not know.
 abbrev pub codings_checked : (codings : List (List ℕ)) → Result ⊤ protocol-fault-Fault
 codings_checked [] = Err TransferCoding
 codings_checked (coding ∷ []) = cond (is_chunked coding) (Ok tt) (Err TransferCoding)
 codings_checked (coding ∷ next ∷ rest) =
-    cond (is_empty coding || is_chunked coding) (Err TransferCoding) (elim (codings_checked (next ∷ rest)) [
+    cond (is_doubtful coding) (Err TransferCoding) (elim (codings_checked (next ∷ rest)) [
       | Ok _ ↦ Err UnknownTransferCoding
       | Err fault ↦ Err fault
     ])
@@ -72,11 +77,14 @@ has_body Chunked = true
 
 -- ---- The connection
 
+abbrev pub is_unknown_expectation : (item : List ℕ) → Bool
+is_unknown_expectation item = not (same_name item (bytes "100-continue"))
+
 -- Whether the client waits for a `100 Continue`. The server knows no other expectation.
 abbrev pub expectation : message-headers-Headers → Result Bool protocol-fault-Fault
 expectation headers =
     let asked = items_of headers (bytes "expect") in
-    cond (all (λ item. same_name item (bytes "100-continue")) asked) (Ok (not (is_empty asked))) (Err Expectation)
+    cond (any is_unknown_expectation asked) (Err Expectation) (Ok (not (is_empty asked)))
 
 abbrev pub connection_says : message-headers-Headers → (option : List ℕ) → Bool
 connection_says headers option = has_item (items_of headers (bytes "connection")) option
@@ -104,3 +112,24 @@ head_of most request =
           })
       ]
     ]
+
+-- ---- The status of a refusal, RFC 9110, sections 15.5 and 15.6, and RFC 6585, section 5
+
+abbrev pub refusal_code : protocol-fault-Fault → ℕ
+refusal_code RequestLine = 400
+refusal_code protocol-fault-Fault.Target = 400
+refusal_code Host = 400
+refusal_code BareLineFeed = 400
+refusal_code HeaderLine = 400
+refusal_code ContentLength = 400
+refusal_code LengthBesideCoding = 400
+refusal_code TransferCoding = 400
+refusal_code Chunk = 400
+refusal_code SlowHead = 408
+refusal_code BodyTooLarge = 413
+refusal_code RequestLineTooLong = 414
+refusal_code Expectation = 417
+refusal_code HeadersTooLarge = 431
+refusal_code Tunnel = 501
+refusal_code UnknownTransferCoding = 501
+refusal_code protocol-fault-Fault.Version = 505

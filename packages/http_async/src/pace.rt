@@ -65,7 +65,7 @@ impl Pace {
     pub fn left_in_flight(&self, bytes: usize) -> Duration
         ensures {
             let pace = specs.pace_of self.now in
-            specs.nanos result ≡ min (pace.left + specs.flight_time pace bytes) specs.longest_time
+            specs.nanos result ≡ min (pace.left + specs.flight_time pace.slowest bytes) specs.longest_time
         }
     {
         self.left.saturating_add(self.decide_flight_time(bytes))
@@ -89,8 +89,8 @@ impl Pace {
         self.left = self.earn_back(self.left.saturating_sub(waited), earned.saturating_sub(overdue));
     }
 
-    /// What `earned` makes of a `rest` of the grace. It counts down what is missing from the grace, since the sum may be
-    /// longer than any `Duration`.
+    /// What `earned` makes of a `rest` of the grace. It counts down what is missing from the grace. A saturating sum gives
+    /// the same, but only because no `Duration` is longer than `Duration::MAX`, which no contract of `std` states.
     #[total]
     fn earn_back(&self, rest: Duration, earned: Duration) -> Duration
         ensures { specs.nanos result ≡ min (specs.nanos rest + specs.nanos earned) (specs.nanos self.now.grace) }
@@ -101,7 +101,7 @@ impl Pace {
 
     #[total]
     fn decide_flight_time(&self, bytes: usize) -> Duration
-        ensures { specs.nanos result ≡ specs.flight_time (specs.pace_of self.now) bytes }
+        ensures { specs.nanos result ≡ specs.flight_time self.now.slowest bytes }
     {
         Duration::from_secs(bytes as u64) / decide_portion_rate(self.slowest)
     }

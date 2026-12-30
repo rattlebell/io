@@ -2,60 +2,49 @@ from RattleGenerated.Prelude use ThisTarget
 mod Lines ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
-from Rattle.core.specs.Lemmas.Traits.Listing use items, places
-from Rattle.core.specs.Traits.Iterator use Lifted, Maps, YieldsFirstBy
-from Rattle.rattlebell__http_async.contracts use message-headers-impl-Headers-iter-closure-1-FnMut-members
+from Rattle.core.specs.Lemmas.Traits.Listing use items, place_from, places
 use Rattle.rattlebell__http_async.crate.needs as needs
-from Rattle.rattlebell__http_async.specs.Lemmas.Lines use colon_found, pairs_given, pairs_sent, token_is_text
-from Rattle.rattlebell__http_async.specs.Lines use header_line, header_lines, is_framing_name
-from Rattle.rattlebell__http_async.specs.Syntax use token_fault
-from native.Bool use eqb
+from Rattle.rattlebell__http_async.specs.Lemmas.Lines use token_is_text
+from Rattle.rattlebell__http_async.specs.Lines use header_line, header_lines, is_colon, is_framing_name, sent_pairs
+from Rattle.rattlebell__http_async.specs.Message use pairs_shown
 from std.List use [], append-nil, append_assoc, ◌++◌, ◌∷◌
-from std.Path use ap, subst, sym, ◌∙◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
 
 -- ---- Writing
 
 pub protocol-encoder-write_headers-loop-name-init {𝓁} : needs.protocol-encoder-write_headers-loop-name-init-goal {𝓁}
 protocol-encoder-write_headers-loop-name-init known items drains =
-    ap (λ pairs. known.args.bytes.old ++ header_lines (pairs_sent pairs)) (known.iter.ensures.gives items drains)
+    ap (λ pairs. known.args.bytes.old ++ header_lines (sent_pairs pairs)) (known.iter.ensures.gives items drains)
 
 pub protocol-encoder-write_headers-loop-name-preserved {𝓁} :
     needs.protocol-encoder-write_headers-loop-name-preserved-goal {𝓁}
 protocol-encoder-write_headers-loop-name-preserved known items drains =
     let item = known.in-Some.field-0 in
     let line = header_line item.0.now item.1.now in
-    let later = header_lines (pairs_sent (pairs_given items)) in
-    let step = subst (λ found. Maps (Lifted (YieldsFirstBy (λ item. item.now)))
-      (message-headers-impl-Headers-iter-closure-1-FnMut-members {𝓁}).post known.loop-name.name-iterator found
-        known.borrow-next.new) known.in-Some.is known.next.ensures.value in
+    let later = header_lines (sent_pairs (pairs_shown items)) in
+    let step = rw known.in-Some.is at known.next.ensures.value in
     let all = known.loop-name.invariant (item ∷ items) (known.borrow-next.new, step, drains) in
     let joined = append_assoc known.loop-name.bytes line later in
     by_bool (is_framing_name item.0.now) (λ own. grind (own, all)) (λ other. grind (other, all, joined))
 
 pub protocol-encoder-write_headers-returns {𝓁} : needs.protocol-encoder-write_headers-returns-goal {𝓁}
 protocol-encoder-write_headers-returns known =
-    let step = subst (λ found. Maps (Lifted (YieldsFirstBy (λ item. item.now)))
-      (message-headers-impl-Headers-iter-closure-1-FnMut-members {𝓁}).post known.loop-name.name-iterator found
-        known.borrow-next.new) known.in-None.is known.next.ensures.value in
+    let step = rw known.in-None.is at known.next.ensures.value in
     known.end-bytes ∙ sym (append-nil known.loop-name.bytes) ∙ known.loop-name.invariant [] (known.borrow-next.new, step)
 
 -- ---- Reading
 
+colon_found {𝓁} : (known : needs.protocol-section-append_line-known-2 {𝓁})
+    → known.position.result ≡ place_from 0 known.args.line.now is_colon
+colon_found known =
+    places {test = is_colon} known.position.ensures.value (items known.iter.ensures.value) (grind) ∙ grind
+
 pub protocol-section-append_line-returns-in_err-colon {𝓁} : needs.protocol-section-append_line-returns-in_err-colon-goal {𝓁}
-protocol-section-append_line-returns-in_err-colon known =
-    let found = places {test = λ byte. eqb byte 0x3a} known.position.ensures.value (items known.iter.ensures.value) (grind) in
-    let cut = colon_found known.args.line.now known.position.result found in
-    grind (cut)
+protocol-section-append_line-returns-in_err-colon known = grind (colon_found known.before.before)
 
 pub protocol-section-append_line-returns-in_err-name {𝓁} : needs.protocol-section-append_line-returns-in_err-name-goal {𝓁}
 protocol-section-append_line-returns-in_err-name known =
-    let found = places {test = λ byte. eqb byte 0x3a} known.position.ensures.value (items known.iter.ensures.value) (grind) in
-    let cut = colon_found known.args.line.now known.position.result found in
-    let text = token_is_text known.checked_subslice.result.now in
-    grind (cut, text)
+    grind (colon_found known.before.before.before, token_is_text known.checked_subslice.result.now)
 
 pub protocol-section-append_line-returns {𝓁} : needs.protocol-section-append_line-returns-goal {𝓁}
-protocol-section-append_line-returns known =
-    let found = places {test = λ byte. eqb byte 0x3a} known.position.ensures.value (items known.iter.ensures.value) (grind) in
-    let cut = colon_found known.args.line.now known.position.result found in
-    grind (cut)
+protocol-section-append_line-returns known = grind (colon_found known.before.before.before.before)

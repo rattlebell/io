@@ -1,28 +1,25 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Framing ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Prim.Native.Nat use ℕ, ◌+◌
 from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out
 from Rattle.core.specs.Lemmas.Traits.Listing use all_pass, any_passes, items, reaches_after
-from Rattle.core.specs.Text.Str use is_utf8
 use Rattle.rattlebell__http_async.crate.needs as needs
 from Rattle.rattlebell__http_async.crate.closures use protocol-framing-split_list-closure-1-FnMut-call_mut-post
-from Rattle.rattlebell__http_async.specs.Framing use is_chunked, items_among
+from Rattle.rattlebell__http_async.specs.Framing use is_doubtful, is_unknown_expectation
 from Rattle.rattlebell__http_async.specs.Lemmas.Framing use codings_end
-from Rattle.rattlebell__http_async.specs.Lemmas.Lists use
-    all_joined, any_fails, any_mapped, kept_mapped, mapped_empty, retained_by
+from Rattle.rattlebell__http_async.specs.Lemmas.Lists use all_joined, any_mapped, kept_mapped, mapped_empty, retained_by
 from Rattle.rattlebell__http_async.specs.Lemmas.Text use
-    cut_at_comma, digits_are_text, has_no_comma, is_digit, no_number, number_parsed, one_piece, piece_before
-from Rattle.rattlebell__http_async.specs.Syntax use is_empty, list_items, same_name, shown, trimmed
+    cut_at_comma, digits_are_text, has_no_comma, no_number, number_parsed, one_piece, piece_before
+from Rattle.rattlebell__http_async.specs.Syntax use is_digit, is_empty, list_items, same_name, shown, trimmed
 from RattleGenerated.Prelude use ⊤
-from RattleLanguage.Options use any
+from RattleLanguage.Options use all, any
 from RattleOwnership.References use RefValue
-from native.List use drop, length, lengths, take
-from std.Bool use Bool, not, true, ◌||◌
+from native.List use drop, lengths
+from std.Bool use not, true
 from std.List use List, [], append-nil, append_assoc, map, map-append, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
-from text.TextBytes use bytes
 
 -- ---- A number
 
@@ -32,23 +29,24 @@ protocol-number-parse_number-all-requires-is_digit-allowed known state item reac
     let reaches = reaches_after (λ _. ⊤) reached (items known.iter.ensures.value) (grind) in
     grind (reaches.0)
 
+digits_checked {𝓁} : (known : needs.protocol-number-parse_number-known-2 {𝓁})
+    → known.all.result ≡ all (is_digit known.args.radix) known.args.text.now
+digits_checked known =
+    all_pass {test = is_digit known.args.radix} known.all.ensures.value (items known.iter.ensures.value) (grind) ∙ grind
+
 pub protocol-number-parse_number-returns-then-not-all {𝓁} : needs.protocol-number-parse_number-returns-then-not-all-goal {𝓁}
 protocol-number-parse_number-returns-then-not-all known =
-    let radix = known.args.radix in
-    let each = all_pass {test = is_digit radix} known.all.ensures.value (items known.iter.ensures.value) (grind) in
-    sym (no_number radix known.args.text.now (sym each ∙ known.if-not-all.is))
+    sym (no_number known.args.radix known.args.text.now (sym (digits_checked known.before) ∙ known.if-not-all.is))
 
 pub protocol-number-parse_number-returns-in_err-ok {𝓁} : needs.protocol-number-parse_number-returns-in_err-ok-goal {𝓁}
 protocol-number-parse_number-returns-in_err-ok known =
-    let radix = known.args.radix in
-    let each = all_pass {test = is_digit radix} known.all.ensures.value (items known.iter.ensures.value) (grind) in
-    let text = digits_are_text radix known.requires known.args.text.now (sym each ∙ known.if-not-all.is) in
-    absurd (grind (text))
+    let digits = sym (digits_checked known.before.before.before) ∙ known.if-not-all.is in
+    absurd (grind (digits_are_text known.args.radix known.requires known.args.text.now digits))
 
 pub protocol-number-parse_number-returns {𝓁} : needs.protocol-number-parse_number-returns-goal {𝓁}
 protocol-number-parse_number-returns known =
     let radix = known.args.radix in
-    let each = all_pass {test = is_digit radix} known.all.ensures.value (items known.iter.ensures.value) (grind) in
+    let each = digits_checked known.before.before.before in
     let heard = known.in_ok-ok.field-0.now in
     let same : heard ≡ known.args.text.now = grind in
     let parsed =
@@ -117,51 +115,36 @@ protocol-framing-read_offers-loop-offer-preserved known =
 
 -- ---- The codings and the expectation
 
-abbrev is_doubtful : RefValue (List ℕ) → Bool
-is_doubtful coding = is_empty coding.now || is_chunked coding.now
-
 pub protocol-framing-validate_transfer_codings-returns-then-any {𝓁} :
     needs.protocol-framing-validate_transfer_codings-returns-then-any-goal {𝓁}
 protocol-framing-validate_transfer_codings-returns-then-any known =
-    let others = known.middle-others.result.now in
-    let last = known.element-value.value in
-    let parts : known.as_slice-others.result.now ≡ others ++ [ last ] =
-      grind only (known.middle-others.ensures.rest, known.element-value.starts) in
-    let checked = codings_end others last in
+    let checked = codings_end known.middle-others.ensures.rest known.element-value.starts in
     elim known.after-if-not-is_chunked-2.branch [
-      | inl way ↦ grind (parts, checked)
+      | inl way ↦ grind (checked)
       | inr way ↦
-          let each = any_passes {test = is_doubtful} way.any.ensures.value (items way.iter.ensures.value) (grind) in
-          grind (parts, checked, each)
+          let each = any_passes {test = λ coding. is_doubtful coding.now} way.any.ensures.value
+            (items way.iter.ensures.value) (grind) in
+          grind (checked, each)
     ]
 
 pub protocol-framing-validate_transfer_codings-returns-then-not-is_empty {𝓁} :
     needs.protocol-framing-validate_transfer_codings-returns-then-not-is_empty-goal {𝓁}
 protocol-framing-validate_transfer_codings-returns-then-not-is_empty known =
-    let others = known.middle-others.result.now in
-    let last = known.element-value.value in
-    let parts : known.as_slice-others.result.now ≡ others ++ [ last ] =
-      grind only (known.middle-others.ensures.rest, known.element-value.starts) in
-    let checked = codings_end others last in
-    let each = any_passes {test = is_doubtful} known.any.ensures.value (items known.iter.ensures.value) (grind) in
-    grind (parts, checked, each)
+    let each = any_passes {test = λ coding. is_doubtful coding.now} known.any.ensures.value
+      (items known.iter.ensures.value) (grind) in
+    grind (codings_end known.middle-others.ensures.rest known.element-value.starts, each)
 
-abbrev is_known : List ℕ → Bool
-is_known item = same_name item (bytes "100-continue")
+unknown_asked {𝓁} : (known : needs.protocol-framing-read_expectation-known-4 {𝓁})
+    → known.any.result ≡ any is_unknown_expectation (shown known.deref.result.now)
+unknown_asked known =
+    any_passes {test = λ item. is_unknown_expectation item.now} known.any.ensures.value (items known.iter.ensures.value)
+        (grind)
+      ∙ any_mapped (λ item. item.now) is_unknown_expectation known.deref.result.now
 
 pub protocol-framing-read_expectation-returns-then-any {𝓁} :
     needs.protocol-framing-read_expectation-returns-then-any-goal {𝓁}
-protocol-framing-read_expectation-returns-then-any known =
-    let asked = known.deref.result.now in
-    let each =
-      any_passes {test = λ item. not (is_known item.now)} known.any.ensures.value (items known.iter.ensures.value) (grind)
-        ∙ any_mapped (λ item. item.now) (λ item. not (is_known item)) asked ∙ any_fails is_known (shown asked) in
-    grind (each)
+protocol-framing-read_expectation-returns-then-any known = grind (unknown_asked known.before)
 
 pub protocol-framing-read_expectation-returns {𝓁} : needs.protocol-framing-read_expectation-returns-goal {𝓁}
 protocol-framing-read_expectation-returns known =
-    let asked = known.deref.result.now in
-    let each =
-      any_passes {test = λ item. not (is_known item.now)} known.any.ensures.value (items known.iter.ensures.value) (grind)
-        ∙ any_mapped (λ item. item.now) (λ item. not (is_known item)) asked ∙ any_fails is_known (shown asked) in
-    grind (each, mapped_empty (λ (item : RefValue (List ℕ)). item.now) asked)
+    grind (unknown_asked known.before.before, mapped_empty (λ (item : RefValue (List ℕ)). item.now) known.deref.result.now)

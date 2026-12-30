@@ -3,19 +3,21 @@
 from Prim.Native.Nat use ℕ
 from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
 from Rattle.core.specs.Text.Str use in_lowercase
-from Rattle.rattlebell__http_async.specs.Lemmas.Lists use all_lowered, all_where_none_fails, found_passes, weaker_test
+from Rattle.rattlebell__http_async.specs.Lemmas.Lists use
+    all_joined, all_lowered, all_where_none_fails, found_passes, weaker_test
 from Rattle.rattlebell__http_async.specs.Lemmas.Text use all_trimmed, lowered_once, same_text, trimmed_once
 from Rattle.rattlebell__http_async.specs.Message use
     AreFields, has_text, is_field, is_name, is_value, method_of, method_text, named_methods, pairs_of, read_field
 from Rattle.rattlebell__http_async.specs.Syntax use
     is_break, is_token_byte, is_unbroken, is_value_byte, token_fault, trimmed, value_fault
-from Rattle.rattlebell__http_async.types use message-headers-Field, message-headers-Headers, message-method-Method
-from RattleGenerated.Prelude use Ok
+from Rattle.rattlebell__http_async.types use
+    message-error-MessageError, message-headers-Field, message-headers-Headers, message-method-Method
+from RattleGenerated.Prelude use Ok, Result
 from RattleLanguage.Options use all, find
 from std.Bool use not, true, ◌&&◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
-from std.Path use refl, ◌≡◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
 
 token_lowered : (text : List ℕ) → token_fault text ≡ none → is_name (in_lowercase text) ≡ true
 token_lowered [] none_fails = absurd (grind only none_fails)
@@ -29,7 +31,7 @@ value_trimmed text none_fails =
     let are = all_trimmed is_value_byte text (all_where_none_fails is_value_byte 0 text none_fails) in
     grind only (are, trimmed_once text, same_text (trimmed text))
 
-pub read_is_field : (name value : List ℕ) (field : message-headers-Field) → read_field name value ≡ Ok field
+read_is_field : (name value : List ℕ) (field : message-headers-Field) → read_field name value ≡ Ok field
     → is_field field ≡ true
 read_is_field name value field is = by_faults (token_fault name) (value_fault value) refl refl
   where
@@ -39,6 +41,13 @@ read_is_field name value field is = by_faults (token_fault name) (value_fault va
   by_faults none (some offset) name_is value_is = absurd (grind only (is, name_is, value_is))
   by_faults none none name_is value_is =
       grind only (is, name_is, value_is, token_lowered name name_is, value_trimmed value value_is)
+
+-- Fields stay what they are with one more behind them that was read.
+pub fields_grow : (name value : List ℕ) {old new : List message-headers-Field} {field : message-headers-Field}
+    {read : Result message-headers-Field message-error-MessageError}
+    → AreFields old → read ≡ read_field name value → read ≡ Ok field → new ≡ old ++ [ field ] → AreFields new
+fields_grow name value {old = old} {field = field} are reads is grown =
+    grind only (all_joined is_field old [ field ], are, read_is_field name value field (sym reads ∙ is), grown)
 
 token_unbroken : (name : List ℕ) → is_name name ≡ true → is_unbroken name ≡ true
 token_unbroken [] _ = refl

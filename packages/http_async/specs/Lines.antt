@@ -1,15 +1,17 @@
 -- The line of a header, RFC 9112, section 5: how a sender writes it, and how a receiver reads it.
 
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.core.specs.Lemmas.Traits.Listing use place_from
 from Rattle.core.specs.Sequences.Slice.Nested use flattened
 from Rattle.core.specs.Traits.Cmp use text_eq
 from Rattle.core.specs.Traits.Iterator.Drained use kept
-from Rattle.rattlebell__http_async.specs.Message use appended, pairs_of
+from Rattle.rattlebell__http_async.specs.Message use appended
 from Rattle.rattlebell__http_async.types use HeaderLine, message-headers-Headers, protocol-fault-Fault
 from RattleGenerated.Prelude use Err, Ok, Result
 from RattleLanguage.Options use any
 from native.Bool use eqb
-from std.Bool use Bool, cond, not
+from native.List use drop, take
+from std.Bool use Bool, not
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
@@ -33,19 +35,20 @@ header_lines pairs = flattened (map (λ pair. header_line pair.0 pair.1) pairs)
 abbrev pub is_framing_name : List ℕ → Bool
 is_framing_name name = any (text_eq name) [ bytes "content-length", bytes "transfer-encoding", bytes "connection" ]
 
-abbrev pub sent_pairs : message-headers-Headers → List (List ℕ × List ℕ)
-sent_pairs headers = kept (λ pair. not (is_framing_name pair.0)) (pairs_of headers)
+abbrev pub sent_pairs : (pairs : List (List ℕ × List ℕ)) → List (List ℕ × List ℕ)
+sent_pairs pairs = kept (λ pair. not (is_framing_name pair.0)) pairs
 
 -- ---- What a receiver reads
 
+abbrev pub is_colon : ℕ → Bool
+is_colon byte = eqb byte 0x3a
+
 -- What stands before the first colon, and what stands behind it.
 abbrev pub at_colon : List ℕ → Option (List ℕ × List ℕ)
-at_colon [] = none
-at_colon (x ∷ rest) =
-    cond (eqb x 0x3a) (some ([], rest)) (elim (at_colon rest) [
-      | none ↦ none
-      | some (name, value) ↦ some (x ∷ name, value)
-    ])
+at_colon line = elim (place_from 0 line is_colon) [
+  | none ↦ none
+  | some place ↦ some (take place line, drop (place + 1) line)
+]
 
 -- The headers with that of the line behind them. A name takes no blank, so neither a folded line nor a blank before the
 -- colon is one.
