@@ -3,6 +3,7 @@
 //! Which addresses belong to the public internet, by the registries of special-purpose addresses of IANA.
 //! `Reach::Public` holds a client to them.
 
+use std::lang::rust::native::PartialEq;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use rattlebell__url::Host;
@@ -13,7 +14,10 @@ use rattlebell__url::Host;
 /// An IPv6 address that carries an IPv4 address, such as `::ffff:10.0.0.1` or one behind the translator of
 /// `64:ff9b::/96`, is judged by the latter. It says nothing about whose machine an address belongs to, so the public
 /// address of the own machine counts as public here.
-pub fn is_public(address: IpAddr) -> bool {
+#[total]
+pub fn is_public(address: IpAddr) -> bool
+    ensures { result ≡ specs.address.is_public address }
+{
     match address {
         IpAddr::V4(address) => is_public_v4(address),
         IpAddr::V6(address) => match carried_v4(address) {
@@ -25,7 +29,10 @@ pub fn is_public(address: IpAddr) -> bool {
 
 /// Whether a request to `host` may be public. A name other than `localhost` may be, since only its lookup tells where
 /// it leads.
-pub(crate) fn is_public_host(host: &Host) -> bool {
+#[total]
+pub(crate) fn is_public_host(host: &Host) -> bool
+    ensures { result ≡ specs.address.is_public_host host.now }
+{
     match host {
         Host::Ipv4(address) => is_public(IpAddr::V4(*address)),
         Host::Ipv6(address) => is_public(IpAddr::V6(*address)),
@@ -35,12 +42,18 @@ pub(crate) fn is_public_host(host: &Host) -> bool {
 }
 
 /// Whether `name` is `localhost` or a name below it, which RFC 6761 keeps for the own machine.
-fn is_localhost(name: &str) -> bool {
+#[total]
+fn is_localhost(name: &str) -> bool
+    ensures { result ≡ specs.address.is_localhost name.now }
+{
     let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
-    name == "localhost" || name.ends_with(".localhost")
+    name.as_str().eq("localhost") || name.ends_with(".localhost")
 }
 
-fn is_public_v4(address: Ipv4Addr) -> bool {
+#[total]
+fn is_public_v4(address: Ipv4Addr) -> bool
+    ensures { result ≡ specs.address.is_public_v4 address }
+{
     !matches!(
         address.octets(),
         // The own network, private use, shared by the customers of a carrier, and loopback.
@@ -64,25 +77,31 @@ fn is_public_v4(address: Ipv4Addr) -> bool {
 }
 
 /// The only block of IPv6 for the public is `2000::/3`, and some blocks in it are not.
-fn is_public_v6(address: Ipv6Addr) -> bool {
-    match address.segments() {
-        // Protocol assignments, Teredo among them, which carries an IPv4 address.
-        [0x2001, 0..=0x01ff, ..] => false,
-        // Documents.
-        [0x2001, 0x0db8, ..] => false,
-        [0x3fff, 0..=0x0fff, ..] => false,
-        // 6to4, which carries an IPv4 address.
-        [0x2002, ..] => false,
-        [0x2000..=0x3fff, ..] => true,
+#[total]
+fn is_public_v6(address: Ipv6Addr) -> bool
+    ensures { result ≡ specs.address.is_public_v6 address }
+{
+    // The first two segments tell every block here from the others.
+    match address.to_bits() >> 96 {
+        // Protocol assignments, `2001::/23`, Teredo among them, which carries an IPv4 address.
+        0x2001_0000..=0x2001_01ff => false,
+        // Documents, `2001:db8::/32` and `3fff::/20`.
+        0x2001_0db8 | 0x3fff_0000..=0x3fff_0fff => false,
+        // 6to4, `2002::/16`, which carries an IPv4 address.
+        0x2002_0000..=0x2002_ffff => false,
+        0x2000_0000..=0x3fff_ffff => true,
         _ => false,
     }
 }
 
 /// The IPv4 address in a mapped one, `::ffff:0:0/96`, or in one of the translators of RFC 6052, `64:ff9b::/96`.
-fn carried_v4(address: Ipv6Addr) -> Option<Ipv4Addr> {
-    match address.octets() {
-        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d] => Some(Ipv4Addr::new(a, b, c, d)),
-        [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d] => Some(Ipv4Addr::new(a, b, c, d)),
+#[total]
+fn carried_v4(address: Ipv6Addr) -> Option<Ipv4Addr>
+    ensures { result ≡ specs.address.carried address }
+{
+    let bits = address.to_bits();
+    match bits >> 32 {
+        0xffff | 0x0064_ff9b_0000_0000_0000_0000 => Some(Ipv4Addr::from_bits(bits as u32)),
         _ => None,
     }
 }

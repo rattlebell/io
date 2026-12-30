@@ -1,0 +1,41 @@
+-- What an error says of the request behind it: that it did not go out, that it may have arrived, or that another try
+-- meets the same. Only the contract of a private function writes these words, so they may change with that function.
+
+from Prim.Native.Nat use ℕ
+from Rattle.rattlebell__http_client.types use
+    ClosedBeforeResponse, ClosedInsideResponse, ConnectionLost, NotSent, error-ResponseError, retry-Failure
+from Rattle.rattlebell__http_client_async.types use Proxy, ProxyRefused, Response, Tls, error-Error, error-Phase
+from Rattle.rattlebell__tls_async.types use error-HandshakeError
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Option use Option, none, some
+
+-- The other side closed the connection before its answer was whole.
+abbrev pub is_closed : error-ResponseError → Bool
+is_closed ClosedBeforeResponse = true
+is_closed ClosedInsideResponse = true
+is_closed _ = false
+
+-- RFC 9110, sections 15.6.3 to 15.6.5: 502, 503, and 504 speak of what the proxy could not reach for now.
+abbrev pub is_for_now : (status : ℕ) → Bool
+is_for_now status = eqb status 502 || eqb status 503 || eqb status 504
+
+-- The try ended on the way to the server, before the request went out: no connection stood, no tunnel, or no handshake.
+abbrev pub is_before_request : error-Error → Bool
+is_before_request (error-Error.Connect _) = true
+is_before_request (ProxyRefused status) = is_for_now status
+is_before_request (Proxy error) = is_closed error
+is_before_request (Tls error-HandshakeError.TimedOut) = true
+is_before_request (Tls (error-HandshakeError.Socket _)) = true
+is_before_request (error-Error.TimedOut error-Phase.Connect) = true
+is_before_request _ = false
+
+-- The connection broke, or fell silent, once the request was on its way.
+abbrev pub is_lost : error-Error → Bool
+is_lost (Response error) = is_closed error
+is_lost (error-Error.TimedOut error-Phase.Head) = true
+is_lost (error-Error.TimedOut error-Phase.Pause) = true
+is_lost _ = false
+
+abbrev pub failure : error-Error → Option retry-Failure
+failure error = cond (is_before_request error) (some NotSent) (cond (is_lost error) (some ConnectionLost) none)

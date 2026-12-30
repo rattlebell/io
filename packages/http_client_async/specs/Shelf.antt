@@ -1,0 +1,33 @@
+-- A bounded map that keeps the entries asked for last, as the list of its entries. The one asked for last stands at the
+-- end. Only the contracts of private functions write these words, so they may change with those functions.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, map, none, some
+from std.Path use ◌≡◌
+
+mod _ {K V : Type 0} where
+  -- The first entry of the key, and the others in their order.
+  abbrev pub parted : (is_same : K → K → Bool) (key : K) → List (K × V) → Option ((K × V) × List (K × V))
+  parted is_same key [] = none
+  parted is_same key (entry ∷ rest) =
+      cond (is_same entry.0 key) (some (entry, rest)) (map (λ it. (it.0, entry ∷ it.1)) (parted is_same key rest))
+
+  -- Where there is no room for one more, the front leaves, which is the entry asked for longest ago.
+  abbrev pub with_room : (most : ℕ) → List (K × V) → List (K × V) × Option V
+  with_room most [] = ([], none)
+  with_room most (first ∷ rest) =
+      cond (ltb (length (first ∷ rest)) most) (first ∷ rest, none) (rest, some first.1)
+
+  -- The entry of a key that the map holds moves to the end, and none leaves. Else a new entry takes that place, once
+  -- there is room. `IsKey` and `IsValue` say what the copies of a key and of a value are.
+  abbrev pub Gives : (is_same : K → K → Bool) (IsKey : K → K → Type 0) (IsValue : V → V → Type 0) (most : ℕ) (key : K)
+      (old new : List (K × V)) (value : V) (evicted : Option V) → Type 0
+  Gives is_same IsKey IsValue most key old new value evicted = elim (parted is_same key old) [
+    | some (entry, others) ↦ (new ≡ others ++ [ entry ]) × IsValue entry.1 value × (evicted ≡ none)
+    | none ↦ (entry : K × V) × (new ≡ (with_room most old).0 ++ [ entry ]) × IsKey key entry.0 × IsValue value entry.1
+        × (evicted ≡ (with_room most old).1)
+  ]

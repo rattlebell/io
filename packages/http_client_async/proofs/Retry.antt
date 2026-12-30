@@ -1,0 +1,25 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Retry ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use max, min, ℕ, ◌<◌, ◌^◌
+use Rattle.rattlebell__http_client_async.crate.needs as needs
+from Rattle.core.contracts use time-Duration-impl-Ord-members
+from Rattle.core.specs.Numbers.Int.Duration use nanos
+from Rattle.core.specs.Traits.Cmp use greatest, least
+from Rattle.core.types use time-Duration
+from std.Path use ◌≡◌
+
+-- The order of two spans is that of their nanoseconds, as each counts less than a second beside its seconds.
+nanos_greatest {𝓁} : (a b : time-Duration) → a.nanos < 10 ^ 9 → b.nanos < 10 ^ 9
+    → nanos (greatest (time-Duration-impl-Ord-members {𝓁}).cmp a b) ≡ max (nanos a) (nanos b)
+nanos_greatest a b _a _b = grind
+
+nanos_least {𝓁} : (a b : time-Duration) → a.nanos < 10 ^ 9 → b.nanos < 10 ^ 9
+    → nanos (least (time-Duration-impl-Ord-members {𝓁}).cmp a b) ≡ min (nanos a) (nanos b)
+nanos_least a b _a _b = grind
+
+pub retry-impl-RetryPolicy-pauses-returns {𝓁} : needs.retry-impl-RetryPolicy-pauses-returns-goal {𝓁}
+retry-impl-RetryPolicy-pauses-returns known =
+    let asked = known.unwrap_or-asked.result in
+    grind (nanos_greatest {𝓁} asked known.div.result, nanos_greatest {𝓁} asked known.min-longest.result,
+      nanos_least {𝓁} known.doubled.result known.args.self.now.max_pause)

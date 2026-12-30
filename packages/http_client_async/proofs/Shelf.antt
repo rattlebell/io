@@ -1,0 +1,76 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Shelf ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+use Rattle.rattlebell__http_client_async.crate.needs as needs
+from Rattle.core.specs.Lemmas.Traits.Cmp use by_bool
+from Rattle.core.specs.Lemmas.Traits.Listing use items, place_from, places
+from Rattle.rattlebell__http_client_async.crate.contracts use shelf-impl-Shelf-K-V-get_or_make-Generics
+from Rattle.rattlebell__http_client_async.specs.Shelf use parted
+from native.List use drop, get_elem?, take
+from std.Bool use Bool, false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, map, none, some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  places_shifted : (index : ℕ) (list : List A) (test : A → Bool)
+      → place_from (suc index) list test ≡ map suc (place_from index list test)
+  places_shifted index [] test = refl
+  places_shifted index (first ∷ rest) test =
+      by_bool (test first) (λ e. grind only e) λ e. grind only (e, places_shifted (index + 1) rest test)
+
+mod _ {K V : Type 0} (is_same : K → K → Bool) (key : K) where
+  abbrev has_key : K × V → Bool
+  has_key entry = is_same entry.0 key
+
+  abbrev parted_by : List (K × V) → Option ℕ → Option ((K × V) × List (K × V))
+  parted_by entries none = none
+  parted_by entries (some place) =
+      map (λ entry. (entry, take place entries ++ drop (place + 1) entries)) (get_elem? entries place)
+
+  -- The words part the entries where the search of the code finds the key.
+  parted_at : (entries : List (K × V)) → parted is_same key entries ≡ parted_by entries (place_from 0 entries has_key)
+  parted_at [] = refl
+  parted_at (first ∷ rest) =
+      by_bool (has_key first) (λ e. grind only e)
+        λ e. behind (place_from 0 rest has_key) refl (parted_at rest) e
+    where
+      behind : (found : Option ℕ) → place_from 0 rest has_key ≡ found
+          → parted is_same key rest ≡ parted_by rest found → has_key first ≡ false
+          → parted is_same key (first ∷ rest) ≡ parted_by (first ∷ rest) (place_from 0 (first ∷ rest) has_key)
+      behind none found is e = grind only (e, found, is, places_shifted 0 rest has_key)
+      behind (some place) found is e = grind (e, found, is, places_shifted 0 rest has_key)
+
+-- What the search of `get_or_make` finds is where the words part the entries.
+found {𝓁} : (generics : shelf-impl-Shelf-K-V-get_or_make-Generics {𝓁})
+    → (known : needs.shelf-impl-Shelf-K-V-get_or_make-known-1 {𝓁} generics)
+    → parted generics.K-PartialEq.eq known.args.key.now known.args.self.old.entries
+      ≡ parted_by generics.K-PartialEq.eq known.args.key.now known.args.self.old.entries known.position.result
+found generics known =
+    let is_same = generics.K-PartialEq.eq in
+    let key = known.args.key.now in
+    let entries = known.args.self.old.entries in
+    let is : known.position.result ≡ place_from 0 entries (has_key is_same key) =
+      places {test = has_key is_same key} known.position.ensures.value
+        (items (known.iter.ensures.value ∙ known.deref.ensures.value))
+        (λ x g said. let ran = said.lower in (ran.end-value, grind only (ran.self-returns, ran.eq.ensures)),
+        λ x g said. let ran = said.lower in grind only (ran.self-returns, ran.eq.ensures),
+        grind only (known.deref.ensures.value, known.deref.range-length, known.target-width)) in
+    grind only (is, parted_at is_same key entries)
+
+pub shelf-impl-Shelf-K-V-get_or_make-returns-in-Some-clause-makes {𝓁}
+    : needs.shelf-impl-Shelf-K-V-get_or_make-returns-in-Some-clause-makes-goal {𝓁}
+shelf-impl-Shelf-K-V-get_or_make-returns-in-Some-clause-makes generics known is_new =
+    let before = known.before.before.before.before in
+    absurd (grind (is_new, found generics before, known.in-Some.is, known.remove-entry.ensures.value))
+
+pub shelf-impl-Shelf-K-V-get_or_make-returns-in-Some-clause-gives {𝓁}
+    : needs.shelf-impl-Shelf-K-V-get_or_make-returns-in-Some-clause-gives-goal {𝓁}
+shelf-impl-Shelf-K-V-get_or_make-returns-in-Some-clause-gives generics known =
+    grind (found generics known.before.before.before.before)
+
+pub shelf-impl-Shelf-K-V-get_or_make-returns-clause-gives {𝓁}
+    : needs.shelf-impl-Shelf-K-V-get_or_make-returns-clause-gives-goal {𝓁}
+shelf-impl-Shelf-K-V-get_or_make-returns-clause-gives generics known =
+    grind (found generics known.before.before.before.before)
