@@ -1,0 +1,19 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Ledger ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Numbers.Int.Duration use nanos
+from Rattle.rattlebell__pool_async.crate.given use ledger-impl-Ledger-W-C-next_end-given
+from Rattle.rattlebell__pool_async.specs.Ledger use earliest, end_of, never
+from Rattle.std.contracts use collections-vec_deque-VecDeque-read-Hidden as Hidden
+from RattleGenerated.Prelude use min, ◌≡◌, ◌≤◌
+from std.List use map
+
+abbrev pub ledger-impl-Ledger-W-C-next_end {𝓁} : ⦃hidden : Hidden {𝓁}⦄ (g : _)
+    → ledger-impl-Ledger-W-C-next_end-given {𝓁, _} g
+ledger-impl-Ledger-W-C-next_end g = record {
+  -- The earliest end so far and those of the connections still to come are together the earliest of all.
+  loop-idle = λ now.
+    let end = end_of now.self.now.limits in
+    (nanos now.next ≤ never)
+      × (min (nanos now.next) (earliest (map end now.idle-iterator)) ≡ earliest (map end now.self.now.idle));
+}

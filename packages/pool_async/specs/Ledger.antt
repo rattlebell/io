@@ -1,0 +1,33 @@
+-- What a pool keeps, and when it closes a connection that lies idle, as rules over values. A time is a count of
+-- nanoseconds since the start the caller chose.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.core.specs.Numbers.Int.Duration use nanos
+from Rattle.rattlebell__pool_async.types use ledger-Idle, ledger-Ledger, limits-Limits
+from RattleGenerated.Prelude use List, [], false, min, ◌∷◌
+from std.List use map
+
+-- ---- When an idle connection ends: with its life, which runs from its opening, or with its idle time, which runs from
+-- its last return, whichever comes first.
+
+-- The longest time a `Duration` holds, which stands for never.
+abbrev pub never : ℕ
+never = 2 ^ 64 * 10 ^ 9 - 1
+
+-- The first of several ends, or never where there is none.
+abbrev pub earliest : List ℕ → ℕ
+earliest [] = never
+earliest (end ∷ ends) = min end (earliest ends)
+
+mod _ {C : Type 0} where
+  abbrev pub end_of : limits-Limits → ledger-Idle C → ℕ
+  end_of limits idle =
+      min never (min (nanos idle.since + nanos limits.idle_time) (nanos idle.aged.opened_at + nanos limits.life))
+
+mod _ {W C : Type 0} where
+  -- The ledger of a pool that was just opened: nothing is taken, and nobody waits.
+  abbrev pub opened : limits-Limits → ledger-Ledger W C
+  opened limits = record { limits = limits; taken = 0; idle = []; line = []; next_ticket = 0; is_closed = false }
+
+  abbrev pub ends : ledger-Ledger W C → List ℕ
+  ends ledger = map (end_of ledger.limits) ledger.idle
