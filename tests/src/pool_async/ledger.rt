@@ -19,6 +19,7 @@ pub fn run() {
     idle_limit();
     connection_that_comes_back_broken();
     places();
+    connection_that_was_never_lent();
     place_that_nobody_holds();
     close();
     extreme_limits();
@@ -126,6 +127,21 @@ fn places() {
     // One lies idle, so two places are left.
     let waiting: Vec<_> = ["a", "b", "c", "d"].into_iter().map(|name| ledger.join(name, at(0)).1).collect();
     assert_eq!(waiting, [grants(&[("a", idle(1, 0))]), grants(&[("b", None)]), grants(&[("c", None)]), nothing()]);
+}
+
+fn connection_that_was_never_lent() {
+    let mut ledger = Names::new(patient(1));
+    assert_eq!(ledger.give_back(opened(1, 0), true, at(0)), closes(&[1]));
+    assert_eq!(ledger.join("a", at(0)).1, grants(&[("a", None)]));
+    // The place of "a" stays taken as that of the closed one is freed.
+    assert_eq!(ledger.free_place(at(1)), nothing());
+    assert_eq!(ledger.join("b", at(1)).1, nothing());
+
+    let mut ledger = with_idle(patient(1), &[(1, 0)]);
+    assert_eq!(ledger.give_back(opened(2, 0), true, at(0)), closes(&[2]));
+    assert_eq!(ledger.join("a", at(0)).1, grants(&[("a", idle(1, 0))]));
+    assert_eq!(ledger.free_place(at(1)), nothing());
+    assert_eq!(ledger.join("b", at(1)).1, nothing());
 }
 
 fn place_that_nobody_holds() {
