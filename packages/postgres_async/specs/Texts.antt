@@ -1,0 +1,9 @@
+-- What the specs of several modules say of a text.
+
+from Prim.Native.Nat use ℕ
+from std.List use List, ◌∷◌
+from std.Option use Option, map
+
+-- What was read of a text and what is left of it, with one byte more before what was read.
+abbrev pub with_first : (byte : ℕ) → Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ)
+with_first byte = map λ (front, rest). (byte ∷ front, rest)

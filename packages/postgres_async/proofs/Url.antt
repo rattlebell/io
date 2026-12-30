@@ -1,0 +1,93 @@
+-- The URL: `split_once` cuts and `find` finds as the spec does, each place counted from the end of the URL lies within
+-- it, and the pairs of the query are its pieces.
+from RattleGenerated.Prelude use ThisTarget
+mod Url ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+use Rattle.rattlebell__postgres_async.crate.needs as needs
+from Rattle.core.specs.Lemmas.Text.Str use test_in, test_out
+from Rattle.core.specs.Lemmas.Traits.Listing use any_passes, items
+from Rattle.rattlebell__postgres_async.specs.Lemmas.Url use
+    cut_found, cut_none, escape_found, escape_none, first_piece, measured, one_piece
+from Rattle.rattlebell__postgres_async.specs.Url use AddsUp, cut_at
+from Rattle.rattlebell__url.specs.Percent use decoded
+from Rattle.rattlebell__url.types use percent-EscapeError
+from RattleGenerated.Prelude use Err
+from native.Bool use eqb
+from native.List use length
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+pub url-cut-returns-clause-cuts {𝓁} : needs.url-cut-returns-clause-cuts-goal {𝓁}
+url-cut-returns-clause-cuts known =
+    let separator = known.args.separator in
+    let text = known.args.text.now in
+    grind (cut_none separator text known.requires,
+      λ (front match back : List ℕ). cut_found separator text front match back known.requires)
+
+adds_up : (separator : ℕ) (text : List ℕ) → AddsUp text (cut_at separator text)
+adds_up separator [] = grind
+adds_up separator (first ∷ text) = grind (adds_up separator text)
+
+pub url-cut-returns-clause-adds_up {𝓁} : needs.url-cut-returns-clause-adds_up-goal {𝓁}
+url-cut-returns-clause-adds_up known =
+    let separator = known.args.separator in
+    let text = known.args.text.now in
+    grind (cut_none separator text known.requires, adds_up separator text,
+      λ (front match back : List ℕ). cut_found separator text front match back known.requires)
+
+pub url-zero_escape-returns-clause-finds {𝓁} : needs.url-zero_escape-returns-clause-finds-goal {𝓁}
+url-zero_escape-returns-clause-finds known = grind (known, escape_found, escape_none)
+
+pub url-zero_escape-returns-clause-inside {𝓁} : needs.url-zero_escape-returns-clause-inside-goal {𝓁}
+url-zero_escape-returns-clause-inside known = grind (known)
+
+-- A `%` that starts no escape stands in the text.
+error_inside : (offset : ℕ) (text : List ℕ) (error : percent-EscapeError)
+    → decoded false offset text ≡ Err error
+    → error.offset < offset + length text
+error_inside offset [] error failed = grind (failed)
+error_inside offset (byte ∷ []) error failed = grind (failed, error_inside (offset + 1) [])
+error_inside offset (byte ∷ high ∷ []) error failed = grind (failed, error_inside (offset + 1) (high ∷ []))
+error_inside offset (byte ∷ high ∷ low ∷ later) error failed =
+    grind (failed, error_inside (offset + 1) (high ∷ low ∷ later), error_inside (offset + 3) later)
+
+pub url-impl-Piece-read-add-allowed {𝓁} : needs.url-impl-Piece-read-add-allowed-goal {𝓁}
+url-impl-Piece-read-add-allowed known = grind (known, error_inside 0 known.args.text.now)
+
+pub url-impl-Piece-into_text-returns {𝓁} : needs.url-impl-Piece-into_text-returns-goal {𝓁}
+url-impl-Piece-into_text-returns known =
+    let bytes = known.args.self.bytes in
+    grind (known, test_in {bytes = bytes}, test_out bytes)
+
+pub url-holds-returns {𝓁} : needs.url-holds-returns-goal {𝓁}
+url-holds-returns known =
+    let sign = known.args.sign in
+    grind (
+      known,
+      any_passes {test = λ byte. eqb byte sign} known.any.ensures.value (items known.iter.ensures.value) (grind))
+
+pub url-impl-Reading-read_query-returns {𝓁} : needs.url-impl-Reading-read_query-returns-goal {𝓁}
+url-impl-Reading-read_query-returns known = grind (known, one_piece)
+
+pub url-impl-Reading-read_query-returns-in_err-self {𝓁} :
+    needs.url-impl-Reading-read_query-returns-in_err-self-goal {𝓁}
+url-impl-Reading-read_query-returns-in_err-self known = grind (known, first_piece)
+
+pub url-impl-Reading-read_query-loop-left-preserved {𝓁} :
+    needs.url-impl-Reading-read_query-loop-left-preserved-goal {𝓁}
+url-impl-Reading-read_query-loop-left-preserved known = grind (known, first_piece)
+
+pub url-impl-Config-from_url-sub-allowed {𝓁} : needs.url-impl-Config-from_url-sub-allowed-goal {𝓁}
+url-impl-Config-from_url-sub-allowed known = grind (known, measured known.args.url.now)
+
+pub url-impl-Config-from_url-read_authority-reading-requires {𝓁} :
+    needs.url-impl-Config-from_url-read_authority-reading-requires-goal {𝓁}
+url-impl-Config-from_url-read_authority-reading-requires known = grind (known, measured known.args.url.now)
+
+pub url-impl-Config-from_url-sub-end-allowed {𝓁} : needs.url-impl-Config-from_url-sub-end-allowed-goal {𝓁}
+url-impl-Config-from_url-sub-end-allowed known = grind (known, measured known.args.url.now)
+
+pub url-impl-Config-from_url-sub-2-allowed {𝓁} : needs.url-impl-Config-from_url-sub-2-allowed-goal {𝓁}
+url-impl-Config-from_url-sub-2-allowed known = grind (known, measured known.args.url.now)

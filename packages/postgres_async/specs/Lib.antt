@@ -8,5 +8,8 @@ pub mod Connecting
 pub use Rattle.rattlebell__postgres_async.specs.Connecting as connecting
 pub mod Listening
 pub use Rattle.rattlebell__postgres_async.specs.Listening as listening
+pub mod Texts
 pub mod TransactionOptions
 pub use Rattle.rattlebell__postgres_async.specs.TransactionOptions as transaction_options
+pub mod Url
+pub use Rattle.rattlebell__postgres_async.specs.Url as url

@@ -248,6 +248,7 @@ pub enum UrlError {
         offset: usize,
     },
     /// The value of a parameter is none it takes, or one this package can not hold, such as `channel_binding=require`.
+    /// So is the port 0, also behind the host.
     Value {
         /// Where the value stands.
         offset: usize,
