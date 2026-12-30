@@ -4,5 +4,5 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
 pub mod Address
-pub mod Retry
+pub mod Names
 pub mod Shelf

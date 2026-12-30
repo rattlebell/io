@@ -1,9 +1,10 @@
 -- A bounded map that keeps the entries asked for last, as the list of its entries. The one asked for last stands at the
 -- end. Only the contracts of private functions write these words, so they may change with those functions.
 
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.core.specs.Lemmas.Traits.Listing use place_from
 from native.Bool use ltb
-from native.List use length
+from native.List use drop, get_elem?, length, take
 from std.Bool use Bool, cond
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, map, none, some
@@ -12,9 +13,10 @@ from std.Path use ◌≡◌
 mod _ {K V : Type 0} where
   -- The first entry of the key, and the others in their order.
   abbrev pub parted : (is_same : K → K → Bool) (key : K) → List (K × V) → Option ((K × V) × List (K × V))
-  parted is_same key [] = none
-  parted is_same key (entry ∷ rest) =
-      cond (is_same entry.0 key) (some (entry, rest)) (map (λ it. (it.0, entry ∷ it.1)) (parted is_same key rest))
+  parted is_same key entries = elim (place_from 0 entries λ entry. is_same entry.0 key) [
+    | none ↦ none
+    | some place ↦ map (λ entry. (entry, take place entries ++ drop (place + 1) entries)) (get_elem? entries place)
+  ]
 
   -- Where there is no room for one more, the front leaves, which is the entry asked for longest ago.
   abbrev pub with_room : (most : ℕ) → List (K × V) → List (K × V) × Option V

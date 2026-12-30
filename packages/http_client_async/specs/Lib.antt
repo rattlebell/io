@@ -1,7 +1,7 @@
 pub from std.Option use map
 pub mod Lemmas
-pub use Rattle.core.specs.Numbers.Int.Duration as duration
 pub mod Names
+pub use Rattle.rattlebell__http_client_async.specs.Names as names
 pub mod Address
 pub use Rattle.rattlebell__http_client_async.specs.Address as address
 pub mod Retry

@@ -38,22 +38,15 @@ impl RetryPolicy {
     pub fn pauses(&self, retried: u32, asked: Option<Duration>) -> Option<(Duration, Duration)>
         ensures { specs.retry.in_nanos result ≡ specs.retry.pauses self.now retried asked }
     {
-        let asked = asked.unwrap_or(Duration::ZERO);
-        if retried >= self.max_retries || asked.as_nanos() > self.max_pause.as_nanos() {
+        let asked = asked.unwrap_or(Duration::ZERO).as_nanos();
+        // `as_nanos` gives the same, but only the `u64` of `as_secs` tells the prover that it fits a `Duration` again.
+        let most = self.max_pause.as_secs() as u128 * 1_000_000_000 + self.max_pause.subsec_nanos() as u128;
+        if retried >= self.max_retries || asked > most {
             return None;
         }
-        let longest = doubled(self.first_pause, retried).min(self.max_pause);
-        Some((asked.max(longest / 2), asked.max(longest)))
+        let longest = self.first_pause.as_nanos().saturating_mul(2u128.saturating_pow(retried)).min(most);
+        Some((Duration::from_nanos_u128(asked.max(longest / 2)), Duration::from_nanos_u128(asked.max(longest))))
     }
-}
-
-/// `pause` doubled `times` times, or the longest `Duration` where that is longer.
-#[total]
-fn doubled(pause: Duration, times: u32) -> Duration
-    ensures { specs.duration.nanos result ≡ specs.retry.doubled pause times }
-{
-    let nanos = pause.as_nanos().saturating_mul(2u128.saturating_pow(times));
-    Duration::from_nanos_u128(nanos.min(Duration::MAX.as_nanos()))
 }
 
 /// Whether `request` can be sent a second time: its body is none or whole, and not one a function writes once.
