@@ -13,10 +13,10 @@ the Rattle repository and the README of its Rust dialect (`tests/dialect/README.
    run time, which leaves no proof goal in a function that is not total. A function is partial until it is proven total,
    and then says `#[total]`, an `async` one without IO too. The package README says in one line which are total.
 
-   **Differs:** no function that asks the kernel can be proven total today, since nothing says that a system call ends.
+   **Differs:** a function that does IO cannot be proven total today, as the list in "Contracts and proofs" below says.
    So `#![total]` comes into the root once every function without `#[unconfined]` is proven total. The `#[total]` marks
-   go then, and each `#[unconfined]` function says `#[partial]`. Beside that or without it, an `#[unconfined]` function
-   says `#[never_panics]` where each function it calls promises that.
+   go then, and each `#[unconfined]` function says `#[partial]`. In either case it says `#[never_panics]` where that is
+   proven.
 
    **Differs:** a function that does IO, or calls one that does, is marked `#[unconfined]`, and no other is. The plain
    root keeps the rest of the crate confined, so the compiler itself holds a module without the mark to no IO. Every
@@ -85,7 +85,7 @@ the Rattle repository and the README of its Rust dialect (`tests/dialect/README.
    has the default tactic of Rattle try them. Without it `bell check` refuses the package and names a goal left open.
 
    The key is only the word of the publisher, which the registry does not verify, while the platform checks each version
-   itself, as "Using a version early" in the README says. What a package proves stands in its README.
+   itself, as "Using a version early" in the README says.
 9. **No `minimumReleaseAgeExclude` in the manifest of a package.** bell reads it only in the root project of an install,
    so in a package it does nothing. The README shows the line a project of a user adds.
 
@@ -97,8 +97,9 @@ Every public item has a doc comment.
 
 ## Contracts and proofs
 
-A package may state contracts, and `bell check` then proves them. `packages/secure_random` is the example. Each part has
-its place:
+A package may state contracts, and `bell check` then proves them. `packages/secure_random` is the smallest example.
+`bytes_written` in `src/answer.rt` is a pure function, proven total and exact. `fill` in `src/source.rt` does IO in a
+loop, and its contract says which bytes an `Ok` leaves and which errors come. Each part has its place:
 
 - `src/`: the contract of a function stands between its signature and its body, as `requires` and `ensures`, also in a
   module of the Rust dialect. The contract of a public function is part of the public surface of the package, and so are
@@ -108,10 +109,11 @@ its place:
   would change along with a fault there. A contract writes `specs.answer.meaning` for the word `meaning` of
   `specs/Answer.antt`. A file whose words only the contracts of private functions write says so in the comment at its
   head, since it may change with those functions.
-- `lemmas/`: `Laws.antt` holds what follows from the specs, for the proofs of other packages to import. Any other file
-  there serves the proofs of the package alone, and the comment at its head says so. State a law where a caller cannot
-  get it from the contract in one step, as `packages/hex` of `fundamentals` does: `decode` gives back what `encode`
-  wrote.
+- `lemmas/`: what follows from the specs. `specs/Lib.antt` lists `pub mod Lemmas` once the folder exists, and
+  `specs/Lemmas.antt` lists every file in it. Each law is proven in the file of its module. `Laws.antt` exports the laws
+  that other packages may import, so these stay. What it does not export serves the proofs of the package alone and may
+  change with them. State a public law where a caller cannot get it from the contract in one step, as `packages/hex` of
+  `fundamentals` does: `decode` gives back what `encode` wrote.
 - `proofs/`: an answer to each goal the default tactic leaves open, the rule sets, and the loop invariants. No other
   package names these files, so they may change freely.
 
@@ -127,18 +129,21 @@ and `proofs/Invariants/` hold one file for each module of `src/` that needs one,
 `proofs/<Module>.antt` holds the answers and the rule set of its module. What several modules share stands in a file of
 its own, named after what it is about.
 
-The other five files only list these: `specs/Lib.antt`, `specs/Lemmas.antt`, `lemmas/Laws.antt`, `proofs/Lib.antt`, and
-`proofs/Invariants.antt`. Where two branches each add lines to one of them, `.gitattributes` has git keep both. So each
-statement there stands on a line of its own, and the lines of one file stand together, such as `pub mod Answer` and
-`pub use Rattle.rattlebell__secure_random.specs.Answer as answer`. They come behind every line that belongs to no file,
-such as the one of the default tactic in `proofs/Lib.antt`.
+The files that `.gitattributes` names only list these. Where two branches each add lines to one of them, git keeps both.
+So each statement there stands on a line of its own, and the lines of one module stand together, such as
+`pub mod Answer` and `pub use Rattle.rattlebell__secure_random.specs.Answer as answer`. They come behind every line that
+belongs to no module, such as the one of the default tactic in `proofs/Lib.antt`. None of these files has a comment: two
+branches that each create one have to begin it alike, or the merged file holds its head twice. What a comment would say
+stands in the file of the module. Where GitHub reports a conflict in one of them, rebase onto `main` on your machine,
+where git reads `.gitattributes`, and push.
 
 **Differs:** `fundamentals` has no function that does IO. This is what a contract can say of one, probed with the bell
 and the compiler this repository pins. Whoever raises one of the two probes it again:
 
 - `requires` and `ensures` are proven of an `#[unconfined]` and of an `async` function as of any other: what the result
   is, which error comes, and what a `&mut` holds afterwards. A caller can build on it, from another package and across
-  an `await` too.
+  an `await` too. Each call in `std::os::linux` states what it asked the kernel and what came back, so a contract can
+  say that a byte came from there, as the one of `fill` does.
 - A function that is not `async` can also say in `always io` and `ensures io` which system calls it made and what they
   answered. It keeps its `#[unconfined]`: without the mark only a function with `io` clauses of its own may call it, and
   an `async` function can have none.
@@ -249,10 +254,3 @@ rest. Beside them, the verified build has to accept the package: see "The verifi
   is known, so that the package stands on `main` ready for its release tag.
 - An example is a private program in `examples/<name>/`, with its own manifest and lock and the toolchain of
   `tests/rattlebell.json`. `scripts/check.sh` builds it, and the verified build checks it.
-
-## The smallest example
-
-`packages/secure_random` with `tests/src/secure_random.rt` is the smallest package with contracts that follows every
-rule, and the build checks it. `bytes_written` in `src/answer.rt` is a pure function, proven total and exact. `fill` in
-`src/source.rt` does IO and has a loop: it takes its contract from the one of `bytes_written` and an invariant from
-`proofs/Invariants/Source.antt`.
