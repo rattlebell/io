@@ -1,0 +1,96 @@
+-- Which hosts and which paths a cookie belongs to, after rfc6265bis (draft-ietf-httpbis-rfc6265bis-22), sections 5.1.2
+-- to 5.1.4. A host and a path are the lists of their bytes. Only the contracts of private functions write these words,
+-- so they may change with those functions.
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Sequences.Search use starts_with as list_starts_with
+from Rattle.core.specs.Text.Char use is_ascii_digit, is_ascii_hexdigit
+from Rattle.core.specs.Text.Str use in_lowercase
+from Rattle.core.specs.Traits.Cmp use text_eq
+from Rattle.rattlebell__http_client.specs.Syntax use same_name
+from Rattle.rattlebell__http_client_async.specs.Names use ends_with, without_root
+from Rattle.rattlebell__url.specs.Url use host, path, scheme
+from Rattle.rattlebell__url.types use Future, Ipv4, Ipv6, Name, host-Host, url-Url
+from Rattle.std.specs.System.Net use ipv4_text, ipv6_text
+from RattleLanguage.Options use all, any, bind
+from native.Bool use eqb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, map, none, some
+from text.TextBytes use bytes
+
+abbrev pub starts_with : (text start : List ℕ) → Bool
+starts_with = list_starts_with eqb
+
+abbrev pub is_rooted : (path : List ℕ) → Bool
+is_rooted path = starts_with path (bytes "/")
+
+-- Where a URL points, as the rules of cookies read it.
+pub record Place : Type 0 where
+  pub host : List ℕ
+  pub path : List ℕ
+  pub is_secure : Bool
+
+-- The one spelling of a host: the address as `Display` of the standard library writes it, an IPv6 address in its
+-- brackets, and a name in lower case. An empty name has none, nor has one with a percent escape, which would be a
+-- second spelling of another host, nor an address of a later version.
+abbrev pub host_text : host-Host → Option (List ℕ)
+host_text (Ipv4 address) = some (ipv4_text address)
+host_text (Ipv6 address) = some (bytes "[" ++ ipv6_text address ++ bytes "]")
+host_text (Name name) =
+    cond (eqb (length name) 0 || any (eqb 0x25) name) none (some (in_lowercase name))
+host_text (Future _) = none
+
+-- Cookies go over `http` and `https` alone.
+abbrev pub is_secure_scheme : (scheme : List ℕ) → Option Bool
+is_secure_scheme scheme =
+    cond (same_name scheme (bytes "https")) (some true) (cond (same_name scheme (bytes "http")) (some false) none)
+
+abbrev pub place : url-Url → Option Place
+place url = elim (bind (scheme url) is_secure_scheme) [
+  | none ↦ none
+  | some is_secure ↦ map
+      (λ text. record { host = text; path = cond (is_rooted (path url)) (path url) (bytes "/");
+        is_secure = is_secure })
+      (bind (host url) host_text)
+]
+
+-- The path up to its last slash, without it.
+abbrev pub folder : (path : List ℕ) → List ℕ
+folder [] = []
+folder (byte ∷ rest) = cond (any (eqb 0x2f) rest) (byte ∷ folder rest) []
+
+-- Section 5.1.4: the path of a cookie that names none.
+abbrev pub default_path : (path : List ℕ) → List ℕ
+default_path path = cond (eqb (length (folder path)) 0) (bytes "/") (folder path)
+
+-- What stands behind the last dot, or all of a name without one.
+abbrev pub last_label : (name : List ℕ) → List ℕ
+last_label [] = []
+last_label (byte ∷ rest) = cond (any (eqb 0x2e) (byte ∷ rest)) (last_label rest) (byte ∷ rest)
+
+-- One without a dot but that of the root, such as `com`.
+abbrev pub is_single_label : (domain : List ℕ) → Bool
+is_single_label domain = not (any (eqb 0x2e) (without_root domain))
+
+-- What a resolver reads as a part of an IPv4 address: `0x` and hexadecimal digits, or digits alone.
+abbrev pub is_number : (label : List ℕ) → Bool
+is_number label =
+    cond (starts_with label (bytes "0x")) (all is_ascii_hexdigit (drop 2 label))
+      (ltb 0 (length label) && all is_ascii_digit label)
+
+-- One in brackets, or a name whose last label is a number ("ends in a number" of the URL standard of WHATWG). Such a
+-- host has none below it.
+abbrev pub is_address : (host : List ℕ) → Bool
+is_address host = starts_with host (bytes "[") || is_number (last_label (without_root host))
+
+-- Section 5.1.3, of two names in lower case: `domain` itself, or a name below it.
+abbrev pub domain_matches : (host domain : List ℕ) → Bool
+domain_matches host domain =
+    text_eq host domain || ends_with host (0x2e ∷ domain) && not (is_address host)
+
+-- Section 5.1.4: `cookie` itself, or a path below it, where `/x/` is the same folder as `/x`.
+abbrev pub path_matches : (path cookie : List ℕ) → Bool
+path_matches path cookie =
+    text_eq path cookie || starts_with path (cond (ends_with cookie (bytes "/")) cookie (cookie ++ bytes "/"))

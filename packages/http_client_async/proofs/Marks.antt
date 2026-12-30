@@ -1,0 +1,103 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Marks ⦃this_target : ThisTarget⦄ where
+
+-- What the searches of the standard library say of a text and a mark of ASCII, in the words of the contracts.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Str use after_ascii, before_ascii
+from Rattle.core.specs.Lemmas.Text.Utf8 use encode_ascii
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_bound, drop_at, take_at
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Text.Str.Pattern use EndIs, IsFirstMatch, IsLastMatch, NoneEnds, NoneStarts
+from Rattle.core.specs.Text.Utf8 use IsFirst, IsLast, encode
+from Rattle.rattlebell__http_client_async.crate.proofs.Names use ends_with_mark, same_or_last
+from Rattle.rattlebell__http_client_async.specs.Domain use starts_with
+from Rattle.rattlebell__http_client_async.specs.Names use ends_with
+from RattleLanguage.Options use any
+from RattleOwnership.References use RefValue
+from native.Bool use eqb
+from native.List use drop, get_elem?, length, length-append, take, take_left
+from std.Bool use Bool, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What `starts_with` of a `&str` says of a mark of ASCII.
+pub starts_with_mark : (text : List ℕ) (mark : ℕ) → mark < 0x80 → (found : Bool)
+    → elim found [
+        true ↦ (len : ℕ) × EndIs IsFirst (λ it. it ≡ mark) text (some len)
+      | false ↦ EndIs IsFirst (λ it. it ≡ mark) text none ]
+    → found ≡ starts_with text [ mark ]
+starts_with_mark text mark small true (len, (c, rest, (_, is), same, _)) = grind (is, same, encode_ascii small)
+starts_with_mark [] mark small false refused = refl
+starts_with_mark (first ∷ rest) mark small false refused =
+    grind (refused mark rest, encode_ascii small)
+
+-- What `ends_with` of a `&str` says of a dot.
+pub ends_with_dot : (text : List ℕ) (found : Bool)
+    → elim found [
+        true ↦ (len : ℕ) × EndIs IsLast (λ it. it ≡ 46) text (some len)
+      | false ↦ EndIs IsLast (λ it. it ≡ 46) text none ]
+    → found ≡ ends_with text [ 46 ]
+ends_with_dot text true (len, (c, front, (_, is), same, _)) = grind (is, same, ends_with_mark front 46 46)
+ends_with_dot text false refused = elim (same_or_last text) [
+  | inl is ↦ grind is
+  | inr (front, last, is) ↦ grind (is, refused 46 front, ends_with_mark front last 46)
+]
+
+-- ---- A search for a mark
+
+lacks : (mark : ℕ) (text : List ℕ) → ((i : ℕ) → get_elem? text i ≢ some mark) → any (eqb mark) text ≡ false
+lacks _ [] _ = refl
+lacks mark (first ∷ rest) missing = grind only (missing 0, lacks mark rest λ i. missing (suc i))
+
+pub has : (mark : ℕ) (front back : List ℕ) → any (eqb mark) (front ++ mark ∷ back) ≡ true
+has _ [] _ = grind
+has mark (_ ∷ front) back = grind only (has mark front back)
+
+-- What `contains` finds.
+pub contains_mark : (mark : ℕ) → mark < 0x80 → (text : List ℕ) (found : Bool)
+    → elim found [
+        | true ↦ (before : List ℕ) × (match : List ℕ) × (after : List ℕ)
+            × IsFirstMatch (EndIs IsFirst λ it. it ≡ mark) text 0 before match after
+        | false ↦ NoneStarts (EndIs IsFirst λ it. it ≡ mark) text 0 (length text + 1) ]
+    → found ≡ any (eqb mark) text
+contains_mark mark small text true (before, match, after, (whole, (c, rest, (_, first), same, _), _)) =
+    grind only (whole, first, same, encode_ascii small, has mark before rest)
+contains_mark mark small text false missing =
+    sym (lacks mark text λ i found.
+      missing i omega (omega only (at_bound text i found)) (before_ascii text i mark found small) mark
+        (drop (suc i) text)
+        (inl omega, drop_at text i found ∙ ap (λ it. it ++ drop (suc i) text) (sym (encode_ascii small))) refl)
+
+none_from : (mark : ℕ) → mark < 0x80 → (text : List ℕ) (low : ℕ) → is_utf8 text ≡ true
+    → NoneEnds (EndIs IsLast λ it. it ≡ mark) text low
+    → (i : ℕ) → low ≤ suc i → get_elem? text i ≢ some mark
+none_from mark small text _ valid missing i above found =
+    missing (suc i) above (after_ascii text i mark valid found small) mark (take i text)
+      (inl omega, take_at text i found ∙ ap (λ it. take i text ++ it) (sym (encode_ascii small))) refl
+
+-- What `rsplit_once` finds: a cut at the last mark, or none.
+pub cut_last : (mark : ℕ) → mark < 0x80 → (text : List ℕ) (found : Option (RefValue (List ℕ) × RefValue (List ℕ)))
+    → is_utf8 text ≡ true
+    → elim found [
+        | some parts ↦ (match : List ℕ)
+            × IsLastMatch (EndIs IsLast λ it. it ≡ mark) text parts.0.now match parts.1.now
+        | none ↦ NoneEnds (EndIs IsLast λ it. it ≡ mark) text 0 ]
+    → elim found [
+        | some parts ↦ (text ≡ parts.0.now ++ mark ∷ parts.1.now) × (any (eqb mark) parts.1.now ≡ false)
+        | none ↦ any (eqb mark) text ≡ false ]
+cut_last mark small text (some (before, after)) valid (match, (whole, (c, front, (_, last), same, size), missing)) =
+    let one : encode c ≡ [ mark ] = grind only (same, encode_ascii small) in
+    let before_mark : before.now ≡ front =
+      grind only (last, one, size, length-append before.now match, length-append front [ mark ],
+        take_left before.now match, take_left front [ mark ]) in
+    let behind = length (before.now ++ match) in
+    (grind only (whole, last, one, before_mark, append_assoc front [ mark ] after.now),
+      lacks mark after.now λ i found.
+        none_from mark small text (behind + 1) valid missing (behind + i) omega
+          (ap (λ it. get_elem? it (behind + i)) whole
+            ∙ at_back (before.now ++ match) after.now (behind + i) i refl ∙ found))
+cut_last mark small text none valid missing =
+    lacks mark text λ i. none_from mark small text 0 valid missing i omega
