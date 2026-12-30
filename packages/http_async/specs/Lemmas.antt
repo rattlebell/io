@@ -1,0 +1,5 @@
+-- What follows from the words of this package. `Laws` is for a caller; the proofs cite the rest, which can change.
+pub mod Laws
+pub mod Lists
+pub mod Message
+pub mod Text
