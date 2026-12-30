@@ -1,5 +1,5 @@
--- What may be said over which socket. Only the contracts of private functions write these words, so they may change with
--- them.
+-- What may be said over which socket. Only the contracts of private functions write these words, so they may change
+-- with them.
 
 from Rattle.rattlebell__postgres_async.types use Require, config-TlsMode, config-Way
 from Rattle.rattlebell__tls_async.types use maybe-MaybeTls
