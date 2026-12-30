@@ -57,8 +57,8 @@ impl Database {
     }
 
     /// Asks the server to cancel what the connection of `request` runs, whose call then ends with
-    /// `SqlState::QUERY_CANCELED`. It goes over a connection of its own, within TLS if the other one has it, to the
-    /// address the other one reached, all within `Deadlines::connect`.
+    /// `SqlState::QUERY_CANCELED`. It goes over a connection of its own, within TLS if the other one has it or
+    /// `TlsMode::Require` asks for it, to the address the other one reached, all within `Deadlines::connect`.
     ///
     /// The server does not tell whether it found something to cancel. It is ready once the server took the request, so
     /// it reaches no statement that is sent later.
@@ -122,15 +122,21 @@ impl Database {
         })?;
         let address = socket.address;
         let is_plain_enough = config.tls_mode.second_way(Way::Tls, &OpenError::NoTls) == Some(Way::Plain);
-        let socket = match way {
-            Way::Plain => MaybeTls::Plain(socket),
+        Ok((self.enter(way, socket, is_plain_enough).await?, address))
+    }
+
+    /// Takes `way` over `socket`, on which nothing was said yet. Where the server has no TLS, the socket stays plain if
+    /// `is_plain_enough`.
+    #[unconfined]
+    async fn enter(&self, way: Way, socket: Dialed, is_plain_enough: bool) -> Result<MaybeTls<Dialed>, OpenError> {
+        match way {
+            Way::Plain => Ok(MaybeTls::Plain(socket)),
             Way::Tls => match ask_for_tls(&socket).await? {
-                TlsAnswer::Accepted => self.shake_hands(socket).await?,
-                TlsAnswer::Refused if is_plain_enough => MaybeTls::Plain(socket),
-                TlsAnswer::Refused => return Err(OpenError::NoTls),
+                TlsAnswer::Accepted => self.shake_hands(socket).await,
+                TlsAnswer::Refused if is_plain_enough => Ok(MaybeTls::Plain(socket)),
+                TlsAnswer::Refused => Err(OpenError::NoTls),
             },
-        };
-        Ok((socket, address))
+        }
     }
 
     #[unconfined]
@@ -138,13 +144,8 @@ impl Database {
         let socket = connect_any(self.handle(), &self.inner.dialer, vec![request.address])
             .await
             .map_err(|failures| OpenError::Unreachable(ConnectError::Refused(failures)))?;
-        let socket = if !request.is_encrypted {
-            MaybeTls::Plain(socket)
-        } else if ask_for_tls(&socket).await? == TlsAnswer::Accepted {
-            self.shake_hands(socket).await?
-        } else {
-            return Err(OpenError::NoTls);
-        };
+        let way = self.config().tls_mode.cancel_way(request.is_encrypted);
+        let socket = self.enter(way, socket, false).await?;
         write_all(&socket, &request.message).await.map_err(OpenError::Socket)?;
         // The server answers nothing and ends the connection once it has passed the request on, in whatever way.
         let _ = socket.read(&mut [0]).await;
