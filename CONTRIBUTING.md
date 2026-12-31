@@ -48,8 +48,8 @@ the Rattle repository and the README of its Rust dialect (`tests/dialect/README.
    since IO that waits needs one, and on nothing else. A package of `fundamentals` is taken from the registry by its
    version, such as `"rattlebell__hex": "^0.1.0"`; a sibling of this repository by path and by version, such as
    `{ "path": "../secure_random", "version": "^0.1.0" }`, since a publish needs the version. `beasync` belongs to
-   another owner, so it is pinned to the exact version `0.1.0`: read what a newer one changes before you raise it, here
-   and in `scripts/check.sh`, which holds this rule.
+   another owner, so it is pinned to one exact version, which `scripts/check.sh` holds: read what a newer one changes
+   before you raise it.
 6. **No `unsafe` where `std` has a safe way.** **Differs:** `fundamentals` has none at all. Where `std` leaves no other
    way to the operating system, one small block may stand, with a comment that gives its reason. No package needs one so
    far.

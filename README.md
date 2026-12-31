@@ -71,7 +71,7 @@ hold applies to it here. What a package takes from the registry is held, which r
 | `.tool-versions`                  | pins Node.js and pnpm                                                                     |
 
 `tests/rattlebell.json` pins the compiler of the whole repository under `rattle`, a release of the Rattle Foundation
-such as `rattle-foundation@0.1.0-preview.3`, and `tests/rattlebell.lock` its integrity. To renew the pin, run
+written `rattle-foundation@<version>`, and `tests/rattlebell.lock` its integrity. To renew the pin, run
 `bell toolchain install <release>` and then `bell install` in `tests/`, and the same in each other test program and each
 example. The install moves each package of the registry to a version that is proved with the new release.
 
@@ -168,8 +168,6 @@ its range. Push one release tag at a time and wait for its run to end: of the ru
 GitHub keeps only the newest and cancels the others.
 
 ## What the owner sets up
-
-None of this is set up yet, so a release tag would fail at the publish.
 
 - On rattlebell.com, once per package: a trusted publisher of the package that names the repository `rattlebell/io`, the
   workflow `publish.yml`, and the environment `release`.
