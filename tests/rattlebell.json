@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "root": "src/main.rt",
   "private": true,
-  "rattle": "rattle-foundation@0.1.0-preview.3",
+  "rattle": "rattle-foundation@0.1.0-preview.4",
   "minimumReleaseAgeExclude": ["rattlebell__*"],
   "dependencies": {
     "beasync": "0.1.0",
@@ -27,7 +27,7 @@
     "rattlebell__pool_async": {
       "path": "../packages/pool_async"
     },
-    "rattlebell__rand": "^0.1.0",
+    "rattlebell__rand": "^0.1.2",
     "rattlebell__redis": "^0.1.0",
     "rattlebell__redis_async": {
       "path": "../packages/redis_async"
@@ -39,7 +39,7 @@
       "path": "../packages/tls_async"
     },
     "rattlebell__url": "^0.1.0",
-    "rattlebell__websocket": "^0.1.0",
+    "rattlebell__websocket": "^0.1.2",
     "rattlebell__websocket_async": {
       "path": "../packages/websocket_async"
     }

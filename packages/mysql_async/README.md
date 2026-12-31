@@ -5,7 +5,7 @@ statements and sends their values apart from them, reads rows typed or as a stre
 when they drop, named locks, scripts for migrations, and a pool that resets each session before the next caller has it.
 
 - **MySQL cannot be reached over TLS yet.** MySQL 8.4 and 9.7 agree on a key by P-256, P-384, or P-521 alone, and
-  [`rattlebell__tls`][tls] 0.1.0 offers X25519 alone. So such a server refuses each handshake, which is
+  [`rattlebell__tls`][tls] offers X25519 alone so far. So such a server refuses each handshake, which is
   `ConnectError::Tls`, also with `ssl-mode=PREFERRED`. MariaDB takes X25519. "MySQL without TLS" below says how to
   reach MySQL until then, and where that is safe.
 - **Every session starts in the same state**, whatever the server is set to. "The state of a session" below has it.

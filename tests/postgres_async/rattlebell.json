@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "root": "src/main.rt",
   "private": true,
-  "rattle": "rattle-foundation@0.1.0-preview.3",
+  "rattle": "rattle-foundation@0.1.0-preview.4",
   "minimumReleaseAgeExclude": ["rattlebell__*"],
   "dependencies": {
     "beasync": "0.1.0",
@@ -15,7 +15,7 @@
     "rattlebell__net_async": {
       "path": "../../packages/net_async"
     },
-    "rattlebell__postgres": "^0.1.0",
+    "rattlebell__postgres": "^0.1.2",
     "rattlebell__postgres_async": {
       "path": "../../packages/postgres_async"
     },

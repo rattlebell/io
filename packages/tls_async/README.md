@@ -8,8 +8,8 @@ and a type for a connection that is plain or protected, as the settings of a cli
 - **The server is always checked.** Its certificate has to be for the name you ask for, valid now, and issued below a
   root you trust, and there is no switch that turns this off. To reach a server with a certificate of your own, trust
   its CA: `read_roots("ca.pem")`.
-- **There is no server side.** The protocol comes from [`rattlebell__tls`][tls], whose version 0.1.0 has the client
-  alone. So `http_async` serves no HTTPS yet and still stands behind a proxy that ends TLS.
+- **There is no server side.** The protocol comes from [`rattlebell__tls`][tls], which has the client alone so far. So
+  `http_async` serves no HTTPS yet and still stands behind a proxy that ends TLS.
 
 Built without proofs so far: its functions are partial, so a `#[total]` caller cannot call them yet.
 

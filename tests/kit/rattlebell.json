@@ -11,8 +11,8 @@
     "rattlebell__net_async": {
       "path": "../../packages/net_async"
     },
-    "rattlebell__sha2": "^0.1.0",
-    "rattlebell__tls_keys": "^0.1.0",
+    "rattlebell__sha2": "^0.2.0",
+    "rattlebell__tls_keys": "^0.2.0",
     "rattlebell__x25519": "^0.1.0"
   }
 }

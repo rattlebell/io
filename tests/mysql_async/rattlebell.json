@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "root": "src/main.rt",
   "private": true,
-  "rattle": "rattle-foundation@0.1.0-preview.3",
+  "rattle": "rattle-foundation@0.1.0-preview.4",
   "minimumReleaseAgeExclude": ["rattlebell__*"],
   "dependencies": {
     "beasync": "0.1.0",
@@ -21,8 +21,8 @@
     "rattlebell__net_async": {
       "path": "../../packages/net_async"
     },
-    "rattlebell__rand": "^0.1.0",
-    "rattlebell__sha1": "^0.1.0",
+    "rattlebell__rand": "^0.1.2",
+    "rattlebell__sha1": "^0.2.0",
     "rattlebell__tls_async": {
       "path": "../../packages/tls_async"
     }

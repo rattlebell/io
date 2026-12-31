@@ -46,12 +46,12 @@
   "toolchain": {
     "compiler": {
       "distribution": "rattle-foundation",
-      "version": "0.1.0-preview.3",
-      "commit": "5e4eded2ac5599c3f13a62d70219694c4853e85e",
+      "version": "0.1.0-preview.4",
+      "commit": "9e57822798fe1ee3dd8db771fc9cd88ac631c053",
       "target": "x86_64-linux"
     },
-    "compilerIntegrity": "sha256-M1Jbpl23hklOGxNb0G1pN9/n0iJnJH5o9sCZgKZnbMU=",
-    "buildIntegrity": "sha256-fnhGNKbIJjRZFU0Ocksnf3gJs/UOMeDxN/AgBBqyFlM=",
-    "proofKitIntegrity": "sha256-XIwe7U7n2v59yVtO5bqxJGJlokNiXjmfonLadaJPjx0="
+    "compilerIntegrity": "sha256-khcrylYyxpQPE6k9p6+UbfNcY3GRwdQeUBsNWoD/NXA=",
+    "buildIntegrity": "sha256-241mF5nlykUL4VUQj68kNvD8Fp32azonlUg+74mY6yI=",
+    "proofKitIntegrity": "sha256-jgQDwLCG+9IrVIOWtnJ4j4nT4bsjn5fHOKXzlVh6H9M="
   }
 }
